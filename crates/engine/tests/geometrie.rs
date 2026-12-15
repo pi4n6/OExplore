@@ -56,8 +56,9 @@ fn geometrie_des_disques_virtuels() {
     assert_eq!(sector(&ev), Some((512, "métadonnées du VHDX")));
     assert_eq!((ev.disk.physical_sector, ev.disk.chs.is_none()), (Some(512), true));
     // VMDK : descripteur intégré (clairsemé, streamOptimized) ou fichier à part (plat).
+    // Le descripteur et son fichier de données, côte à côte dans le même dossier.
     let flat = fixture("plat.vmdk", "vmdk");
-    std::fs::copy(fixture("plat-flat.vmdk", "vmdk"), flat.with_file_name("plat-flat.vmdk")).unwrap();
+    fixture("plat-flat.vmdk", "vmdk");
     for path in [fixture("clair.vmdk", "vmdk"), fixture("flux.vmdk", "vmdk"), flat] {
         let ev = open(&path);
         assert_eq!(chs(&ev), Some((Chs { cylinders: 28, heads: 16, sectors_per_track: 63 }, "descripteur du VMDK (ddb.geometry)")), "{}", path.display());

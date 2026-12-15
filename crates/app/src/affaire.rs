@@ -2639,7 +2639,12 @@ pub(crate) mod tests {
         let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../engine/tests/fixtures").join(format!("{name}.gz"));
         let mut data = Vec::new();
         flate2::read::GzDecoder::new(std::fs::File::open(&src).unwrap()).read_to_end(&mut data).unwrap();
-        let dir = std::env::temp_dir().join(format!("oexplore-affaire-{}", std::process::id()));
+        // Une copie par appel : les essais tournent en parallèle, et plusieurs
+        // écrivent leur propre archive dans l'image (`overwrite_file`). Partagée,
+        // elle pouvait être réécrite par un autre essai entre deux lectures.
+        static COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("oexplore-affaire-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, data).unwrap();
