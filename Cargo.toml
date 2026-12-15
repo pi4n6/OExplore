@@ -12,6 +12,7 @@ edition = "2021"
 # ultérieure) : voir NOTICE.md et crates/images-cles/NOTICE.md.
 license = "LGPL-3.0-or-later"
 authors = ["pi4n6"]
+repository = "https://github.com/pi4n6/OExplore"
 
 [profile.release]
 opt-level = 3

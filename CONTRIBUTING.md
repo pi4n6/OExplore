@@ -33,6 +33,10 @@ cargo deny check
 L'intégration continue refait ces vérifications sous Linux, Windows et macOS,
 ainsi que `cargo vet`, la compilation reproductible et l'essai de robustesse.
 
+Ces commandes utilisent la version de Rust fixée dans `rust-toolchain.toml`,
+la même que l'intégration continue : un avertissement de Clippy vu chez vous
+est celui que verra l'intégration continue, et inversement.
+
 - Chaque correction ou fonction a son essai. Pour un format, l'essai porte sur
   un échantillon fabriqué par un outil de référence, avec le script de
   fabrication dans `tests/fixtures/fabrication/`, et les valeurs attendues

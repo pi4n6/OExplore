@@ -23,7 +23,7 @@ url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/audits.toml"
 
 [[exemptions.ab_glyph]]
-version = "0.2.32"
+version = "0.2.33"
 criteria = "safe-to-deploy"
 
 [[exemptions.ab_glyph_rasterizer]]
@@ -943,7 +943,7 @@ version = "1.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.owned_ttf_parser]]
-version = "0.25.1"
+version = "0.25.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.parking_lot]]
@@ -1003,7 +1003,7 @@ version = "1.1.13"
 criteria = "safe-to-deploy"
 
 [[exemptions.pin-project-lite]]
-version = "0.2.17"
+version = "0.2.19"
 criteria = "safe-to-deploy"
 
 [[exemptions.piper]]
@@ -1171,19 +1171,19 @@ version = "1.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_core]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_derive]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_json]]
-version = "1.0.154"
+version = "1.0.157"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_repr]]

@@ -16,6 +16,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Même version que rust-toolchain.toml : les deux se changent ensemble.
+  RUST_VERSION: "1.97.0"
 
 jobs:
   essais:
@@ -30,7 +32,9 @@ jobs:
         with:
           # Le numéro de commit est inscrit dans les journaux et les rapports.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
       - name: Bibliothèques de l'interface (Linux)
         if: runner.os == 'Linux'
@@ -53,8 +57,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Bibliothèques de l'interface (Linux)
@@ -84,7 +89,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       - run: cargo install cargo-vet --locked
       - run: cargo vet --locked
 
@@ -95,7 +102,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       - run: cargo install cargo-cyclonedx --locked
       - run: cargo cyclonedx --format json --spec-version 1.5 --describe binaries --target all
       - uses: actions/upload-artifact@v4
@@ -112,7 +121,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       - name: Bibliothèques de l'interface
         run: |
           sudo apt-get update
@@ -124,7 +135,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
       # Sans optimisation : les débordements arithmétiques sont vérifiés. Graine
       # tirée du numéro d'exécution, pour couvrir des cas nouveaux à chaque fois ;
@@ -139,7 +152,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
-      - run: cargo install cargo-fuzz --locked
+      - run: cargo +nightly install cargo-fuzz --locked
       - name: Dix minutes par cible
         run: |
           for t in systemes_de_fichiers conteneurs disques_virtuels dechiffrement_et_decompression aff4 signatures images_cles pair_a_pair; do

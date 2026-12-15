@@ -1,0 +1,16 @@
+# Version de Rust avec laquelle OExplore est compilé, vérifié et essayé.
+# rustup l'installe d'elle-même au premier appel de cargo dans le dépôt.
+#
+# Elle est fixée pour deux raisons :
+# - une compilation reproductible suppose le même compilateur : un tiers qui
+#   veut retrouver un exécutable livré doit savoir lequel utiliser ;
+# - chaque version de Clippy ajoute des règles, qui feraient échouer
+#   l'intégration continue alors que le code n'a pas changé.
+#
+# Pour passer à une version plus récente : changer le numéro ici et dans
+# .github/workflows/ci.yml (RUST_VERSION), corriger ce que Clippy signale,
+# puis relancer tous les essais.
+[toolchain]
+channel = "1.97.0"
+components = ["clippy"]
+profile = "minimal"

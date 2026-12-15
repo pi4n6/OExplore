@@ -7,7 +7,8 @@ courriels et des bases de données, traces laissées par le système et les
 navigateurs. La preuve n'est jamais modifiée.
 
 [![Licence : LGPL v3 ou ultérieure](https://img.shields.io/badge/licence-LGPL--3.0--or--later-blue.svg)](COPYING.LESSER)
-![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)
+![Rust](https://img.shields.io/badge/Rust-1.97-orange.svg)
+[![Intégration continue](https://github.com/pi4n6/OExplore/actions/workflows/ci.yml/badge.svg)](https://github.com/pi4n6/OExplore/actions/workflows/ci.yml)
 ![Systèmes : Windows, Linux, macOS](https://img.shields.io/badge/syst%C3%A8mes-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)
 
 *[English version](README.en.md)*
@@ -193,8 +194,9 @@ sources.
 
 ### Prérequis
 
-- Une chaîne [Rust](https://rustup.rs) stable récente (le projet est compilé
-  avec Rust 1.97).
+- [Rust](https://rustup.rs), installé avec rustup. La version utilisée,
+  Rust 1.97, est fixée dans `rust-toolchain.toml` : rustup la télécharge
+  d'elle-même à la première compilation.
 - Linux : les bibliothèques de développement de l'interface.
 
   ```sh
@@ -208,7 +210,7 @@ sources.
 ### Compilation
 
 ```sh
-git clone https://github.com/COMPTE/OExplore.git
+git clone https://github.com/pi4n6/OExplore.git
 cd OExplore
 cargo build --release --locked
 ```
@@ -320,6 +322,7 @@ supply-chain/    relectures des dépendances (cargo vet)
 outils/          compilation reproductible
 docs/            capture d'écran
 SIGNATURES.md    formats reconnus par signature
+rust-toolchain.toml  version de Rust utilisée
 ```
 
 ## Contribuer

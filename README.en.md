@@ -7,7 +7,8 @@ traces left by the operating system and web browsers. The evidence is never
 modified.
 
 [![License: LGPL v3 or later](https://img.shields.io/badge/license-LGPL--3.0--or--later-blue.svg)](COPYING.LESSER)
-![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)
+![Rust](https://img.shields.io/badge/Rust-1.97-orange.svg)
+[![CI](https://github.com/pi4n6/OExplore/actions/workflows/ci.yml/badge.svg)](https://github.com/pi4n6/OExplore/actions/workflows/ci.yml)
 ![Platforms: Windows, Linux, macOS](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)
 
 *[Version française](README.md)*
@@ -190,8 +191,9 @@ No prebuilt release is published yet: OExplore is built from source.
 
 ### Requirements
 
-- A recent stable [Rust](https://rustup.rs) toolchain (the project is built
-  with Rust 1.97).
+- [Rust](https://rustup.rs), installed with rustup. The version used,
+  Rust 1.97, is pinned in `rust-toolchain.toml`: rustup downloads it
+  automatically on the first build.
 - Linux: the GUI development libraries.
 
   ```sh
@@ -205,7 +207,7 @@ No prebuilt release is published yet: OExplore is built from source.
 ### Build
 
 ```sh
-git clone https://github.com/COMPTE/OExplore.git
+git clone https://github.com/pi4n6/OExplore.git
 cd OExplore
 cargo build --release --locked
 ```
@@ -317,6 +319,7 @@ supply-chain/    dependency reviews (cargo vet)
 outils/          reproducible build
 docs/            screenshot
 SIGNATURES.md    formats recognized by signature
+rust-toolchain.toml  Rust version used
 ```
 
 ## Contributing
