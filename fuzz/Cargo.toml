@@ -1,0 +1,94 @@
+# Cibles de fuzzing (cargo-fuzz, libFuzzer) : à lancer avec une chaîne nightly,
+# depuis la racine du dépôt :
+#
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run systemes_de_fichiers -- -max_total_time=3600
+#   cargo +nightly fuzz run conteneurs
+#   cargo +nightly fuzz run disques_virtuels
+#   cargo +nightly fuzz run dechiffrement_et_decompression
+#   cargo +nightly fuzz run aff4
+#   cargo +nightly fuzz run signatures
+#   cargo +nightly fuzz run images_cles
+#   cargo +nightly fuzz run pair_a_pair
+#
+# Les images d'essai de crates/engine/tests/fixtures (décompressées) font de
+# bons points de départ : `fuzz/corpus/<cible>/`.
+[package]
+name = "oexplore-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oexplore-engine = { path = "../crates/engine" }
+oexplore-images-cles = { path = "../crates/images-cles" }
+# Construction des archives ZIP de la cible aff4 (CRC-32).
+flate2 = "1"
+
+# Crate indépendant de l'espace de travail principal.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[[bin]]
+name = "systemes_de_fichiers"
+path = "fuzz_targets/systemes_de_fichiers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "conteneurs"
+path = "fuzz_targets/conteneurs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "disques_virtuels"
+path = "fuzz_targets/disques_virtuels.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dechiffrement_et_decompression"
+path = "fuzz_targets/dechiffrement_et_decompression.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aff4"
+path = "fuzz_targets/aff4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signatures"
+path = "fuzz_targets/signatures.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "images_cles"
+path = "fuzz_targets/images_cles.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pair_a_pair"
+path = "fuzz_targets/pair_a_pair.rs"
+test = false
+doc = false
+bench = false

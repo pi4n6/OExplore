@@ -1,0 +1,54 @@
+target/
+
+# Dossier des fichiers temporaires d'OExplore, créé à côté de l'exécutable.
+OExplore-temporaire/
+
+# Preuves : une image, un vidage mémoire ou une boîte aux lettres d'une affaire
+# n'a rien à faire dans le dépôt. Les échantillons d'essai, fabriqués pour le
+# projet, sont rangés dans crates/*/tests/fixtures/ (réintégrés plus bas).
+*.E0[0-9]
+*.e0[0-9]
+*.E[1-9][0-9]
+*.Ex01
+*.L01
+*.Lx01
+*.s01
+*.AD1
+*.dd
+*.raw
+*.img
+*.bin
+*.00[0-9]
+*.aff
+*.aff4
+*.af4
+*.vmdk
+*.vhd
+*.vhdx
+*.qcow
+*.qcow2
+*.vdi
+*.dmg
+*.iso
+*.mem
+*.vmem
+*.dmp
+*.lime
+*.pst
+*.ost
+!crates/*/tests/fixtures/**
+
+# Résultats d'examen : affaires, exports, rapports, manifestes.
+oexplore_case*.json
+oexplore_export_*
+oexplore_carving_*
+oexplore-affaire*
+
+# Éditeurs et systèmes.
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+.idea/
+.vscode/

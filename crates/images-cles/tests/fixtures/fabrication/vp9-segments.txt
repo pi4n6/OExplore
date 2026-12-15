@@ -1,0 +1,6 @@
+image=0,segments=abs,segq=10/50/100/150/200/250/0/30,segf=0/10/20/30/40/50/60/63,niveau=30
+image=1,segments=rel,segq=-33/40/-10/0/100/-/-/-,segf=-/5/-5/63/-63/-/-/-,temporel=1,niveau=32
+image=2,segref=1/2/3/0/1/2/3/0,niveau=20,netteté=6
+image=0,cachee=2,segments=rel,segq=-/-/-/-/-/-/-/-,segf=20/20/20/20/20/20/20/20,niveau=10
+image=1,segsaut=1/0/0/0/0/0/0/0,niveau=20
+image=2,segments=abs,segq=60/60/60/60/60/60/60/60,segsaut=0/1/1/0/1/0/0/0,niveau=25

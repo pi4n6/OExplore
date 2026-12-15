@@ -1,0 +1,59 @@
+name: Anomalie / Bug
+description: Un résultat faux, un plantage, un blocage. A wrong result, a crash, a hang.
+labels: ["anomalie"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Ne joignez jamais une vraie preuve**, ni une capture qui en montre le contenu, même anonymisée.
+        Décrivez le support (format, système de fichiers, taille) ou joignez un fichier fabriqué qui reproduit le défaut.
+        Une faille de sécurité se signale en privé : voir SECURITY.md.
+
+        **Never attach real evidence** or a screenshot showing its content. Describe the medium or attach a crafted file that reproduces the problem.
+  - type: input
+    id: version
+    attributes:
+      label: Version et commit / Version and commit
+      description: Fenêtre « À propos », ou `oexplore-cli --version`.
+      placeholder: "0.2.0 (abc1234)"
+    validations:
+      required: true
+  - type: dropdown
+    id: systeme
+    attributes:
+      label: Système du poste d'examen / Examiner's OS
+      options:
+        - Windows
+        - Linux
+        - macOS
+    validations:
+      required: true
+  - type: textarea
+    id: support
+    attributes:
+      label: Support examiné / Examined medium
+      description: Format (E01, dd, AFF4, VHDX, disque du poste…), table de partitions, systèmes de fichiers, outil d'acquisition.
+    validations:
+      required: true
+  - type: textarea
+    id: etapes
+    attributes:
+      label: Étapes / Steps to reproduce
+      placeholder: |
+        1. Ouvrir l'image…
+        2. Lancer « Identifier les types par signature »…
+    validations:
+      required: true
+  - type: textarea
+    id: attendu
+    attributes:
+      label: Résultat attendu, résultat obtenu / Expected and actual result
+      description: Si un autre outil donne un autre résultat (The Sleuth Kit, X-Ways, Autopsy…), dites lequel et ce qu'il donne.
+    validations:
+      required: true
+  - type: textarea
+    id: journal
+    attributes:
+      label: Journal / Log
+      description: Lignes utiles du journal d'OExplore (panneau Journal). Retirez les noms et chemins propres à l'affaire.
+      render: text

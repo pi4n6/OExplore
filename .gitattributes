@@ -1,0 +1,41 @@
+# Fins de ligne LF partout, sous Windows aussi : plusieurs essais comparent des
+# fichiers octet pour octet (SIGNATURES.md avec la table des signatures,
+# valeurs attendues des échantillons).
+* text=auto eol=lf
+
+# Binaires : images disque compressées, archives, vidéos, polices.
+*.gz    binary
+*.7z    binary
+*.zip   binary
+*.ttf   binary
+*.mkv   binary
+*.mp4   binary
+*.mov   binary
+*.m4v   binary
+*.3gp   binary
+*.avi   binary
+*.ivf   binary
+*.avif  binary
+*.webm  binary
+*.ogv   binary
+*.rm    binary
+*.flv   binary
+*.wmv   binary
+*.vob   binary
+*.mxf   binary
+*.mpg   binary
+*.m1v   binary
+*.m2v   binary
+*.m2ts  binary
+*.dav   binary
+*.dat   binary
+*.264   binary
+*.265   binary
+# Flux MPEG-TS, pas du TypeScript.
+*.ts    binary
+
+# Échantillons d'essai : hors des statistiques de langages de GitHub.
+crates/*/tests/fixtures/** linguist-vendored
+# Tables écrites par les scripts d'outils/ : marquées comme générées.
+crates/images-cles/src/tables_*.rs linguist-generated
+crates/images-cles/src/h264/tables.rs linguist-generated

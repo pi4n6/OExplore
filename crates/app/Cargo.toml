@@ -1,0 +1,62 @@
+[package]
+name = "oexplore"
+description = "OExplore — visionneuse forensique d'images disque"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+oexplore-engine = { path = "../engine" }
+oexplore-images-cles = { path = "../images-cles" }
+# « persistence » : réglages d'affichage gardés d'un lancement à l'autre (app.ron).
+eframe = { version = "0.33", default-features = false, features = ["glow", "x11", "wayland", "default_fonts", "accesskit", "persistence"] }
+egui_extras = "0.33"
+egui_dock = "0.18"
+rfd = "0.17"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp", "tiff", "ico"] }
+# HEIF / HEIC (photos d'iPhone et d'appareils récents), en Rust pur :
+# zune-heic d'abord, rapide et sobre en mémoire ; heic-decoder en repli,
+# pour la chrominance 4:2:2 et 4:4:4 et les fichiers à plusieurs blocs de données.
+zune-heic = "0.5"
+heic-decoder = "0.1.1"
+hayro = "0.9"
+serde = { version = "1", features = ["derive"] }
+# Courriels : messages EML (MIME, jeux de caractères anciens compris) et boîtes mbox.
+mail-parser = { version = "0.11", features = ["full_encoding"] }
+encoding_rs = "0.8"
+# Messages Outlook isolés (.msg) : fichiers OLE (Compound File), lus en flux.
+cfb = "0.10"
+# Boîtes PST et OST d'Outlook. Copie non officielle de `outlook-pst` 1.2.0 de
+# Microsoft, qui y ajoute le format OST d'Outlook 2013 et suivants et deux
+# correctifs sans lesquels de vrais PST ne s'ouvrent pas. Même nom de
+# bibliothèque : revenir à la version de Microsoft tient à cette ligne.
+# Version figée ; ses différences avec l'original ont été relues.
+outlook-pst = { package = "outlook-pst-ost", version = "=1.3.0" }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1.13.1"
+# Jetons du service local de diffusion : aléa du système.
+getrandom = "0.3"
+# Erreurs des traitements (ouverture en mode logique).
+anyhow = "1"
+libloading = "0.9.0"
+kamadak-exif = "0.6.2"
+# Fuseaux horaires (Réglages > Paramètres > Horodatage) : règles IANA, heure
+# d'été et changements d'autrefois compris. La base est celle intégrée à
+# OExplore (jiff-tzdb), jamais celle du système : un même fuseau donne les
+# mêmes dates sur tous les postes d'examen. « tz-system » sert seulement à
+# proposer le fuseau du poste d'examen ; jiff-tzdb, à dire la version de la base.
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
+jiff-tzdb = "1.0.0"
+# Vignettes des documents (texte, bureautique, conteneurs, courriels…) : leur
+# page est dessinée en Rust, sur un fil de travail, avec les polices de
+# l'interface (Atkinson Hyperlegible) et, en secours, celles d'egui (Ubuntu,
+# Noto Emoji). Les deux crates étaient déjà dans l'arbre, par egui (epaint),
+# aux mêmes versions.
+ab_glyph = "0.2.32"
+epaint_default_fonts = "0.33.3"
+# Rapport d'examen en PDF : compression zlib des flux (polices, pages). Déjà
+# une dépendance du moteur, à la même version : aucun paquet nouveau. Sert
+# aussi aux essais (décompression des images d'essai du moteur).
+flate2 = "1"

@@ -1,0 +1,22 @@
+[package]
+name = "oexplore-images-cles"
+description = "Images clés d'une vidéo, décodées seules et en Rust sûr : vignettes sans lecteur ni décodeur en C"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+# Déjà utilisé par OExplore pour les photos HEIC : une image clé HEVC est une
+# image de même nature. Version figée : la crate est jeune, une version
+# nouvelle se relit avant d'être adoptée.
+heic-decoder = "=0.1.1"
+# Décodeur JPEG d'OExplore (zune-jpeg), pour le MJPEG.
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# Vidéos d'essai DV compressées (`.gz`), déjà utilisé par OExplore.
+flate2 = "1"

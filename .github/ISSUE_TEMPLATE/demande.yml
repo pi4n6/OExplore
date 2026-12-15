@@ -1,0 +1,21 @@
+name: Demande de fonction / Feature request
+description: Un format, un artefact, un traitement à ajouter. A format, artifact or processing step to add.
+labels: ["demande"]
+body:
+  - type: textarea
+    id: besoin
+    attributes:
+      label: Besoin / Need
+      description: Ce que vous cherchez à établir pendant l'examen, et pourquoi OExplore ne le permet pas aujourd'hui.
+    validations:
+      required: true
+  - type: textarea
+    id: reference
+    attributes:
+      label: Références / References
+      description: Documentation du format, outil de référence qui le lit déjà, échantillons publics (avec leur licence).
+  - type: textarea
+    id: validation
+    attributes:
+      label: Comment le vérifier / How to verify it
+      description: Comment fabriquer un échantillon d'essai, et quel outil donnerait les valeurs attendues.

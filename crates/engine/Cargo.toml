@@ -1,0 +1,55 @@
+[package]
+name = "oexplore-engine"
+description = "Moteur d'analyse forensique : images disque, volumes, systèmes de fichiers, signatures, entropie"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "oexplore-cli"
+path = "src/bin/cli.rs"
+
+[dependencies]
+anyhow = "1"
+ewf = "0.4"
+# AFF4 : lu par le moteur lui-même (`aff4`). Décompression des blocs : snappy
+# (Evimetry, pyaff4) et LZ4 (c-aff4, pyaff4) ; BLAKE2b pour les empreintes
+# que le standard prévoit.
+snap = "1"
+lz4_flex = "0.11"
+blake2 = "0.10"
+# Décompression decmpfs (zlib, LZVN, LZFSE) des fichiers APFS et HFS+.
+cmpfs = "0.1"
+# Déchiffrement FileVault (APFS) : AES-XTS, enveloppe de clé, PBKDF2.
+aes = "0.8"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+# Entrées ZIP chiffrées en AES (WinZip) : code d'authentification HMAC-SHA1.
+# Déjà dans l'arbre des dépendances (par pbkdf2) : aucun paquet nouveau.
+hmac = "0.12"
+# Déverrouillage LUKS2 : dérivation de clé Argon2 (i, id), en Rust pur.
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+regex = "1.13.1"
+serde_json = "1.0.154"
+# Objets enfants des conteneurs (`container`), décodés à la lecture, en Rust pur :
+# Deflate, zlib et gzip, bzip2, XZ, LZMA et lzip, Zstandard, archives 7-Zip ;
+# LZ4 et Snappy (`lz4_flex`, `snap`, ci-dessus) ; LZFSE et LZVN d'Apple
+# (`lzfse_rust`, déjà présent par `cmpfs` : aucune bibliothèque de plus).
+flate2 = "1"
+bzip2-rs = "0.1"
+# 0.19 : la version qu'emploie sevenz-rust2 0.21, pour un seul décodeur LZMA dans l'arbre.
+lzma-rust2 = { version = "0.19", default-features = false, features = ["std", "xz", "lzip", "optimization"] }
+lzfse_rust = "0.2"
+ruzstd = "0.9"
+# 0.21.1 et suivantes : RUSTSEC-2026-0624 (extraction hors du dossier choisi) corrigé.
+# « aes256 » : archives chiffrées, avec les mots de passe donnés par l'examinateur.
+sevenz-rust2 = { version = "0.21.6", default-features = false, features = ["ppmd", "deflate", "aes256"] }
+
+[dev-dependencies]
+# Essais seulement : de vraies bases fabriquées par SQLite, que le lecteur
+# (en Rust pur, sans SQLite) doit relire à l'identique.
+rusqlite = { version = "0.43.0", features = ["bundled"] }

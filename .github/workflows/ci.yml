@@ -1,0 +1,152 @@
+# Intégration continue : compilation et essais sur les trois systèmes visés,
+# lints sans avertissement, politique des dépendances (vulnérabilités connues,
+# licences, sources), et essai de robustesse renforcé.
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Chaque lundi : nouvelles vulnérabilités publiées sur les dépendances.
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  essais:
+    name: Essais (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Le numéro de commit est inscrit dans les journaux et les rapports.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Bibliothèques de l'interface (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+      - name: Compilation
+        run: cargo build --workspace --all-targets --locked
+      - name: Essais
+        run: cargo test --workspace --locked
+      - name: Version
+        run: cargo run --locked -p oexplore-engine --bin oexplore-cli -- --version
+
+  lints:
+    name: Clippy
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Bibliothèques de l'interface (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+      # Sur chaque système : le code propre à Windows et à macOS n'est vérifié
+      # que là.
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  dependances:
+    name: Dépendances (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+
+  # Relectures des dépendances (cargo vet) : chaque dépendance doit être
+  # couverte par un audit importé (Mozilla, Google, Bytecode Alliance…), par
+  # un audit propre au projet (supply-chain/audits.toml) ou par une exemption
+  # datée, à résorber.
+  vet:
+    name: Relectures (cargo vet)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-vet --locked
+      - run: cargo vet --locked
+
+  # Inventaire des composants (SBOM, CycloneDX 1.5) de chaque exécutable,
+  # joint aux produits de l'intégration continue.
+  sbom:
+    name: Inventaire des composants (SBOM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-cyclonedx --locked
+      - run: cargo cyclonedx --format json --spec-version 1.5 --describe binaries --target all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: "**/*.cdx.json"
+
+  # Compilation reproductible : deux compilations du même commit, dans deux
+  # dossiers différents, doivent donner des exécutables identiques.
+  reproductible:
+    name: Compilation reproductible
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Bibliothèques de l'interface
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+      - run: outils/compilation-reproductible.sh
+
+  robustesse:
+    name: Robustesse renforcée
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Sans optimisation : les débordements arithmétiques sont vérifiés. Graine
+      # tirée du numéro d'exécution, pour couvrir des cas nouveaux à chaque fois ;
+      # elle figure dans le message d'un échec pour le rejouer.
+      - name: Images et conteneurs altérés
+        run: OEXPLORE_MUTATIONS=400 OEXPLORE_GRAINE=${{ github.run_id }} cargo test --locked -p oexplore-engine --test robustesse -- --nocapture
+
+  fuzzing:
+    name: Fuzzing (court)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - name: Dix minutes par cible
+        run: |
+          for t in systemes_de_fichiers conteneurs disques_virtuels dechiffrement_et_decompression aff4 signatures images_cles pair_a_pair; do
+            cargo +nightly fuzz run "$t" -- -max_total_time=600
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: cas-fuzzing
+          path: fuzz/artifacts/

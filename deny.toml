@@ -1,0 +1,81 @@
+# Politique des dépendances, vérifiée par `cargo deny check` (et en intégration
+# continue). Un logiciel d'analyse forensique lit des données hostiles : ses
+# dépendances (décodeurs, décompresseurs) font partie de la surface d'attaque
+# et doivent être suivies.
+
+[graph]
+# Les trois systèmes visés par l'interface.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+# Base RustSec : toute vulnérabilité connue fait échouer la vérification ; une
+# exception ne s'ajoute ici qu'avec sa justification et sa date.
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+ignore = [
+]
+
+[licenses]
+# Licences compatibles avec celle du projet (LGPL 3 ou ultérieure) et sa
+# diffusion binaire. Apache-2.0 l'est avec la LGPL 3. Refusées : GPL (elle
+# ferait passer tout OExplore sous GPL) et LGPL 2.1 seule, sans « ou
+# ultérieure ». Les crates du projet (`publish = false`) ne sont pas vérifiées.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+]
+confidence-threshold = 0.8
+exceptions = [
+    # Polices par défaut d'egui (interface) : licences de polices, sans effet
+    # sur le code.
+    { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+# Plusieurs versions d'une même bibliothèque : signalé, pas bloquant (l'arbre
+# d'eframe en impose quelques-unes).
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+allow-wildcard-paths = true
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = [
+    # Bibliothèques réseau : OExplore travaille hors ligne. Leur apparition dans
+    # l'arbre doit être une décision consciente, pas un effet de bord.
+    { crate = "reqwest", reason = "OExplore ne fait aucune requête réseau" },
+    { crate = "hyper", reason = "OExplore ne fait aucune requête réseau" },
+    { crate = "ureq", reason = "OExplore ne fait aucune requête réseau" },
+    { crate = "curl", reason = "OExplore ne fait aucune requête réseau" },
+]
+
+[sources]
+# Seul crates.io : pas de dépôt Git ni de registre tiers.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/app", "crates/images-cles"]
+# Cibles de fuzzing : crate à part, compilé par cargo-fuzz (nightly).
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+# Tout OExplore est sous LGPL 3 ou ultérieure (COPYING.LESSER, qui complète
+# COPYING). Plusieurs décodeurs vidéo sont écrits d'après FFmpeg (LGPL 2.1 ou
+# ultérieure) : voir NOTICE.md et crates/images-cles/NOTICE.md.
+license = "LGPL-3.0-or-later"
+authors = ["pi4n6"]
+
+[profile.release]
+opt-level = 3
+debug = false
+strip = true
+# Débordements arithmétiques vérifiés aussi en version optimisée : sur une
+# structure falsifiée, un calcul replié désignerait silencieusement d'autres
+# données (bien réelles) du support ; vérifié, il devient une erreur rattrapée
+# et signalée (« structure incohérente »). Limité au code d'OExplore : les
+# décodeurs tiers gardent leurs performances.
+[profile.release.package.oexplore-engine]
+overflow-checks = true
+
+[profile.release.package.oexplore]
+overflow-checks = true
+
+[profile.release.package.oexplore-images-cles]
+overflow-checks = true
+
+# Les dépendances (décodage d'images, rendu PDF, zlib) restent optimisées même
+# en mode debug, sinon l'interface est inutilisable sur de grosses images.
+[profile.dev.package."*"]
+opt-level = 2
