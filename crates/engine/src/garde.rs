@@ -205,7 +205,14 @@ mod tests {
         let d = std::env::temp_dir().join(format!("oexplore-garde-moteur-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::canonicalize(d).unwrap()
+        // Sous Windows, la forme canonique (`\\?\C:\…`) ne reconnaît ni « / »
+        // ni « .. » : les chemins des essais, écrits avec « / », y deviendraient
+        // des noms de fichiers. La garde rend canoniques les chemins qu'elle compare.
+        if cfg!(windows) {
+            d
+        } else {
+            std::fs::canonicalize(d).unwrap()
+        }
     }
 
     fn guarded(format: ImageFormat, path: &Path) -> Guarded {

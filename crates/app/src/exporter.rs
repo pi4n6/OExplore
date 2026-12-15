@@ -628,6 +628,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oexplore-exporter-homonymes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Rep/Sous")).unwrap();
+        // Windows et macOS (par défaut) ne distinguent pas la casse : « SOUS »
+        // y serait « Sous », et le cas ne peut pas être fabriqué sur le disque
+        // de l'essai. Il vient d'une preuve (ext4…), et reste vérifié sous Linux.
+        if dir.join("Rep/SOUS").exists() {
+            eprintln!("système de fichiers insensible à la casse : essai sans objet ici");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         std::fs::create_dir_all(dir.join("Rep/SOUS")).unwrap();
         std::fs::write(dir.join("Rep/Sous/x.txt"), b"x").unwrap();
         std::fs::write(dir.join("Rep/SOUS/y.txt"), b"y").unwrap();
@@ -777,7 +785,8 @@ mod tests {
         // L'exemple : le premier fichier exporté, à son chemin d'origine.
         let premier = elements(&ev, &[docs], false).into_iter().find(|k| !ev.volumes[0].node(k.1).is_dir).unwrap();
         let chemin = ev.volumes[0].catalog.path(premier.1);
-        let exemple = trf!("Par exemple : {}", "For example: {}", dir.join(safe_name(&ev.volumes[0].place())).join(chemin.trim_start_matches('/')).display());
+        let cible = chemin.split('/').filter(|c| !c.is_empty()).fold(dir.join(safe_name(&ev.volumes[0].place())), |p, c| p.join(c));
+        let exemple = trf!("Par exemple : {}", "For example: {}", cible.display());
         assert!(textes.contains(&exemple), "{exemple} : {textes:#?}");
         assert_eq!(f.conteneurs, 1, "l'archive extraite est signalée");
         assert_eq!(f.apercu.map(|c| (c.apercu.fichiers, c.apercu.dossiers)), Some((3, 3)));

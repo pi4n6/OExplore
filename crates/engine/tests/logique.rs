@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use oexplore_engine::carve::{self, CarveError, CarveOptions};
-use oexplore_engine::catalog::{F_HIDDEN, F_SYMLINK, ROOT};
+#[cfg(unix)]
+use oexplore_engine::catalog::F_SYMLINK;
+use oexplore_engine::catalog::{F_HIDDEN, ROOT};
 use oexplore_engine::source::ImageFormat;
 use oexplore_engine::volume::FsKind;
 use oexplore_engine::{hash, open_logical};

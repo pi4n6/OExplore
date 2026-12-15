@@ -503,10 +503,15 @@ mod tests {
         // Un dossier MacOS hors d'un paquet n'est qu'un dossier.
         assert_eq!(dossier_de(Path::new("/srv/MacOS/oexplore"), None), Some(p("/srv/MacOS")));
         assert_eq!(dossier_de(Path::new("/srv/Contents/MacOS/oexplore"), None), Some(p("/srv/Contents/MacOS")));
-        let image = (Path::new("/media/cle/OExplore.AppImage"), Path::new("/tmp/.mount_OExplAbCd"));
-        assert_eq!(dossier_de(Path::new("/tmp/.mount_OExplAbCd/usr/bin/oexplore"), Some(image)), Some(p("/media/cle")));
-        // APPIMAGE hérité d'un autre programme : l'exécutable n'est pas dans le montage.
-        assert_eq!(dossier_de(Path::new("/opt/outils/oexplore"), Some(image)), Some(p("/opt/outils")));
+        // AppImage : Linux seulement. Sous Windows, un chemin sans lecteur
+        // comme /media/cle n'est pas absolu, et n'est donc pas retenu.
+        #[cfg(unix)]
+        {
+            let image = (Path::new("/media/cle/OExplore.AppImage"), Path::new("/tmp/.mount_OExplAbCd"));
+            assert_eq!(dossier_de(Path::new("/tmp/.mount_OExplAbCd/usr/bin/oexplore"), Some(image)), Some(p("/media/cle")));
+            // APPIMAGE hérité d'un autre programme : l'exécutable n'est pas dans le montage.
+            assert_eq!(dossier_de(Path::new("/opt/outils/oexplore"), Some(image)), Some(p("/opt/outils")));
+        }
     }
 
     /// Par défaut : « OExplore-temporaire » est créé à côté d'OExplore, privé,

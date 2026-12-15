@@ -2273,14 +2273,16 @@ mod tests {
         let elements = crate::exporter::elements(&ev, &[(0, 1)], true);
         let plan = crate::exporter::plan(&ev, &elements, std::path::Path::new("/dest"), true);
         let p = format!("/dest/{}", safe_name(&ev.volumes[0].place()));
-        let paths: Vec<String> = plan.iter().filter(|e| !e.dossier).map(|e| e.dest.display().to_string()).collect();
+        // Comparés avec « / », quel que soit le séparateur du système.
+        let texte = |d: &std::path::Path| d.display().to_string().replace('\\', "/");
+        let paths: Vec<String> = plan.iter().filter(|e| !e.dossier).map(|e| texte(&e.dest)).collect();
         assert!(paths.contains(&format!("{p}/lot.zip")), "{paths:?}");
         assert!(paths.contains(&format!("{p}/lot.zip (objets enfants)/a/b.txt")), "{paths:?}");
         assert!(paths.contains(&format!("{p}/lot.zip (objets enfants)/in.zip")), "{paths:?}");
         assert!(paths.contains(&format!("{p}/lot.zip (objets enfants)/in.zip (objets enfants)/c.txt")), "{paths:?}");
         assert_eq!(paths.len(), 4);
         // Le dossier virtuel « a » de l'archive est recréé.
-        assert!(plan.iter().any(|e| e.dossier && e.dest.display().to_string() == format!("{p}/lot.zip (objets enfants)/a")));
+        assert!(plan.iter().any(|e| e.dossier && texte(&e.dest) == format!("{p}/lot.zip (objets enfants)/a")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

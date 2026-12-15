@@ -44,7 +44,9 @@ jobs:
       - name: Compilation
         run: cargo build --workspace --all-targets --locked
       - name: Essais
-        run: cargo test --workspace --locked
+        # Tous les programmes d'essai tournent, même après un échec : une
+        # exécution montre tous les échecs à la fois.
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Version
         run: cargo run --locked -p oexplore-engine --bin oexplore-cli -- --version
 
