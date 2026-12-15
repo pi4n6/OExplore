@@ -78,3 +78,22 @@ les images disque et les vidages mémoire hors de `tests/fixtures/`.
 ## Signaler une faille
 
 Voir [`SECURITY.md`](SECURITY.md) : jamais dans un ticket public.
+
+## Publier une version
+
+Réservé au mainteneur.
+
+1. Changer `version` dans `[workspace.package]` du `Cargo.toml` racine (par
+   exemple `0.3.0`), puis `cargo build` pour mettre `Cargo.lock` à jour.
+2. Envoyer ce changement et attendre que l'intégration continue soit verte.
+3. Sur GitHub : *Releases > Draft a new release*, étiquette `v0.3.0` (le `v`
+   suivi du numéro de `Cargo.toml`), cible `main`, puis *Publish release*.
+4. Le workflow *Publication* compile les archives pour Linux, Windows et
+   macOS et les joint à la version, avec `SHA256SUMS.txt` et une attestation
+   de provenance. Il refuse une étiquette qui ne correspond pas à
+   `Cargo.toml`. Pour refaire les fichiers d'une version : *Actions >
+   Publication > Run workflow*, avec son étiquette.
+
+Mettre à jour `CARGO_ABOUT_VERSION` dans
+`.github/workflows/publication.yml` se fait comme une mise à jour de
+dépendance : relire ce qui change dans `THIRD-PARTY-LICENSES.txt`.

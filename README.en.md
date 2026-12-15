@@ -187,9 +187,61 @@ writing anything, at any depth:
 
 ## Installation
 
-No prebuilt release is published yet: OExplore is built from source.
+### Download
 
-### Requirements
+Each published version provides, under
+[Releases](https://github.com/pi4n6/OExplore/releases), one archive per
+system:
+
+| System | File | Executables |
+|---|---|---|
+| Windows 10 or 11, x86-64 | `OExplore-<version>-windows-x86_64.zip` | `oexplore.exe`, `oexplore-cli.exe`, `oexplore-carve.exe` |
+| macOS 11 or later, Apple Silicon and Intel | `OExplore-<version>-macos.zip` | `OExplore.app`, `oexplore-cli`, `oexplore-carve` |
+| Linux x86-64, glibc 2.35 or later (Ubuntu 22.04, Debian 12 and later) | `OExplore-<version>-linux-x86_64.tar.gz` | `oexplore`, `oexplore-cli`, `oexplore-carve` |
+
+Each archive also holds the licenses, the third-party notices
+(`THIRD-PARTY-LICENSES.txt`) and a build record (`COMPILATION.txt`: commit,
+Rust version, hashes of the executables). Extract it anywhere, for example on
+an examiner's drive: nothing is installed.
+
+The executables are not signed by a recognized publisher (that signature is
+paid for). On first launch:
+
+- **Windows**: SmartScreen shows "Windows protected your PC". Click *More
+  info*, then *Run anyway*.
+- **macOS**: the system first refuses to open the application. Open *System
+  Settings > Privacy & Security*, then click *Open Anyway*. Up to macOS 14,
+  right-clicking the application and choosing *Open* is enough. From the
+  command line: `xattr -dr com.apple.quarantine OExplore.app`.
+- **Linux**: `tar xzf OExplore-<version>-linux-x86_64.tar.gz`, then
+  `./oexplore`. The interface needs the usual desktop graphics libraries
+  (libxkbcommon, Wayland or X11, OpenGL).
+
+### Verifying a download
+
+Before trusting an examination tool, check that it comes from this
+repository. Each version publishes `SHA256SUMS.txt`, the hashes of its
+archives, and a signed provenance attestation: which workflow produced the
+archive, and from which commit.
+
+```sh
+sha256sum -c SHA256SUMS.txt --ignore-missing      # Linux
+shasum -a 256 OExplore-<version>-macos.zip        # macOS, to compare
+gh attestation verify OExplore-<version>-linux-x86_64.tar.gz -R pi4n6/OExplore
+```
+
+On Windows: `Get-FileHash OExplore-<version>-windows-x86_64.zip` in
+PowerShell, to compare with `SHA256SUMS.txt`. The last command needs
+[GitHub CLI](https://cli.github.com).
+
+The Linux executables are reproducible: rebuilt from the same commit, in the
+same environment (`ubuntu:22.04` container, Rust from `rust-toolchain.toml`),
+they give the hashes recorded in `COMPILATION.txt`. The steps are at the end
+of that file.
+
+### Building from source
+
+Requirements:
 
 - [Rust](https://rustup.rs), installed with rustup. The version used,
   Rust 1.97, is pinned in `rust-toolchain.toml`: rustup downloads it
@@ -204,7 +256,7 @@ No prebuilt release is published yet: OExplore is built from source.
 - Windows: the Visual Studio C++ build tools (MSVC).
 - macOS: the Xcode command line tools.
 
-### Build
+Build:
 
 ```sh
 git clone https://github.com/pi4n6/OExplore.git
@@ -316,10 +368,12 @@ crates/
   images-cles/   video key frames, decoded in safe Rust
 fuzz/            fuzzing targets (cargo-fuzz)
 supply-chain/    dependency reviews (cargo vet)
-outils/          reproducible build
+outils/          reproducible build, release packaging
+.github/         continuous integration, release publishing
 docs/            screenshot
 SIGNATURES.md    formats recognized by signature
 rust-toolchain.toml  Rust version used
+about.toml       third-party license notices (cargo about)
 ```
 
 ## Contributing

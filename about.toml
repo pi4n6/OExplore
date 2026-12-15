@@ -1,0 +1,40 @@
+# Mentions de licence des dépendances, jointes à chaque exécutable publié
+# (`cargo about generate`, voir .github/workflows/publication.yml). Même
+# politique que deny.toml : toute licence absente de cette liste fait échouer
+# la génération, et la publication avec elle.
+
+# Dans une alternative (« MIT OR Apache-2.0 »), la première licence de cette
+# liste est retenue.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Zlib",
+    "MIT-0",
+    "0BSD",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    # Polices par défaut d'egui (crate epaint_default_fonts), comme dans deny.toml.
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+
+# Les systèmes des exécutables publiés.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+
+# Seul ce qui entre dans les exécutables : ni les dépendances des essais, ni
+# celles des scripts de compilation. Les crates du projet ont leurs propres
+# fichiers de licence (COPYING, COPYING.LESSER).
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+private = { ignore = true }

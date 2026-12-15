@@ -1,0 +1,183 @@
+# Publication : quand une version est publiée sur GitHub (Releases > Draft a
+# new release > Publish release), compile les exécutables pour Linux, Windows
+# et macOS et les joint à la version, avec les mentions de licence des
+# dépendances, une fiche de compilation, les empreintes SHA-256 des archives
+# et une attestation de provenance (dépôt public seulement).
+#
+# Le numéro de l'étiquette (v0.2.0) doit être celui de Cargo.toml (0.2.0).
+# Pour refaire les fichiers d'une version déjà publiée : Actions > Publication
+# > Run workflow, avec son étiquette.
+name: Publication
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      etiquette:
+        description: "Étiquette d'une version déjà publiée (par exemple v0.2.0)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publication-${{ github.event.release.tag_name || inputs.etiquette }}
+
+env:
+  CARGO_TERM_COLOR: always
+  ETIQUETTE: ${{ github.event.release.tag_name || inputs.etiquette }}
+  # Même version que rust-toolchain.toml et ci.yml.
+  RUST_VERSION: "1.97.0"
+  CARGO_ABOUT_VERSION: "0.9.3"
+
+jobs:
+  controle:
+    name: Étiquette et version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.ETIQUETTE }}
+      - name: L'étiquette porte le numéro de Cargo.toml
+        run: |
+          v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "v$v" != "$ETIQUETTE" ]; then
+            echo "::error::Étiquette $ETIQUETTE, mais Cargo.toml annonce la version $v (étiquette attendue : v$v)."
+            exit 1
+          fi
+
+  # Mentions de licence des dépendances, une seule fois pour les trois systèmes.
+  licences:
+    name: Mentions de licence
+    needs: controle
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.ETIQUETTE }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - run: cargo install cargo-about --locked --features cli --version "$CARGO_ABOUT_VERSION"
+      - run: cargo fetch --locked
+      # Hors ligne : uniquement les fichiers de licence des crates elles-mêmes,
+      # d'où un résultat qui ne dépend que de Cargo.lock.
+      - run: cargo about generate --locked --offline -o THIRD-PARTY-LICENSES.txt outils/licences-tierces.hbs
+      - uses: actions/upload-artifact@v6
+        with:
+          name: licences
+          path: THIRD-PARTY-LICENSES.txt
+
+  # Linux : compilé dans un conteneur Ubuntu 22.04, pour fonctionner avec les
+  # bibliothèques C (glibc 2.35) des distributions des dernières années.
+  linux:
+    name: Compilation (Linux x86_64)
+    needs: licences
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    steps:
+      - name: Outils de compilation et bibliothèques de l'interface
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates curl build-essential pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.ETIQUETTE }}
+          # Les étiquettes servent au numéro inscrit dans les exécutables.
+          fetch-depth: 0
+      # Le dossier appartient à l'utilisateur de la machine, pas à celui du conteneur.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: actions/download-artifact@v6
+        with:
+          name: licences
+      - run: sh outils/emballer.sh linux-x86_64 dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-x86_64
+          path: dist/*
+
+  windows:
+    name: Compilation (Windows x86_64)
+    needs: licences
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.ETIQUETTE }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: actions/download-artifact@v6
+        with:
+          name: licences
+      - run: sh outils/emballer.sh windows-x86_64 dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-x86_64
+          path: dist/*
+
+  # macOS : Apple Silicon et Intel compilés sur la même machine, réunis en
+  # exécutables universels.
+  macos:
+    name: Compilation (macOS)
+    needs: licences
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.ETIQUETTE }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: actions/download-artifact@v6
+        with:
+          name: licences
+      - run: sh outils/emballer.sh macos dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: macos
+          path: dist/*
+
+  publication:
+    name: Fichiers joints à la version
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          path: dist
+          pattern: "{linux-x86_64,windows-x86_64,macos}"
+          merge-multiple: true
+      - name: Empreintes SHA-256
+        working-directory: dist
+        run: |
+          sha256sum OExplore-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      # Attestation signée (Sigstore) : qui a compilé chaque archive, à partir
+      # de quel commit et par quel workflow. Vérification :
+      # gh attestation verify <archive> -R pi4n6/OExplore
+      - name: Attestation de provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: "dist/OExplore-*"
+      - name: Envoi vers la version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$ETIQUETTE" dist/* --repo "$GITHUB_REPOSITORY" --clobber

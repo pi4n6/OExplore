@@ -66,8 +66,10 @@ celles-ci est dans
 | Autres dépendances Rust (crates.io) | dépendances | MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0… : liste autorisée dans `deny.toml`, vérifiée par `cargo deny` ; inventaire dans les SBOM de l'intégration continue |
 
 Un exécutable d'OExplore contient ces dépendances. Qui le diffuse doit y
-joindre leurs mentions de licence. `cargo about` ou les SBOM CycloneDX
-produits par l'intégration continue permettent d'en dresser la liste.
+joindre leurs mentions de licence. Les archives publiées sur GitHub les
+joignent dans `THIRD-PARTY-LICENSES.txt`, produit par `cargo about`
+(configuration `about.toml`, modèle `outils/licences-tierces.hbs`) ; les SBOM
+CycloneDX de l'intégration continue en donnent aussi la liste.
 
 ## Outils externes non fournis
 

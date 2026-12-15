@@ -1,0 +1,33 @@
+OExplore : mentions de licence des composants tiers
+OExplore: third-party license notices
+=====================================================
+
+Ce fichier accompagne les exécutables d'OExplore. Il reprend les licences des
+bibliothèques Rust qu'ils contiennent, avec les crates concernées. OExplore
+lui-même est sous LGPL 3 ou ultérieure (COPYING.LESSER, COPYING) ; le code
+repris de FFmpeg et les polices sont décrits dans NOTICE.md.
+
+This file accompanies the OExplore executables. It lists the licenses of the
+Rust libraries they contain, with the crates concerned. OExplore itself is
+licensed under the LGPL 3 or later (COPYING.LESSER, COPYING); code derived
+from FFmpeg and the fonts are described in NOTICE.md.
+
+Licences / Licenses
+-------------------
+{{#each overview}}
+- {{{name}}} ({{{id}}}) : {{count}}
+{{/each}}
+{{#each licenses}}
+
+
+========================================================================
+{{{name}}} ({{{id}}})
+========================================================================
+
+Crates :
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

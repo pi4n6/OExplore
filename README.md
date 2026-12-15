@@ -189,10 +189,62 @@ Le contenu des conteneurs est rangé sous eux dans l'arborescence, sans rien
 
 ## Installation
 
-Aucune version compilée n'est encore publiée : OExplore se compile depuis les
-sources.
+### Télécharger
 
-### Prérequis
+Chaque version publiée propose, dans les
+[Releases](https://github.com/pi4n6/OExplore/releases), une archive par
+système :
+
+| Système | Fichier | Exécutables |
+|---|---|---|
+| Windows 10 ou 11, x86-64 | `OExplore-<version>-windows-x86_64.zip` | `oexplore.exe`, `oexplore-cli.exe`, `oexplore-carve.exe` |
+| macOS 11 ou plus récent, Apple Silicon et Intel | `OExplore-<version>-macos.zip` | `OExplore.app`, `oexplore-cli`, `oexplore-carve` |
+| Linux x86-64, glibc 2.35 ou plus récente (Ubuntu 22.04, Debian 12 et suivantes) | `OExplore-<version>-linux-x86_64.tar.gz` | `oexplore`, `oexplore-cli`, `oexplore-carve` |
+
+Chaque archive contient aussi les licences, les mentions des composants tiers
+(`THIRD-PARTY-LICENSES.txt`) et une fiche de compilation (`COMPILATION.txt` :
+commit, version de Rust, empreintes des exécutables). Décompressez-la où vous
+voulez, par exemple sur un support de l'examinateur : rien ne s'installe.
+
+Les exécutables ne sont pas signés par un éditeur reconnu (cette signature est
+payante). Au premier lancement :
+
+- **Windows** : SmartScreen affiche « Windows a protégé votre ordinateur ».
+  Cliquez sur *Informations complémentaires*, puis sur *Exécuter quand même*.
+- **macOS** : le système refuse d'abord d'ouvrir l'application. Ouvrez
+  *Réglages Système > Confidentialité et sécurité*, puis cliquez sur *Ouvrir
+  quand même*. Jusqu'à macOS 14, un clic droit sur l'application, puis
+  *Ouvrir*, suffit. En ligne de commande : `xattr -dr com.apple.quarantine
+  OExplore.app`.
+- **Linux** : `tar xzf OExplore-<version>-linux-x86_64.tar.gz`, puis
+  `./oexplore`. L'interface demande les bibliothèques graphiques d'un poste de
+  bureau (libxkbcommon, Wayland ou X11, OpenGL).
+
+### Vérifier un téléchargement
+
+Avant de vous fier à un outil d'examen, vérifiez qu'il provient de ce dépôt.
+Chaque version publie `SHA256SUMS.txt`, les empreintes de ses archives, et une
+attestation de provenance signée : quel workflow a produit l'archive, et à
+partir de quel commit.
+
+```sh
+sha256sum -c SHA256SUMS.txt --ignore-missing      # Linux
+shasum -a 256 OExplore-<version>-macos.zip        # macOS, à comparer
+gh attestation verify OExplore-<version>-linux-x86_64.tar.gz -R pi4n6/OExplore
+```
+
+Sous Windows : `Get-FileHash OExplore-<version>-windows-x86_64.zip` dans
+PowerShell, à comparer à `SHA256SUMS.txt`. La dernière commande demande
+[GitHub CLI](https://cli.github.com).
+
+Les exécutables Linux sont reproductibles : recompilés depuis le même commit,
+dans le même environnement (conteneur `ubuntu:22.04`, Rust de
+`rust-toolchain.toml`), ils donnent les empreintes inscrites dans
+`COMPILATION.txt`. La marche à suivre figure à la fin de ce fichier.
+
+### Compiler depuis les sources
+
+Prérequis :
 
 - [Rust](https://rustup.rs), installé avec rustup. La version utilisée,
   Rust 1.97, est fixée dans `rust-toolchain.toml` : rustup la télécharge
@@ -207,7 +259,7 @@ sources.
 - Windows : les outils de compilation C++ de Visual Studio (MSVC).
 - macOS : les outils en ligne de commande de Xcode.
 
-### Compilation
+Compilation :
 
 ```sh
 git clone https://github.com/pi4n6/OExplore.git
@@ -319,10 +371,12 @@ crates/
   images-cles/   images clés des vidéos, décodées en Rust sûr
 fuzz/            cibles de fuzzing (cargo-fuzz)
 supply-chain/    relectures des dépendances (cargo vet)
-outils/          compilation reproductible
+outils/          compilation reproductible, emballage des versions
+.github/         intégration continue, publication des versions
 docs/            capture d'écran
 SIGNATURES.md    formats reconnus par signature
 rust-toolchain.toml  version de Rust utilisée
+about.toml       mentions de licence des dépendances (cargo about)
 ```
 
 ## Contribuer

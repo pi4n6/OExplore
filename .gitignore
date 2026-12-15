@@ -1,5 +1,10 @@
 target/
 
+# Produits de la publication (outils/emballer.sh) : mentions de licence
+# générées par cargo about, archives.
+/THIRD-PARTY-LICENSES.txt
+/dist/
+
 # Dossier des fichiers temporaires d'OExplore, créé à côté de l'exécutable.
 OExplore-temporaire/
 
