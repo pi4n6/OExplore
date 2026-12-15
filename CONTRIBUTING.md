@@ -91,8 +91,11 @@ Réservé au mainteneur.
 4. Le workflow *Publication* compile les archives pour Linux, Windows et
    macOS et les joint à la version, avec `SHA256SUMS.txt` et une attestation
    de provenance. Il refuse une étiquette qui ne correspond pas à
-   `Cargo.toml`. Pour refaire les fichiers d'une version : *Actions >
-   Publication > Run workflow*, avec son étiquette.
+   `Cargo.toml`. Si un système manque (par exemple faute de machine macOS
+   disponible chez GitHub), les autres archives sont tout de même jointes :
+   *Re-run failed jobs* sur l'exécution ajoute ensuite la manquante. Pour
+   refaire tous les fichiers d'une version : *Actions > Publication > Run
+   workflow*, avec son étiquette.
 
 Mettre à jour `CARGO_ABOUT_VERSION` dans
 `.github/workflows/publication.yml` se fait comme une mise à jour de
