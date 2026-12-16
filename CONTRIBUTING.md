@@ -95,7 +95,9 @@ Réservé au mainteneur.
    disponible chez GitHub), les autres archives sont tout de même jointes :
    *Re-run failed jobs* sur l'exécution ajoute ensuite la manquante. Pour
    refaire tous les fichiers d'une version : *Actions > Publication > Run
-   workflow*, avec son étiquette.
+   workflow*, avec son étiquette. La machine macOS est Intel par défaut ; ce
+   formulaire permet de choisir Apple Silicon (`macos-15`). Les deux
+   produisent la même application universelle.
 
 Mettre à jour `CARGO_ABOUT_VERSION` dans
 `.github/workflows/publication.yml` se fait comme une mise à jour de

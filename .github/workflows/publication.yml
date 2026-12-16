@@ -17,6 +17,13 @@ on:
       etiquette:
         description: "Étiquette d'une version déjà publiée (par exemple v0.2.0)"
         required: true
+      machine_macos:
+        description: "Machine macOS (les deux processeurs sont compilés sur l'une comme sur l'autre)"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+        default: macos-15-intel
 
 permissions:
   contents: read
@@ -127,11 +134,14 @@ jobs:
           path: dist/*
 
   # macOS : Apple Silicon et Intel compilés sur la même machine, réunis en
-  # exécutables universels.
+  # exécutables universels. Machine Intel par défaut : les machines Apple
+  # Silicon de GitHub sont souvent indisponibles (manque de capacité). La
+  # machine Intel macos-15-intel est la dernière proposée par GitHub (prise en
+  # charge jusqu'en août 2027) ; ensuite, revenir à macos-15 ou plus récent.
   macos:
     name: Compilation (macOS)
     needs: licences
-    runs-on: macos-15
+    runs-on: ${{ inputs.machine_macos || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v5
         with:
