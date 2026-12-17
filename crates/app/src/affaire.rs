@@ -1353,6 +1353,7 @@ pub fn locate_all(ev: &Evidence, elements: &[Element]) -> Vec<Option<Key>> {
 pub struct Snapshot {
     pub ev: Arc<Evidence>,
     pub hashes: Vec<(Key, Hashes)>,
+    /// Une ligne par élément et par balise (`Shared::tags_affaire`).
     pub tags: Vec<(Key, Tag)>,
     /// Balises créées, posées ou non (menu Balises).
     pub tag_names: Vec<String>,
@@ -1594,8 +1595,11 @@ pub fn build(s: &Snapshot, cancel: &AtomicBool) -> Option<Affaire> {
             a.entropie.push(entropy_to(e, r));
         }
     }
+    // Une ligne par élément et par balise ; un élément qui en porte plusieurs a
+    // ses lignes à la suite, dans l'ordre du menu Balises.
     let mut tags: Vec<&(Key, Tag)> = s.tags.iter().filter(|t| !t.1.is_empty()).collect();
-    tags.sort_by_key(|x| x.0);
+    tags.sort_by(|a, b| (a.0, &a.1.label).cmp(&(b.0, &b.1.label)));
+    tags.dedup_by(|a, b| a.0 == b.0 && a.1.label == b.1.label);
     for (k, t) in tags {
         if let Some(e) = el.of(*k) {
             a.balises.push(Balise { e, balise: t.label.clone(), commentaire: String::new() });
@@ -1692,6 +1696,7 @@ pub fn build(s: &Snapshot, cancel: &AtomicBool) -> Option<Affaire> {
 #[derive(Default)]
 pub struct Found {
     pub hashes: Vec<(Key, Hashes)>,
+    /// Une ligne par élément et par balise : un élément peut y figurer plusieurs fois.
     pub tags: Vec<(Key, Tag)>,
     pub idents: Vec<(Key, Ident)>,
     pub entropy: Vec<(Key, EntropyResult)>,

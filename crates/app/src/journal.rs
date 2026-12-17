@@ -30,15 +30,6 @@ pub fn journal_horloge(fuseau: &Fuseau) -> Horloge {
     Horloge::new(Some(fuseau))
 }
 
-/// Ce que dit l'en-tête du panneau : « Heures en UTC », « Heures à l'heure de
-/// Europe/Paris, décalage indiqué ».
-pub fn entete(h: &Horloge) -> String {
-    match h.entete().as_str() {
-        "UTC" => tr!("Heures en UTC", "Times in UTC").into(),
-        zone => trf!("Heures à l'heure de {zone}, décalage indiqué", "Times in {zone}'s time, offset indicated"),
-    }
-}
-
 /// Instant présent, à la milliseconde, en UTC : « 2026-11-21T22:04:59,123Z ».
 /// Toujours en ISO 8601, quel que soit le format des dates réglé : l'affaire
 /// et les fiches le relisent.
@@ -208,10 +199,8 @@ mod tests {
         // Au format JJ/MM/AAAA.
         let jj = textes(&mut view, &Horloge::avec_format(Some(&paris), FormatDate::lire("JJ/MM/AAAA HH:MM:SS").unwrap()));
         assert!(jj.iter().any(|t| t.starts_with("15/03/2024 15:30:07 +01:00")), "{jj:?}");
-        // En-tête du panneau.
-        assert_eq!(entete(&Horloge::new(Some(&Fuseau::default()))), "Heures en UTC");
-        assert_eq!(entete(&Horloge::new(Some(&paris))), "Heures à l'heure de Europe/Paris, décalage indiqué");
-        assert_eq!(entete(&journal_horloge(&Fuseau::Fixe(-300))), "Heures à l'heure de UTC−05:00, décalage indiqué");
+        // L'horloge du journal suit le fuseau choisi, décalage fixe compris.
+        assert_eq!(journal_horloge(&Fuseau::Fixe(-300)).fuseau(), Some(&Fuseau::Fixe(-300)));
     }
 
     #[test]

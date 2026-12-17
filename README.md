@@ -15,7 +15,7 @@ navigateurs. La preuve n'est jamais modifiée.
 
 ![OExplore : une image NTFS ouverte, avec la liste des fichiers, les propriétés de la MFT et le journal des empreintes](docs/capture.png)
 
-> **État : version 0.2.0, en développement.** OExplore n'a pas encore été
+> **État : version 0.2.1, en développement.** OExplore n'a pas encore été
 > validé par un laboratoire. Avant de vous en servir dans une affaire,
 > comparez ses résultats à ceux d'un outil de référence (voir
 > [Limites](#limites)).

@@ -411,10 +411,14 @@ fn dir(ui: &mut egui::Ui, sh: &mut Shared, state: &mut TreeState, v: u16, vol: &
     } else {
         hint
     };
-    // Dossier balisé : sa balise dans l'infobulle.
-    let tag = (id != ROOT).then(|| sh.tags.get(&(v, id))).flatten().filter(|t| !t.label.trim().is_empty());
+    // Dossier balisé : ses balises dans l'infobulle.
+    let tag = (id != ROOT).then(|| sh.tags.get(&(v, id))).flatten().filter(|b| !b.is_empty());
     let hint = match tag {
-        Some(t) => Some(trf!("{}Balise « {} »", "{}Tag “{}”", hint.map(|h| format!("{h}\n")).unwrap_or_default(), t.label.trim())),
+        Some(b) => {
+            let noms = b.iter().map(|l| trf!("« {l} »", "“{l}”")).collect::<Vec<_>>().join(", ");
+            let quoi = if b.len() > 1 { trf!("Balises {noms}", "Tags {noms}") } else { trf!("Balise {noms}", "Tag {noms}") };
+            Some(format!("{}{quoi}", hint.map(|h| format!("{h}\n")).unwrap_or_default()))
+        }
         None => hint,
     };
     let weak = sh.pal.weak;

@@ -17,8 +17,15 @@
 //! dont l'action « Launch » ouvre ce fichier avec le logiciel associé (celle
 //! qu'Acrobat crée pour « Ouvrir un fichier »). Relatif, le lien reste valable
 //! si le dossier est déplacé en entier ; le nom est donné en Unicode (`/UF`).
+//!
+//! Une image (l'aperçu d'un fichier, dans le rapport) est un JPEG intégré tel
+//! quel (filtre DCTDecode, couleurs RVB), une seule fois même s'il est placé
+//! à plusieurs endroits, dessiné dans un filet gris. Elle se pose dans une
+//! colonne à gauche, les champs qui suivent s'écrivant à sa droite
+//! (`colonne_champs`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -108,12 +115,28 @@ enum Trace {
     /// Zone cliquable, sans dessin : ouvre `cible`, chemin relatif au dossier
     /// du PDF, composants séparés par « / ».
     Lien { x1: f32, haut: f32, x2: f32, bas: f32, cible: String },
+    /// L'image `image` (rang dans `Pdf::images`), dans un filet gris.
+    Image { x: f32, haut: f32, largeur: f32, hauteur: f32, image: usize },
+}
+
+/// Une image JPEG à intégrer : ses octets et ses dimensions en pixels.
+struct ImageJpeg {
+    jpeg: Arc<[u8]>,
+    largeur: u32,
+    hauteur: u32,
 }
 
 /// Un document en cours : pages remplies de haut en bas, à la suite.
 pub struct Pdf {
     polices: Vec<Police>,
     pages: Vec<Vec<Trace>>,
+    /// Images intégrées, chacune une fois.
+    images: Vec<ImageJpeg>,
+    /// Retrait des champs depuis la marge gauche, et largeur de la colonne de
+    /// leurs libellés : toute la largeur par défaut, à droite d'une image
+    /// posée à gauche sinon (`colonne_champs`).
+    retrait_champs: f32,
+    colonne_libelle: f32,
     /// Haut de la prochaine ligne, depuis le haut de la page.
     y: f32,
     /// Caractères écrits « [U+XXXX] », faute de police qui les dessine.
@@ -202,7 +225,17 @@ impl Pdf {
     /// Document vide ; `titre` : celui des propriétés du fichier ; `pied` :
     /// le texte du pied de chaque page, suivi du numéro de page.
     pub fn nouveau(titre: &str, pied: &str) -> Pdf {
-        Pdf { polices: polices(), pages: vec![Vec::new()], y: MARGE_H, substitutions: 0, titre: titre.to_string(), pied: pied.to_string() }
+        Pdf {
+            polices: polices(),
+            pages: vec![Vec::new()],
+            images: Vec::new(),
+            retrait_champs: 0.0,
+            colonne_libelle: COLONNE_LIBELLE,
+            y: MARGE_H,
+            substitutions: 0,
+            titre: titre.to_string(),
+            pied: pied.to_string(),
+        }
     }
 
     /// Largeur utile d'une page.
@@ -435,21 +468,92 @@ impl Pdf {
     pub fn champ_vers(&mut self, libelle: &str, valeur: &str, fonte: Fonte, couleur: Couleur, lien: Option<&str>) {
         let (tl, tv): (f32, f32) = (8.2, if fonte == Fonte::Code { 8.4 } else { 9.0 });
         let h = tv.max(tl) * INTERLIGNE;
-        let gauche = self.couper(libelle, Fonte::Texte, tl, COLONNE_LIBELLE - 8.0);
-        let droite = self.couper(if valeur.is_empty() { "—" } else { valeur }, fonte, tv, Self::largeur_utile() - COLONNE_LIBELLE);
+        let (x, colonne) = (MARGE_G + self.retrait_champs, self.colonne_libelle);
+        let gauche = self.couper(libelle, Fonte::Texte, tl, colonne - 8.0);
+        let droite = self.couper(if valeur.is_empty() { "—" } else { valeur }, fonte, tv, Self::largeur_utile() - self.retrait_champs - colonne);
         let nb = gauche.len().max(droite.len());
         let (mut gauche, mut droite) = (gauche.into_iter(), droite.into_iter());
         for _ in 0..nb {
             self.garder(h);
             if let Some(l) = gauche.next() {
-                self.poser(MARGE_G, tl, false, Couleur::GRIS, l, None);
+                self.poser(x, tl, false, Couleur::GRIS, l, None);
             }
             if let Some(l) = droite.next() {
-                self.poser(MARGE_G + COLONNE_LIBELLE, tv, false, couleur, l, lien);
+                self.poser(x + colonne, tv, false, couleur, l, lien);
             }
             self.y += h;
         }
         self.y += 1.5;
+    }
+
+    /// Taille où une image de `largeur` × `hauteur` pixels est dessinée, en
+    /// points : à 144 pixels par pouce au plus (une petite image n'est pas
+    /// agrandie au-delà), dans `max_l` × `max_h` points, proportions gardées.
+    pub fn taille_image(largeur: u32, hauteur: u32, max_l: f32, max_h: f32) -> (f32, f32) {
+        let (l, h) = (largeur.max(1) as f32 / 2.0, hauteur.max(1) as f32 / 2.0);
+        let k = (max_l / l).min(max_h / h).min(1.0);
+        (l * k, h * k)
+    }
+
+    /// Les champs qui suivent s'écrivent à `retrait` points de la marge
+    /// gauche, libellés sur `libelle` points : à droite d'une colonne posée
+    /// par `image_a_gauche` ou `note_a_gauche`.
+    pub fn colonne_champs(&mut self, retrait: f32, libelle: f32) {
+        self.retrait_champs = retrait.clamp(0.0, Self::largeur_utile() / 2.0);
+        self.colonne_libelle = libelle.clamp(40.0, Self::largeur_utile() / 2.0);
+    }
+
+    /// Les champs reprennent toute la largeur.
+    pub fn colonne_pleine(&mut self) {
+        self.retrait_champs = 0.0;
+        self.colonne_libelle = COLONNE_LIBELLE;
+    }
+
+    /// Image JPEG (`largeur` × `hauteur` pixels, couleurs RVB) dans une
+    /// colonne à gauche, au plus `max_l` × `max_h` points, en haut de la place
+    /// qui reste, sans avancer : les champs qui suivent s'écrivent à sa droite
+    /// (`colonne_champs`). Les mêmes octets (`Arc`) placés plusieurs fois ne
+    /// sont intégrés qu'une. Rend la page et le bas de l'image, pour
+    /// `sous_la_colonne`.
+    pub fn image_a_gauche(&mut self, jpeg: Arc<[u8]>, largeur: u32, hauteur: u32, max_l: f32, max_h: f32) -> (usize, f32) {
+        let (l, h) = Self::taille_image(largeur, hauteur, max_l, max_h);
+        self.garder(h + 4.0);
+        let image = match self.images.iter().position(|i| Arc::ptr_eq(&i.jpeg, &jpeg)) {
+            Some(i) => i,
+            None => {
+                self.images.push(ImageJpeg { jpeg, largeur, hauteur });
+                self.images.len() - 1
+            }
+        };
+        let haut = self.y + 1.0;
+        self.page().push(Trace::Image { x: MARGE_G, haut, largeur: l, hauteur: h, image });
+        (self.pages.len() - 1, haut + h + 4.0)
+    }
+
+    /// Texte estompé dans la colonne de gauche (un élément sans image), sans
+    /// avancer ; rend la page et son bas, comme `image_a_gauche`.
+    pub fn note_a_gauche(&mut self, texte: &str, max_l: f32) -> (usize, f32) {
+        let taille = 8.2;
+        let h = taille * INTERLIGNE;
+        let lignes = self.couper(texte, Fonte::Texte, taille, max_l);
+        self.garder(h * lignes.len() as f32);
+        let debut = self.y;
+        for (k, l) in lignes.into_iter().enumerate() {
+            self.y = debut + k as f32 * h;
+            self.poser(MARGE_G, taille, false, Couleur::GRIS, l, None);
+        }
+        let bas = self.y + h;
+        self.y = debut;
+        (self.pages.len() - 1, bas)
+    }
+
+    /// Après les champs d'à côté : sous la colonne de gauche si elle descend
+    /// plus bas sur la même page, et les champs reprennent toute la largeur.
+    pub fn sous_la_colonne(&mut self, (page, bas): (usize, f32)) {
+        if self.pages.len() - 1 == page && self.y < bas {
+            self.y = bas;
+        }
+        self.colonne_pleine();
     }
 
     // ------------------------------------------------------------ écriture
@@ -512,6 +616,11 @@ impl Pdf {
                 }
                 // Une annotation de la page, pas un dessin.
                 Trace::Lien { .. } => {}
+                Trace::Image { x, haut, largeur, hauteur, image } => {
+                    let bas = HAUTEUR - haut - hauteur;
+                    let _ = writeln!(o, "q {} 0 0 {} {} {} cm /Im{image} Do Q", n(*largeur), n(*hauteur), n(*x), n(bas));
+                    let _ = writeln!(o, "q 0.7 0.7 0.7 RG 0.5 w {} {} {} {} re S Q", n(*x), n(bas), n(*largeur), n(*hauteur));
+                }
             }
         }
         o.into_bytes()
@@ -561,11 +670,12 @@ impl Pdf {
         out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
         let mut offsets: Vec<usize> = Vec::new();
         // Numéros des objets : 1 catalogue, 2 arbre des pages, 3 propriétés,
-        // puis cinq par police employée, puis deux par page, puis les liens,
-        // page après page.
+        // puis cinq par police employée, puis un par image, puis deux par
+        // page, puis les liens, page après page.
         let employees: Vec<usize> = (0..self.polices.len()).filter(|&i| !self.polices[i].utilises.is_empty()).collect();
         let premiere_police = 4;
-        let premiere_page = premiere_police + 5 * employees.len();
+        let premiere_image = premiere_police + 5 * employees.len();
+        let premiere_page = premiere_image + self.images.len();
         let liens_par_page: Vec<usize> = self.pages.iter().map(|p| p.iter().filter(|t| matches!(t, Trace::Lien { .. })).count()).collect();
         let premier_lien = premiere_page + 2 * self.pages.len();
         let total = premier_lien + liens_par_page.iter().sum::<usize>() - 1;
@@ -593,11 +703,22 @@ impl Pdf {
             utf16_hex("OExplore")
         );
         objet(&mut out, &mut offsets, 3, info.as_bytes());
-        let mut ressources = String::from("<< /Font <<");
+        let mut polices = String::from("/Font <<");
         for (k, &i) in employees.iter().enumerate() {
-            let _ = write!(ressources, " /F{i} {} 0 R", premiere_police + 5 * k);
+            let _ = write!(polices, " /F{i} {} 0 R", premiere_police + 5 * k);
         }
-        ressources.push_str(" >> >>");
+        polices.push_str(" >>");
+        // Les ressources d'une page : les polices, et les images qu'elle montre.
+        let ressources = |traces: &[Trace]| -> String {
+            let mut vues: Vec<usize> = traces.iter().filter_map(|t| if let Trace::Image { image, .. } = t { Some(*image) } else { None }).collect();
+            vues.sort_unstable();
+            vues.dedup();
+            if vues.is_empty() {
+                return format!("<< {polices} >>");
+            }
+            let refs: Vec<String> = vues.iter().map(|i| format!("/Im{i} {} 0 R", premiere_image + i)).collect();
+            format!("<< {polices} /XObject << {} >> >>", refs.join(" "))
+        };
         for (k, &i) in employees.iter().enumerate() {
             let base = premiere_police + 5 * k;
             let p = &self.polices[i];
@@ -644,6 +765,18 @@ impl Pdf {
             objet(&mut out, &mut offsets, base + 3, &flux(&format!(" /Length1 {}", p.donnees.len()), p.donnees));
             objet(&mut out, &mut offsets, base + 4, &flux("", &Self::to_unicode(p)));
         }
+        for (k, img) in self.images.iter().enumerate() {
+            let mut corps = format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                img.largeur,
+                img.hauteur,
+                img.jpeg.len()
+            )
+            .into_bytes();
+            corps.extend_from_slice(&img.jpeg);
+            corps.extend_from_slice(b"\nendstream");
+            objet(&mut out, &mut offsets, premiere_image + k, &corps);
+        }
         let mut lien = premier_lien;
         for (i, traces) in self.pages.iter().enumerate() {
             let num = premiere_page + 2 * i;
@@ -658,7 +791,7 @@ impl Pdf {
                 &mut out,
                 &mut offsets,
                 num,
-                format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources {ressources} /Contents {} 0 R{annots} >>", n(LARGEUR), n(HAUTEUR), num + 1)
+                format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources {} /Contents {} 0 R{annots} >>", n(LARGEUR), n(HAUTEUR), ressources(traces), num + 1)
                     .as_bytes(),
             );
             objet(&mut out, &mut offsets, num + 1, &flux("", &self.contenu(traces)));
@@ -763,6 +896,45 @@ mod tests {
         // Hors du Latin-1 : /F en UTF-8, /UF en UTF-16.
         assert_eq!(octets_de_nom("fichiers/a/Привет.txt"), "fichiers/a/Привет.txt".as_bytes());
         assert_eq!(octets_de_nom("fichiers/a/Œuvre.txt"), "fichiers/a/Œuvre.txt".as_bytes(), "Œ n'est pas en Latin-1");
+    }
+
+    /// Une image JPEG dans la colonne de gauche, les champs à sa droite :
+    /// intégrée une fois même placée deux fois, sur deux pages ; chaque page ne
+    /// cite que les images qu'elle montre ; la table de renvois reste exacte ;
+    /// une petite image n'est pas agrandie ; après les champs, la suite passe
+    /// sous l'image et reprend toute la largeur.
+    #[test]
+    fn images_a_gauche_champs_a_droite() {
+        let jpeg: Arc<[u8]> = Arc::from(&b"\xFF\xD8 octets d'un JPEG \xFF\xD9"[..]);
+        assert_eq!(Pdf::taille_image(100, 50, 400.0, 400.0), (50.0, 25.0), "144 pixels par pouce au plus");
+        assert_eq!(Pdf::taille_image(2000, 1000, 300.0, 300.0), (300.0, 150.0));
+        let mut d = Pdf::nouveau("t", "p");
+        let haut = d.y;
+        let colonne = d.image_a_gauche(jpeg.clone(), 640, 480, 160.0, 200.0);
+        assert_eq!(d.y, haut, "l'image ne fait pas avancer");
+        d.colonne_champs(172.0, 98.0);
+        d.champ("État", "Présent", Fonte::Texte, Couleur::NOIR);
+        let champs: Vec<f32> = d.pages[0].iter().filter_map(|t| if let Trace::Texte { x, .. } = t { Some(*x) } else { None }).collect();
+        assert_eq!(champs, [MARGE_G + 172.0, MARGE_G + 172.0 + 98.0], "libellé et valeur à droite de l'image");
+        assert!(matches!(d.pages[0][0], Trace::Image { x, largeur, hauteur, .. } if x == MARGE_G && largeur == 160.0 && hauteur == 120.0));
+        d.sous_la_colonne(colonne);
+        assert_eq!(d.y, colonne.1, "la suite passe sous l'image");
+        d.champ("Pleine largeur", "x", Fonte::Texte, Couleur::NOIR);
+        assert!(matches!(d.pages[0].last(), Some(Trace::Texte { x, .. }) if *x == MARGE_G + COLONNE_LIBELLE));
+        d.saut();
+        let note = d.note_a_gauche("Aucun aperçu", 160.0);
+        d.champ("Sans image", "texte", Fonte::Texte, Couleur::NOIR);
+        d.sous_la_colonne(note);
+        d.saut();
+        d.image_a_gauche(jpeg.clone(), 640, 480, 160.0, 200.0);
+        assert_eq!(d.pages(), 3);
+        let pdf = d.finir("20261216120000");
+        renvois_exacts(&pdf);
+        let texte = String::from_utf8_lossy(&pdf);
+        assert_eq!(texte.matches("/Subtype /Image").count(), 1);
+        assert!(texte.contains("/Width 640 /Height 480 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"));
+        assert_eq!(texte.matches("/XObject << /Im0 ").count(), 2, "les deux pages qui la montrent, pas l'autre");
+        assert!(pdf.windows(jpeg.len()).any(|w| w == &jpeg[..]));
     }
 
     /// Flux décomprimés d'un PDF écrit ici, dans l'ordre.

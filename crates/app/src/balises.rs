@@ -1,20 +1,22 @@
 //! Menu Balises : « Ajouter une balise… » et « Gérer les balises… ».
 //!
 //! Une balise est un libellé que l'examinateur pose sur des éléments, fichiers
-//! ou dossiers (`case::Tag`), sans commentaire. Baliser un dossier balise le
-//! dossier lui-même, pas son contenu. Les balises créées forment un catalogue : une balise reste listée,
+//! ou dossiers (`case::Tag`), sans commentaire. Un élément peut porter
+//! plusieurs balises (`case::Balises`) : en poser une s'ajoute à celles qu'il
+//! porte déjà. Baliser un dossier balise le dossier lui-même, pas son contenu.
+//! Les balises créées forment un catalogue : une balise reste listée,
 //! même quand plus aucun élément ne la porte, jusqu'à ce qu'on la supprime. Le
 //! catalogue est enregistré avec l'affaire.
 //!
 //! Les opérations sur les balises sont ici, sans interface, pour être
 //! essayées ; les fenêtres rendent à l'application ce qu'il faut faire.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap};
 
 use eframe::egui::{self, RichText};
 
 use crate::app::{Action, Shared};
-use crate::case::Tag;
+use crate::case::Balises;
 use crate::jobs::Key;
 use crate::theme::Palette;
 
@@ -24,69 +26,91 @@ pub fn clean(name: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// Les balises d'un élément en une ligne, dans l'ordre du menu Balises :
+/// « à verser, photo » (colonne « Balise », exports, infobulles).
+pub fn texte(b: &Balises) -> String {
+    b.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
+}
+
 /// Toutes les balises, du catalogue et posées, avec le nombre d'éléments qui
 /// portent chacune, triées par nom. Les raccourcis Ctrl+1 à Ctrl+9 suivent cet ordre.
-pub fn list(tags: &HashMap<Key, Tag>, names: &BTreeSet<String>) -> Vec<(String, usize)> {
+pub fn list(tags: &HashMap<Key, Balises>, names: &BTreeSet<String>) -> Vec<(String, usize)> {
     let mut counts: BTreeMap<&str, usize> = names.iter().map(|n| (n.as_str(), 0)).collect();
-    for tag in tags.values() {
-        let label = tag.label.trim();
-        if !label.is_empty() {
+    for b in tags.values() {
+        for label in b.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
             *counts.entry(label).or_default() += 1;
         }
     }
     counts.into_iter().map(|(l, n)| (l.to_string(), n)).collect()
 }
 
+/// Par balise : combien des éléments `keys` la portent.
+pub fn dans(tags: &HashMap<Key, Balises>, keys: &[Key]) -> BTreeMap<String, usize> {
+    let mut out: BTreeMap<String, usize> = BTreeMap::new();
+    for b in keys.iter().filter_map(|k| tags.get(k)) {
+        for label in b {
+            *out.entry(label.clone()).or_default() += 1;
+        }
+    }
+    out
+}
+
 /// Éléments qui portent cette balise, dans l'ordre des volumes et des nœuds.
-pub fn items(tags: &HashMap<Key, Tag>, label: &str) -> Vec<Key> {
-    let mut out: Vec<Key> = tags.iter().filter(|(_, t)| t.label.trim() == label).map(|(k, _)| *k).collect();
+pub fn items(tags: &HashMap<Key, Balises>, label: &str) -> Vec<Key> {
+    let mut out: Vec<Key> = tags.iter().filter(|(_, b)| b.contains(label)).map(|(k, _)| *k).collect();
     out.sort_unstable();
     out
 }
 
-/// Pose `label` sur `keys` (elle remplace la balise qu'un élément portait).
-/// Rend le nombre d'éléments dont la balise a changé.
-pub fn pose(tags: &mut HashMap<Key, Tag>, keys: &[Key], label: &str) -> usize {
+/// Pose `label` sur `keys`, à côté des balises qu'ils portent déjà. Rend le
+/// nombre d'éléments qui ne la portaient pas encore.
+pub fn pose(tags: &mut HashMap<Key, Balises>, keys: &[Key], label: &str) -> usize {
     let mut changed = 0;
     for k in keys {
-        let entry = tags.entry(*k).or_default();
-        if entry.label != label {
+        if tags.entry(*k).or_default().insert(label.to_string()) {
             changed += 1;
         }
-        entry.label = label.to_string();
     }
     changed
 }
 
-/// Retire la balise `label` de ceux des `keys` qui la portent : ils ne sont
-/// plus annotés. Rend le nombre d'éléments dont la balise a été retirée.
-pub fn unpose(tags: &mut HashMap<Key, Tag>, keys: &[Key], label: &str) -> usize {
+/// Retire la balise `label` de ceux des `keys` qui la portent ; leurs autres
+/// balises restent. Un élément qui n'en porte plus aucune n'est plus annoté.
+/// Rend le nombre d'éléments dont la balise a été retirée.
+pub fn unpose(tags: &mut HashMap<Key, Balises>, keys: &[Key], label: &str) -> usize {
     let mut removed = 0;
     for k in keys {
-        if tags.get(k).is_some_and(|t| t.label.trim() == label) {
-            tags.remove(k);
-            removed += 1;
+        if let Entry::Occupied(mut e) = tags.entry(*k) {
+            if e.get_mut().remove(label) {
+                removed += 1;
+                if e.get().is_empty() {
+                    e.remove();
+                }
+            }
         }
     }
     removed
 }
 
 /// Renomme une balise sur tous les éléments qui la portent. Vers un nom qui
-/// existe déjà, les deux balises sont réunies. Rend le nombre d'éléments renommés.
-pub fn rename(tags: &mut HashMap<Key, Tag>, names: &mut BTreeSet<String>, from: &str, to: &str) -> usize {
+/// existe déjà, les deux balises sont réunies (un élément qui portait les
+/// deux n'en garde qu'une). Rend le nombre d'éléments renommés.
+pub fn rename(tags: &mut HashMap<Key, Balises>, names: &mut BTreeSet<String>, from: &str, to: &str) -> usize {
     let mut n = 0;
-    for t in tags.values_mut().filter(|t| t.label.trim() == from) {
-        t.label = to.to_string();
-        n += 1;
+    for b in tags.values_mut() {
+        if b.remove(from) {
+            b.insert(to.to_string());
+            n += 1;
+        }
     }
     names.remove(from);
     names.insert(to.to_string());
     n
 }
 
-/// Supprime une balise : retirée de tous les éléments, puis du catalogue.
-/// Rend le nombre d'éléments qui la portaient.
-pub fn delete(tags: &mut HashMap<Key, Tag>, names: &mut BTreeSet<String>, label: &str) -> usize {
+/// Supprime une balise : retirée de tous les éléments (leurs autres balises
+/// restent), puis du catalogue. Rend le nombre d'éléments qui la portaient.
+pub fn delete(tags: &mut HashMap<Key, Balises>, names: &mut BTreeSet<String>, label: &str) -> usize {
     let keys = items(tags, label);
     let n = unpose(tags, &keys, label);
     names.remove(label);
@@ -101,10 +125,12 @@ pub fn shortcut(i: usize) -> Option<String> {
 /// Contenu du sous-menu « Baliser » d'un menu contextuel (liste, vignettes,
 /// arborescence) : une nouvelle balise, l'une des balises existantes, ou la
 /// gestion des balises. `keys` : les éléments visés, fichiers ou dossiers.
+/// Une balise que portent déjà tous les éléments visés est cochée (✔) : la
+/// choisir la leur retire ; une autre s'ajoute à celles qu'ils portent.
 pub fn menu(ui: &mut egui::Ui, sh: &mut Shared, keys: &[Key]) {
     if ui
         .button(tr!("Nouvelle balise…", "New tag…"))
-        .on_hover_text(tr!("Balise de l'examinateur, reprise dans le rapport et l'affaire", "Examiner's tag, included in the report and the case"))
+        .on_hover_text(tr!("Balise de l'examinateur, reprise dans le rapport et l'affaire ; elle s'ajoute à celles que l'élément porte déjà", "Examiner's tag, included in the report and the case; it is added to those the item already bears"))
         .clicked()
     {
         sh.actions.push(Action::Tag(keys.to_vec()));
@@ -112,12 +138,21 @@ pub fn menu(ui: &mut egui::Ui, sh: &mut Shared, keys: &[Key]) {
     }
     let balises = sh.balises();
     if !balises.is_empty() {
+        let portees = dans(&sh.tags, keys);
         ui.separator();
         ui.weak(tr!("Balises existantes", "Existing tags"));
         for (i, (label, count)) in balises.iter().enumerate() {
-            let btn = egui::Button::new(format!("{label}  ({count})")).shortcut_text(shortcut(i).unwrap_or_default());
-            if ui.add(btn).clicked() {
-                sh.actions.push(Action::ApplyBalise(keys.to_vec(), label.clone()));
+            let tous = !keys.is_empty() && portees.get(label).copied().unwrap_or(0) == keys.len();
+            let texte = if tous { format!("✔ {label}  ({count})") } else { format!("{label}  ({count})") };
+            let btn = egui::Button::new(texte).shortcut_text(shortcut(i).unwrap_or_default());
+            let r = ui.add(btn);
+            let r = if tous {
+                r.on_hover_text(tr!("Déjà posée : la retirer (les autres balises restent)", "Already applied: remove it (the other tags stay)"))
+            } else {
+                r.on_hover_text(tr!("La poser, à côté des balises déjà portées", "Apply it, next to the tags already borne"))
+            };
+            if r.clicked() {
+                sh.actions.push(if tous { Action::RetireBalise(keys.to_vec(), label.clone()) } else { Action::ApplyBalise(keys.to_vec(), label.clone()) });
                 ui.close();
             }
         }
@@ -439,9 +474,10 @@ impl ManageWindow {
                 egui::Label::new(
                     RichText::new(
                         tr!("Une balise se pose sur des fichiers comme sur des dossiers (le dossier lui-même, pas son contenu). \
+                         Un élément peut en porter plusieurs : en poser une s'ajoute à celles qu'il porte déjà. \
                          Elle reste dans la liste, même quand plus aucun élément ne la porte, jusqu'à ce qu'elle soit supprimée. \
                          Ctrl+1 à Ctrl+9 posent les neuf premières sur la sélection ; le filtre « Balise » du panneau de gauche ne garde que les éléments des balises cochées, une ou plusieurs, et écarte ceux des balises à « - ». \
-                         Chaque changement est noté au journal de la session ; les balises sont enregistrées avec l'affaire.", "A tag can be applied to files as well as folders (the folder itself, not its content). It stays in the list, even when no item bears it any more, until it is deleted. Ctrl+1 to Ctrl+9 apply the first nine to the selection; the left panel's “Tag” filter keeps only the items of the checked tags, one or more, and sets aside those of tags at “-”. Each change is noted in the session log; tags are saved with the case."),
+                         Chaque changement est noté au journal de la session ; les balises sont enregistrées avec l'affaire.", "A tag can be applied to files as well as folders (the folder itself, not its content). An item can bear several: applying one adds it to those it already bears. It stays in the list, even when no item bears it any more, until it is deleted. Ctrl+1 to Ctrl+9 apply the first nine to the selection; the left panel's “Tag” filter keeps only the items of the checked tags, one or more, and sets aside those of tags at “-”. Each change is noted in the session log; tags are saved with the case."),
                     )
                     .small()
                     .color(pal.weak),
@@ -462,59 +498,72 @@ impl ManageWindow {
 mod tests {
     use super::*;
 
-    fn tag(label: &str) -> Tag {
-        Tag { label: label.into() }
+    fn tag(labels: &[&str]) -> Balises {
+        labels.iter().map(|l| l.to_string()).collect()
     }
 
     #[test]
     fn liste_reunit_catalogue_et_balises_posees() {
         let mut tags = HashMap::new();
-        tags.insert((0, 1), tag("photo"));
-        tags.insert((0, 2), tag(" photo "));
-        tags.insert((1, 3), tag(""));
-        let names: BTreeSet<String> = ["à verser".to_string(), "photo".to_string()].into();
+        tags.insert((0, 1), tag(&["photo"]));
+        tags.insert((0, 2), tag(&["photo", "à verser"]));
+        tags.insert((1, 3), tag(&[""]));
+        let names: BTreeSet<String> = ["à verser".to_string(), "photo".to_string(), "vide".to_string()].into();
         // Une balise du catalogue sans élément reste listée, avec 0 ; un libellé vide n'est pas une balise.
-        assert_eq!(list(&tags, &names), vec![("photo".to_string(), 2), ("à verser".to_string(), 0)]);
+        // Un élément qui en porte deux compte pour chacune.
+        assert_eq!(list(&tags, &names), vec![("photo".to_string(), 2), ("vide".to_string(), 0), ("à verser".to_string(), 1)]);
         assert_eq!(items(&tags, "photo"), vec![(0, 1), (0, 2)]);
+        assert_eq!(items(&tags, "à verser"), vec![(0, 2)]);
+        assert_eq!(dans(&tags, &[(0, 1), (0, 2), (0, 9)]), BTreeMap::from([("photo".to_string(), 2), ("à verser".to_string(), 1)]));
+        assert_eq!(texte(&tags[&(0, 2)]), "photo, à verser");
         assert_eq!((shortcut(0).as_deref(), shortcut(8).as_deref(), shortcut(9)), (Some("Ctrl+1"), Some("Ctrl+9"), None));
         assert_eq!((clean("  x  ").as_deref(), clean("   ")), (Some("x"), None));
     }
 
+    /// Poser une balise l'ajoute à celles que l'élément porte déjà : un
+    /// élément peut en porter plusieurs.
     #[test]
-    fn poser_remplace_la_balise() {
+    fn poser_ajoute_la_balise() {
         let mut tags = HashMap::new();
-        tags.insert((0, 1), tag("ancienne"));
+        tags.insert((0, 1), tag(&["ancienne"]));
         assert_eq!(pose(&mut tags, &[(0, 1), (0, 2)], "nouvelle"), 2);
-        assert_eq!((tags[&(0, 1)].clone(), tags[&(0, 2)].clone()), (tag("nouvelle"), tag("nouvelle")));
+        assert_eq!((tags[&(0, 1)].clone(), tags[&(0, 2)].clone()), (tag(&["ancienne", "nouvelle"]), tag(&["nouvelle"])));
         // Déjà posée : rien ne change.
         assert_eq!(pose(&mut tags, &[(0, 1)], "nouvelle"), 0);
+        assert_eq!(pose(&mut tags, &[(0, 1)], "troisième"), 1);
+        assert_eq!(tags[&(0, 1)], tag(&["ancienne", "nouvelle", "troisième"]));
         assert_eq!(tags.len(), 2);
     }
 
     #[test]
-    fn retirer_ne_laisse_rien() {
+    fn retirer_garde_les_autres_balises() {
         let mut tags = HashMap::new();
-        tags.insert((0, 1), tag("x"));
-        tags.insert((0, 2), tag(" x "));
-        tags.insert((0, 3), tag("y"));
-        // Seuls les éléments qui portent la balise sont touchés ; ils ne sont plus annotés du tout.
+        tags.insert((0, 1), tag(&["x"]));
+        tags.insert((0, 2), tag(&["x", "z"]));
+        tags.insert((0, 3), tag(&["y"]));
+        // Seuls les éléments qui portent la balise sont touchés ; leurs autres
+        // balises restent, et celui qui n'en porte plus n'est plus annoté du tout.
         assert_eq!(unpose(&mut tags, &[(0, 1), (0, 2), (0, 3), (0, 9)], "x"), 2);
-        assert!(!tags.contains_key(&(0, 1)) && !tags.contains_key(&(0, 2)));
-        assert_eq!(tags[&(0, 3)], tag("y"));
+        assert!(!tags.contains_key(&(0, 1)));
+        assert_eq!(tags[&(0, 2)], tag(&["z"]));
+        assert_eq!(tags[&(0, 3)], tag(&["y"]));
     }
 
     #[test]
     fn renommer_et_reunir() {
         let mut tags = HashMap::new();
-        tags.insert((0, 1), tag("a"));
-        tags.insert((0, 2), tag("b"));
+        tags.insert((0, 1), tag(&["a"]));
+        tags.insert((0, 2), tag(&["b"]));
+        tags.insert((0, 3), tag(&["a", "b"]));
         let mut names: BTreeSet<String> = ["a".to_string(), "b".to_string(), "vide".to_string()].into();
-        assert_eq!(rename(&mut tags, &mut names, "a", "c"), 1);
-        assert_eq!(tags[&(0, 1)], tag("c"));
-        assert_eq!(list(&tags, &names), vec![("b".to_string(), 1), ("c".to_string(), 1), ("vide".to_string(), 0)]);
-        // Vers un nom existant : les deux balises n'en font plus qu'une.
-        assert_eq!(rename(&mut tags, &mut names, "c", "b"), 1);
-        assert_eq!(list(&tags, &names), vec![("b".to_string(), 2), ("vide".to_string(), 0)]);
+        assert_eq!(rename(&mut tags, &mut names, "a", "c"), 2);
+        assert_eq!(tags[&(0, 1)], tag(&["c"]));
+        assert_eq!(list(&tags, &names), vec![("b".to_string(), 2), ("c".to_string(), 2), ("vide".to_string(), 0)]);
+        // Vers un nom existant : les deux balises n'en font plus qu'une ; un
+        // élément qui portait les deux n'en garde qu'une.
+        assert_eq!(rename(&mut tags, &mut names, "c", "b"), 2);
+        assert_eq!(list(&tags, &names), vec![("b".to_string(), 3), ("vide".to_string(), 0)]);
+        assert_eq!(tags[&(0, 3)], tag(&["b"]));
         // Une balise sans élément se renomme aussi.
         assert_eq!(rename(&mut tags, &mut names, "vide", "plus vide"), 0);
         assert!(names.contains("plus vide") && !names.contains("vide"));
@@ -523,13 +572,14 @@ mod tests {
     #[test]
     fn supprimer_retire_partout() {
         let mut tags = HashMap::new();
-        tags.insert((0, 1), tag("x"));
-        tags.insert((1, 1), tag("x"));
-        tags.insert((1, 2), tag("y"));
+        tags.insert((0, 1), tag(&["x"]));
+        tags.insert((1, 1), tag(&["x", "y"]));
+        tags.insert((1, 2), tag(&["y"]));
         let mut names: BTreeSet<String> = ["x".to_string(), "y".to_string()].into();
         assert_eq!(delete(&mut tags, &mut names, "x"), 2);
-        assert_eq!(list(&tags, &names), vec![("y".to_string(), 1)]);
-        assert!(!tags.contains_key(&(0, 1)) && !tags.contains_key(&(1, 1)));
+        assert_eq!(list(&tags, &names), vec![("y".to_string(), 2)]);
+        assert!(!tags.contains_key(&(0, 1)));
+        assert_eq!(tags[&(1, 1)], tag(&["y"]));
     }
 
     /// La fenêtre « Ajouter une balise » n'a plus de commentaire : elle rend le

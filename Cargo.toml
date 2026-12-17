@@ -5,7 +5,7 @@ members = ["crates/engine", "crates/app", "crates/images-cles"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 # Tout OExplore est sous LGPL 3 ou ultérieure (COPYING.LESSER, qui complète
 # COPYING). Plusieurs décodeurs vidéo sont écrits d'après FFmpeg (LGPL 2.1 ou

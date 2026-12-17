@@ -21,9 +21,9 @@ use crate::browserview::{BrowserAction, BrowserView};
 use crate::affaire::{self, Affaire, Kind as RunKind};
 use crate::auto::{self, Chain, Outcome, Step};
 use crate::balises::{self, AddDialog, ManageAction, ManageInput, ManageWindow};
-use crate::case::{self, HashSets, ListKind, Tag};
+use crate::case::{self, Balises, HashSets, ListKind, Tag};
 use crate::devices::DeviceDialog;
-use crate::icon_detect::{self, Criterion, IconMode, IconScan, IconSettings};
+use crate::icon_detect::{self, Criterion, IconScan, IconSettings};
 use crate::icons::{self, Icon};
 use crate::jobs::{self, Bus, Job, JobKind, Key, Meta, Msg};
 use crate::langue::Langue;
@@ -33,7 +33,7 @@ use crate::placeview;
 use crate::portee::Emprise;
 use crate::media::MediaServer;
 use crate::dates::{Fuseau, Horloge};
-use crate::settings::{DemandeFuseau, Origine, PreuveFuseau, Settings, SettingsWindow};
+use crate::settings::{DemandeFuseau, OngletIcones, Origine, PreuveFuseau, Settings, SettingsWindow};
 use crate::childview::ChildrenReport;
 use crate::crcview::{CrcAction, CrcEntry, CrcInput, CrcState, CrcWindow};
 use crate::tab::{hints, Columns, HitSet, Kin, Tab, Target, View};
@@ -224,8 +224,11 @@ pub enum Action {
     Expand { keys: Vec<Key>, documents: bool, recursive: bool, open: Option<Key> },
     /// Poser une balise sur ces éléments (ouvre la fenêtre).
     Tag(Vec<Key>),
-    /// Poser directement une balise existante (sans fenêtre) sur ces éléments.
+    /// Poser directement une balise existante (sans fenêtre) sur ces éléments,
+    /// à côté de celles qu'ils portent déjà.
     ApplyBalise(Vec<Key>, String),
+    /// Retirer une balise de ces éléments ; leurs autres balises restent.
+    RetireBalise(Vec<Key>, String),
     /// Ouvrir la fenêtre « Gérer les balises ».
     ManageBalises,
     /// Ouvrir ce fichier avec le logiciel que le système associe à son
@@ -258,16 +261,16 @@ pub struct Shared {
     pub selection_count: usize,
     /// Panneau qui reçoit les flèches et autres touches de déplacement.
     pub keys: KeyZone,
-    /// Réglages de la détection des icônes, le temps de la session.
+    /// Réglages de la détection des icônes : ceux de Réglages > Paramètres >
+    /// Icônes et logos (`Settings::icones`), recopiés quand ils changent.
     pub icons: IconSettings,
-    /// Fenêtre des réglages de la détection ouverte ?
-    pub icon_window: bool,
     /// Colonnes de la vue Liste (affichées, ordre, largeurs) : communes à tous
     /// les onglets, et retrouvées au lancement suivant.
     pub columns: Columns,
     hashes: HashMap<Key, Hashes>,
-    /// Balises de l'examinateur.
-    pub tags: HashMap<Key, Tag>,
+    /// Balises de l'examinateur : celles de chaque élément balisé, une ou
+    /// plusieurs (un élément sans balise n'y figure pas).
+    pub tags: HashMap<Key, Balises>,
     /// Balises créées, même si plus aucun élément ne les porte (menu Balises).
     pub tag_names: BTreeSet<String>,
     /// Jeux d'empreintes de référence importés (connus, à signaler).
@@ -284,12 +287,15 @@ pub struct Shared {
     pub contenu: crate::contenu::Contenu,
     /// Entropie mesurée sur au moins un fichier, objets enfants extraits : lus
     /// dans les résultats, gardés jusqu'à ce que résultats ou preuve changent.
-    faits: std::cell::Cell<Option<(CleFaits, (bool, bool))>>,
+    faits: std::cell::Cell<Option<(CleFaits, Faits)>>,
 }
 
 /// Ce qui fait refaire le constat des traitements faits : version des
 /// résultats, et preuve affichée (son adresse).
 type CleFaits = (u64, usize);
+
+/// Traitements faits : (entropie mesurée, objets enfants extraits, icônes examinées).
+type Faits = (bool, bool, bool);
 
 #[cfg(test)]
 impl Shared {
@@ -313,7 +319,6 @@ impl Shared {
             selection_count: 0,
             keys: KeyZone::Tabs,
             icons: IconSettings::default(),
-            icon_window: false,
             columns: Columns::default(),
             hashes: HashMap::new(),
             tags: HashMap::new(),
@@ -346,6 +351,19 @@ impl Shared {
         self.meta_version += 1;
     }
 
+    /// Pour les essais : l'examen d'icône de l'image `key`.
+    pub fn icone_pour_essai(&mut self, key: Key, scan: IconScan) {
+        let v = key.0 as usize;
+        if self.meta.len() <= v {
+            self.meta.resize_with(v + 1, Vec::new);
+        }
+        if self.meta[v].len() <= key.1 as usize {
+            self.meta[v].resize(key.1 as usize + 1, Meta::default());
+        }
+        self.meta[v][key.1 as usize].icon = Some(scan);
+        self.meta_version += 1;
+    }
+
     /// Pour les essais : le type identifié au contenu de `key`.
     pub fn ident_pour_essai(&mut self, key: Key, ident: Ident) {
         let v = key.0 as usize;
@@ -371,15 +389,16 @@ impl Shared {
 
     /// (entropie mesurée sur au moins un fichier, objets enfants extraits) :
     /// d'après les résultats de la session ou rechargés avec l'affaire.
-    fn faits(&self) -> (bool, bool) {
+    fn faits(&self) -> Faits {
         let cle = (self.meta_version, self.ev.as_ref().map_or(0, |e| Arc::as_ptr(e) as usize));
         if let Some((_, f)) = self.faits.get().filter(|(c, _)| *c == cle) {
             return f;
         }
         let entropie = self.meta.iter().flatten().any(|m| m.entropy.is_some());
         let enfants = self.ev.as_ref().is_some_and(|ev| ev.volumes.iter().any(|v| v.catalog.nodes.iter().any(|n| n.flags & F_EMBEDDED != 0)));
-        self.faits.set(Some((cle, (entropie, enfants))));
-        (entropie, enfants)
+        let icones = self.meta.iter().flatten().any(|m| m.icon.is_some());
+        self.faits.set(Some((cle, (entropie, enfants, icones))));
+        (entropie, enfants, icones)
     }
 
     /// L'entropie a été mesurée sur au moins un fichier.
@@ -390,6 +409,13 @@ impl Shared {
     /// Des objets enfants ont été extraits d'un conteneur.
     pub fn objets_enfants(&self) -> bool {
         self.faits().1
+    }
+
+    /// La détection des icônes et logos a examiné au moins une image (menu
+    /// Traitements, ou étape des traitements automatiques) : la case « Icônes
+    /// et logos » du filtre Type devient utilisable.
+    pub fn icones_examinees(&self) -> bool {
+        self.faits().2
     }
 
     /// Toutes les empreintes calculées (filtre des doublons).
@@ -407,6 +433,12 @@ impl Shared {
     /// Ctrl+1 à Ctrl+9 suivent cet ordre.
     pub fn balises(&self) -> Vec<(String, usize)> {
         balises::list(&self.tags, &self.tag_names)
+    }
+
+    /// Les balises posées, comme l'affaire les garde : une ligne par élément
+    /// et par balise (un élément qui en porte plusieurs en a autant).
+    pub fn tags_affaire(&self) -> Vec<(Key, Tag)> {
+        self.tags.iter().flat_map(|(k, b)| b.iter().map(move |l| (*k, Tag { label: l.clone() }))).collect()
     }
 
     /// Type du fichier : par signature si l'analyse l'a déjà vu, sinon d'après
@@ -633,11 +665,14 @@ struct IndexDialog {
     reindex: bool,
 }
 
-/// Fenêtre « Baliser » : la balise d'un ou de plusieurs éléments.
+/// Fenêtre « Baliser » : les balises d'un ou de plusieurs éléments.
 #[derive(Default)]
 struct TagDialog {
     keys: Vec<Key>,
-    tag: Tag,
+    /// Nom de la balise à ajouter, tel que saisi.
+    nom: String,
+    /// Le champ prend le clavier à l'ouverture.
+    focus: bool,
 }
 
 /// Fenêtre des options du carving.
@@ -756,8 +791,7 @@ impl App {
                 active_tab: None,
                 selection_count: 0,
                 keys: KeyZone::Tabs,
-                icons: IconSettings::default(),
-                icon_window: false,
+                icons: settings.icones,
                 // Réglage du lancement précédent ; illisible ou absent : colonnes par défaut.
                 columns: cc.storage.and_then(|s| eframe::get_value::<Columns>(s, COLUMNS_KEY)).map(Columns::repaired).unwrap_or_default(),
                 hashes: HashMap::new(),
@@ -2243,6 +2277,12 @@ impl App {
             if self.running_treatment().is_some() || self.replacing().is_some() {
                 return;
             }
+            // L'examen des icônes que les onglets demandent d'eux-mêmes cède la
+            // place à l'étape de détection : elle attend qu'il soit arrêté.
+            if step == Step::Icons && self.icon_work.job.is_some() {
+                self.yield_icons();
+                return;
+            }
             let position = chain.position(i);
             self.auto_launching = true;
             let launched = self.launch_step(step, &position);
@@ -2339,6 +2379,29 @@ impl App {
                 }
                 self.log(note);
                 self.start_index(items, portee, false)
+            }
+            Step::Hashes => {
+                let items = emprise.fichiers(&ev);
+                if items.is_empty() {
+                    return Launch::Skipped(sans_fichier());
+                }
+                if items.iter().all(|k| self.sh.hashes.contains_key(k)) {
+                    return Launch::Skipped(trf!("empreintes des {} fichier(s) déjà calculées", "hashes of the {} file(s) already computed", items.len()));
+                }
+                self.log(note);
+                self.start_hashes(items, &portee)
+            }
+            Step::Icons => {
+                let images: Vec<Key> = emprise.fichiers(&ev).into_iter().filter(|&k| self.sh.ident(k).category == Category::Image).collect();
+                if images.is_empty() {
+                    return Launch::Skipped(if image { tr!("aucune image dans l'image", "no image in the image").to_string() } else { trf!("aucune image dans la portée ({portee})", "no image in the scope ({portee})") });
+                }
+                let limit = self.sh.icons.rule().max_side();
+                if images.iter().all(|&k| self.sh.meta(k).icon.is_some_and(|s| !s.needs(limit))) {
+                    return Launch::Skipped(trf!("les {} image(s) ont déjà été examinées", "the {} image(s) have already been examined", images.len()));
+                }
+                self.log(note);
+                self.start_icons(images, &portee)
             }
             Step::Carving => {
                 if !ev.has_raw_image() {
@@ -2514,6 +2577,21 @@ impl App {
         let id = job.id;
         jobs::spawn_hashes(self.sh.bus.clone(), job, ev, todo);
         Started::Job(id)
+    }
+
+    /// Détection des icônes et logos sur ces images, lancée tout de suite,
+    /// avec son bilan au journal : une étape des traitements automatiques.
+    fn start_icons(&mut self, images: Vec<Key>, portee: &str) -> Started {
+        if !self.may_start(tr!("Détection des icônes", "Icon detection")) {
+            return Started::Refused;
+        }
+        self.log(trf!("Détection des icônes lancée sur {} image(s) de : {portee}.", "Icon detection started on {} image(s) of: {portee}.", images.len()));
+        self.request_icons(images, IconAsk::Report);
+        self.pump_icons();
+        match self.icon_work.job {
+            Some(id) => Started::Job(id),
+            None => Started::Nothing,
+        }
     }
 
     /// Demande l'examen d'images pour le tri des icônes. Celles déjà examinées
@@ -3527,11 +3605,13 @@ impl App {
                     self.start_expand(keys, documents, recursive, open, portee);
                 }
                 Action::Tag(keys) => {
-                    // Un seul élément : sa propre balise, pour la modifier.
-                    let tag = if keys.len() == 1 { self.sh.tags.get(&keys[0]).cloned().unwrap_or_default() } else { Tag::default() };
-                    self.tag_dialog = TagDialog { keys, tag };
+                    // Une balise de plus : le champ part vide, celles déjà portées sont listées.
+                    self.tag_dialog = TagDialog { keys, nom: String::new(), focus: true };
                 }
                 Action::ApplyBalise(keys, label) => self.pose_balise(keys, &label),
+                Action::RetireBalise(keys, label) => {
+                    self.retire_balise(&keys, &label);
+                }
                 Action::ManageBalises => self.balise_manage.show(),
                 Action::IndexDialog => self.index_dialog.open = true,
                 Action::HashSetsDialog => self.hashsets_open = true,
@@ -3583,6 +3663,19 @@ impl App {
         self.log(trf!("Balise « {label} »{} posée sur {} élément(s) : {}.", "Tag “{label}”{} applied to {} item(s): {}.", if new { tr!(" (nouvelle)", " (new)") } else { "" }, keys.len(), self.places(&keys)));
     }
 
+    /// Retire une balise de ceux de ces éléments qui la portent ; leurs autres
+    /// balises restent. Rend le nombre d'éléments dont elle a été retirée.
+    fn retire_balise(&mut self, keys: &[Key], label: &str) -> usize {
+        let had: Vec<Key> = keys.iter().copied().filter(|k| self.sh.tags.get(k).is_some_and(|b| b.contains(label))).collect();
+        let n = balises::unpose(&mut self.sh.tags, &had, label);
+        if n > 0 {
+            self.sh.meta_version += 1;
+            self.run_instant(RunKind::Tags, trf!("{n} élément(s)", "{n} item(s)"), trf!("balise « {label} » retirée", "tag “{label}” removed"));
+            self.log(trf!("Balise « {label} » retirée de {n} élément(s) : {}.", "Tag “{label}” removed from {n} item(s): {}.", self.places(&had)));
+        }
+        n
+    }
+
     /// Crée une balise sans la poser.
     fn create_balise(&mut self, name: String) {
         self.sh.tag_names.insert(name.clone());
@@ -3608,12 +3701,7 @@ impl App {
         if !self.balise_manage.open {
             return;
         }
-        let mut in_selection: HashMap<String, usize> = HashMap::new();
-        for t in selection.iter().filter_map(|k| self.sh.tags.get(k)) {
-            if let Some(l) = balises::clean(&t.label) {
-                *in_selection.entry(l).or_default() += 1;
-            }
-        }
+        let in_selection: HashMap<String, usize> = balises::dans(&self.sh.tags, &selection).into_iter().collect();
         let list = self.sh.balises();
         if let Some(action) = self.balise_manage.ui(ctx, ManageInput { balises: &list, selection: selection.len(), in_selection: &in_selection }, &pal) {
             self.manage_balise(action, selection);
@@ -3631,13 +3719,7 @@ impl App {
             }
             ManageAction::Pose(label) => self.pose_balise(selection, &label),
             ManageAction::Unpose(label) => {
-                let had: Vec<Key> = selection.iter().copied().filter(|k| self.sh.tags.get(k).is_some_and(|t| t.label.trim() == label)).collect();
-                let n = balises::unpose(&mut self.sh.tags, &had, &label);
-                if n > 0 {
-                    self.sh.meta_version += 1;
-                    self.run_instant(RunKind::Tags, trf!("{n} élément(s)", "{n} item(s)"), trf!("balise « {label} » retirée", "tag “{label}” removed"));
-                    self.log(trf!("Balise « {label} » retirée de {n} élément(s) : {}.", "Tag “{label}” removed from {n} item(s): {}.", self.places(&had)));
-                }
+                self.retire_balise(&selection, &label);
             }
             ManageAction::Rename { from, to } => {
                 let merged = self.sh.balises().iter().any(|(l, _)| *l == to);
@@ -3664,45 +3746,72 @@ impl App {
         }
     }
 
-    /// Fenêtre « Baliser ».
+    /// Fenêtre « Baliser » : les balises que portent déjà les éléments visés,
+    /// chacune avec « Retirer », et le nom d'une balise à leur ajouter (à côté
+    /// de celles qu'ils portent : un élément peut en porter plusieurs).
     fn tag_window(&mut self, ctx: &egui::Context) {
         if self.tag_dialog.keys.is_empty() {
             return;
         }
-        let (mut open, mut save, mut clear) = (true, false, false);
         let n = self.tag_dialog.keys.len();
+        let portees = balises::dans(&self.sh.tags, &self.tag_dialog.keys);
+        let existantes = self.sh.balises();
+        let pal = self.sh.pal;
+        let (mut open, mut poser, mut fermer) = (true, false, false);
+        let mut retirer: Option<String> = None;
         let d = &mut self.tag_dialog;
         egui::Window::new(tr!("Baliser", "Tag")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx, |ui| {
-            ui.label(if n == 1 { tr!("Un élément.", "One item.").to_string() } else { trf!("{n} éléments : la même balise est posée sur chacun.", "{n} items: the same tag is applied to each.") });
-            ui.label(tr!("Balise", "Tag"));
-            ui.text_edit_singleline(&mut d.tag.label);
-            ui.weak(tr!("Reprise dans le rapport d'examen, la liste des fichiers et l'affaire ; notée au journal de la session.", "Shown in the examination report, the file list and the case; noted in the session log."));
-            ui.horizontal(|ui| {
-                save = ui.button(tr!("Enregistrer", "Save")).clicked();
-                clear = ui.button(tr!("Retirer la balise", "Remove the tag")).clicked();
-            });
-        });
-        if save || clear {
-            let mut tag = if clear { Tag::default() } else { self.tag_dialog.tag.clone() };
-            // Le nom tel qu'il est listé et filtré : sans espaces autour.
-            tag.label = tag.label.trim().to_string();
-            if !tag.label.is_empty() {
-                self.sh.tag_names.insert(tag.label.clone());
-            }
-            let keys = std::mem::take(&mut self.tag_dialog.keys);
-            let paths = self.places(&keys);
-            for k in &keys {
-                if tag.is_empty() {
-                    self.sh.tags.remove(k);
-                } else {
-                    self.sh.tags.insert(*k, tag.clone());
+            ui.label(if n == 1 { tr!("Un élément.", "One item.").to_string() } else { trf!("{n} éléments : la balise est ajoutée à chacun.", "{n} items: the tag is added to each.") });
+            ui.add_space(2.0);
+            if portees.is_empty() {
+                ui.weak(if n == 1 { tr!("Il ne porte aucune balise.", "It bears no tag.") } else { tr!("Ils ne portent aucune balise.", "They bear no tag.") });
+            } else {
+                ui.label(tr!("Balises déjà posées", "Tags already applied"));
+                for (label, c) in &portees {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(label).strong());
+                        if n > 1 {
+                            ui.label(RichText::new(trf!("({c} sur {n})", "({c} of {n})")).color(pal.weak));
+                        }
+                        if ui.small_button(tr!("Retirer", "Remove")).on_hover_text(tr!("Retire cette balise ; les autres restent", "Removes this tag; the others stay")).clicked() {
+                            retirer = Some(label.clone());
+                        }
+                    });
                 }
             }
-            self.sh.meta_version += 1;
-            let what = if tag.is_empty() { tr!("retirée", "removed").to_string() } else { trf!("« {} » posée", "“{}” applied", tag.label) };
-            self.run_instant(RunKind::Tags, trf!("{} élément(s)", "{} item(s)", keys.len()), trf!("balise {what}", "tag {what}"));
-            self.log(trf!("Balise {what} sur {} élément(s) : {paths}.", "Tag {what} on {} item(s): {paths}.", keys.len()));
-        } else if !open {
+            ui.add_space(6.0);
+            ui.label(tr!("Ajouter une balise", "Add a tag"));
+            let r = ui.add(egui::TextEdit::singleline(&mut d.nom).hint_text(tr!("à verser au dossier, photo suspecte…", "to add to the file, suspicious photo…")).desired_width(f32::INFINITY));
+            if std::mem::take(&mut d.focus) {
+                r.request_focus();
+            }
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let nom = balises::clean(&d.nom);
+            if let Some(nom) = nom.as_deref() {
+                let note = if portees.get(nom) == Some(&n) {
+                    Some(tr!("Déjà posée sur la sélection.", "Already applied to the selection."))
+                } else {
+                    existantes.iter().any(|(l, _)| l == nom).then_some(tr!("Balise existante : elle s'ajoute à celles déjà posées.", "Existing tag: it is added to those already applied."))
+                };
+                if let Some(note) = note {
+                    ui.label(RichText::new(note).small().color(pal.weak));
+                }
+            }
+            ui.weak(tr!("Reprise dans le rapport d'examen, la liste des fichiers et l'affaire ; notée au journal de la session.", "Shown in the examination report, the file list and the case; noted in the session log."));
+            ui.horizontal(|ui| {
+                poser = ui.add_enabled(nom.is_some(), egui::Button::new(tr!("Poser", "Apply"))).clicked() || (enter && nom.is_some());
+                fermer = ui.button(tr!("Fermer", "Close")).clicked();
+            });
+        });
+        if let Some(label) = retirer {
+            let keys = self.tag_dialog.keys.clone();
+            self.retire_balise(&keys, &label);
+        }
+        if poser {
+            let keys = std::mem::take(&mut self.tag_dialog.keys);
+            let nom = std::mem::take(&mut self.tag_dialog.nom);
+            self.pose_balise(keys, &nom);
+        } else if fermer || !open {
             self.tag_dialog = TagDialog::default();
         }
     }
@@ -3920,7 +4029,7 @@ impl App {
         let snapshot = affaire::Snapshot {
             ev,
             hashes: self.sh.hashes.iter().map(|(k, h)| (*k, h.clone())).collect(),
-            tags: self.sh.tags.iter().map(|(k, t)| (*k, t.clone())).collect(),
+            tags: self.sh.tags_affaire(),
             tag_names: self.sh.tag_names.iter().cloned().collect(),
             idents,
             entropy,
@@ -4067,12 +4176,12 @@ impl App {
                 n[0] += 1;
             }
         }
+        // Les balises de l'affaire s'ajoutent à celles que l'élément porte déjà :
+        // aucune n'est retirée, une balise déjà posée n'est pas comptée deux fois.
         for (k, t) in f.tags {
-            if let Some(label) = balises::clean(&t.label) {
-                self.sh.tag_names.insert(label);
-            }
-            if let Entry::Vacant(e) = self.sh.tags.entry(k) {
-                e.insert(t);
+            let Some(label) = balises::clean(&t.label) else { continue };
+            self.sh.tag_names.insert(label.clone());
+            if self.sh.tags.entry(k).or_default().insert(label) {
                 n[1] += 1;
             }
         }
@@ -4475,49 +4584,58 @@ impl App {
             self.rapport.open = false;
             return;
         }
-        let balisees: Vec<&str> = self.sh.tags.values().map(|t| t.label.trim()).filter(|l| !l.is_empty()).collect();
-        let elements = balisees.len();
-        let balises = balisees.iter().collect::<std::collections::BTreeSet<_>>().len();
+        let elements = self.sh.tags.values().filter(|b| !b.is_empty()).count();
+        let balises = self.sh.tags.values().flatten().collect::<std::collections::BTreeSet<_>>().len();
+        let multiples = self.sh.tags.values().filter(|b| b.len() > 1).count();
         let pal = self.sh.pal;
         // Un traitement en cours : la fenêtre le dit et attend, la demande n'est pas perdue.
         let occupe = self.start_refusal(tr!("Rapport d'examen", "Examination report"));
-        if let Some(demande) = self.rapport.ui(ctx, elements, balises, occupe.as_deref(), &pal) {
+        if let Some(demande) = self.rapport.ui(ctx, elements, balises, multiples, occupe.as_deref(), &pal) {
             self.rapport_prefs = self.rapport.preferences();
             self.start_rapport(demande);
         }
     }
 
     /// Lance le rapport d'examen : les éléments balisés, rangés, avec ce que
-    /// l'interface en sait (type, jeu d'empreintes).
+    /// l'interface en sait (type, jeu d'empreintes, sorte d'aperçu). Un
+    /// élément qui porte plusieurs balises y figure sous chacune.
     fn start_rapport(&mut self, demande: crate::rapport::Demande) {
         let Some(ev) = self.sh.ev.clone() else { return };
         if !self.may_start(tr!("Rapport d'examen", "Examination report")) {
             return;
         }
         let valide = |k: &Key| ev.volumes.get(k.0 as usize).is_some_and(|v| (k.1 as usize) < v.catalog.nodes.len());
-        let mut elements: Vec<crate::rapport::Element> = self
-            .sh
-            .tags
-            .iter()
-            .filter(|(k, t)| !t.label.trim().is_empty() && valide(k))
-            .map(|(k, t)| crate::rapport::Element {
-                key: *k,
-                balise: t.label.trim().to_string(),
-                type_nom: self.sh.ident(*k).type_label().to_string(),
-                jeu: self.sh.known(*k).map(|(kind, name)| (kind == ListKind::Flagged, format!("{} ({name})", kind.label()))),
-            })
-            .collect();
+        let mut elements: Vec<crate::rapport::Element> = Vec::new();
+        for (k, b) in self.sh.tags.iter().filter(|(k, b)| !b.is_empty() && valide(k)) {
+            let ident = self.sh.ident(*k);
+            let dossier = ev.volumes[k.0 as usize].node(k.1).is_dir;
+            let balises: Vec<String> = b.iter().cloned().collect();
+            let jeu = self.sh.known(*k).map(|(kind, name)| (kind == ListKind::Flagged, format!("{} ({name})", kind.label())));
+            for label in b {
+                elements.push(crate::rapport::Element {
+                    key: *k,
+                    balise: label.clone(),
+                    balises: balises.clone(),
+                    type_nom: ident.type_label().to_string(),
+                    jeu: jeu.clone(),
+                    apercu: if dossier { None } else { crate::thumbs::kind_for(&ident) },
+                });
+            }
+        }
         crate::rapport::ranger(&ev, &mut elements);
         self.log(trf!(
-            "Rapport d'examen ({}) de {} élément(s) balisé(s), avec la copie de leurs fichiers, vers {} lancé.", "Examination report ({}) of {} tagged item(s), with a copy of their files, to {} started.",
+            "Rapport d'examen ({}) de {} élément(s) balisé(s), avec la copie de leurs fichiers et l'image de leur aperçu, vers {} lancé.", "Examination report ({}) of {} tagged item(s), with a copy of their files and the image of their preview, to {} started.",
             demande.format.extension().to_uppercase(),
-            elements.len(),
+            elements.iter().map(|e| e.key).collect::<HashSet<Key>>().len(),
             demande.dossier.display()
         ));
         let ctx = crate::rapport::Contexte {
             image_hash: self.image_hash.clone(),
             integrity: self.integrity.clone(),
             horloge: self.sh.horloge.clone(),
+            passwords: self.sh.passwords.clone(),
+            media: self.sh.media.clone(),
+            scenes: self.sh.thumbs.video_scenes(),
         };
         let job = self.new_job(JobKind::Export, tr!("Rapport d'examen", "Examination report"));
         crate::rapport::spawn(self.sh.bus.clone(), job, ev, demande, elements, ctx);
@@ -4835,11 +4953,11 @@ impl App {
                             }
                         }
                         ui.separator();
-                        if ui.button(tr!("Réglages de la détection…", "Detection settings…")).clicked() {
-                            self.sh.icon_window = true;
+                        if ui.button(tr!("Réglages de la détection…", "Detection settings…")).on_hover_text(tr!("Réglages > Paramètres > Icônes et logos", "Settings > Preferences > Icons and logos")).clicked() {
+                            self.settings_window.open_icones();
                             ui.close();
                         }
-                        ui.weak(tr!("Ensuite, la liste « Icônes » des filtres (panneau de gauche) les masque ou ne montre qu'elles.", "Then the filters' “Icons” list (left panel) hides them or shows only them."));
+                        ui.weak(tr!("Ensuite, la case « Icônes et logos » du filtre Type, sous « Images » cochée (panneau de gauche), ne montre qu'elles, ou les écarte à « - ».", "Then the Type filter's “Icons and logos” box, under “Images” when checked (left panel), shows only them, or sets them aside at “-”."));
                     });
                     if let Some(scope) = icons_scope {
                         let (items, label) = self.scope(scope);
@@ -4977,7 +5095,7 @@ impl App {
                 }
                 if has_image {
                     let count = self.sh.balises().len();
-                    let tagged = self.sh.tags.values().filter(|t| !t.label.trim().is_empty()).count();
+                    let tagged = self.sh.tags.values().filter(|b| !b.is_empty()).count();
                     ui.separator();
                     ui.weak(trf!("{count} balise(s), {tagged} élément(s) balisé(s)", "{count} tag(s), {tagged} tagged item(s)"))
                         .on_hover_text(tr!("Ctrl+1 à Ctrl+9 posent les neuf premières balises (par ordre alphabétique) sur la sélection de l'onglet actif, fichiers et dossiers.", "Ctrl+1 to Ctrl+9 apply the first nine tags (in alphabetical order) to the active tab's selection, files and folders."));
@@ -5256,11 +5374,11 @@ impl App {
                         ui,
                         tr!("Icônes et logos", "Icons and logos"),
                         &[
-                            tr!("Dans l'onglet « Filtres » du panneau de gauche, la liste « Icônes » masque les icônes et logos détectés parmi les images de l'onglet actif, ou ne montre qu'eux. Aucun fichier n'est déplacé ni modifié.", "In the left panel's “Filters” tab, the “Icons” list hides the icons and logos detected among the active tab's images, or shows only them. No file is moved or modified."),
+                            tr!("Dans l'onglet « Filtres » du panneau de gauche, le filtre Type montre, sous « Images » cochée, une case à trois états « Icônes et logos » : cochée, seulement les icônes et logos détectés parmi les images de l'onglet actif ; à « - », les images sauf eux. Elle reste grisée, « traitement à lancer », tant que la détection (menu Traitements, ou étape des traitements automatiques) n'a examiné aucune image. Aucun fichier n'est déplacé ni modifié.", "In the left panel's “Filters” tab, the Type filter shows, under “Images” when checked, a three-state “Icons and logos” box: checked, only the icons and logos detected among the active tab's images; at “-”, the images except them. It stays greyed out, “task to run”, as long as detection (Processing menu, or a step of automatic processing) has examined no image. No file is moved or modified."),
                             tr!("Les images sont examinées en tâche de fond, à mesure qu'un onglet en a besoin ; la liste se met à jour pendant ce temps. Le menu Traitements lance aussi l'examen sur l'onglet, la sélection ou toute l'image, avec un bilan dans le journal.", "Images are examined in the background, as a tab needs them; the list updates meanwhile. The Processing menu also starts the examination on the tab, the selection or the whole image, with a summary in the log."),
-                            tr!("Deux modes, dans « Réglages… » : par seuil, où cinq mesures (pourtour transparent, tour d'une seule couleur, épaisseur de ce cadre, couleurs dominantes, aplats) donnent un score comparé au seuil ; affiné, où chaque mesure, plus le canal de transparence, est un critère à cocher.", "Two modes, in “Settings…”: by threshold, where five measurements (transparent border, single-color rim, thickness of this frame, dominant colors, flat areas) give a score compared with the threshold; refined, where each measurement, plus the transparency channel, is a criterion to check."),
+                            tr!("Deux modes, dans Réglages > Paramètres > Icônes et logos : par seuil, où cinq mesures (pourtour transparent, tour d'une seule couleur, épaisseur de ce cadre, couleurs dominantes, aplats) donnent un score comparé au seuil ; affiné, où chaque mesure, plus le canal de transparence, est un critère à cocher.", "Two modes, in Settings > Preferences > Icons and logos: by threshold, where five measurements (transparent border, single-color rim, thickness of this frame, dominant colors, flat areas) give a score compared with the threshold; refined, where each measurement, plus the transparency channel, is a criterion to check."),
                             tr!("Une image plus grande que la limite (800 px par défaut) n'est jamais décodée ni classée icône : c'est ce qui évite de prendre une planche de BD ou un scan à marges blanches pour un logo.", "An image larger than the limit (800 px by default) is never decoded or classified as an icon: this is what avoids taking a comic page or a scan with white margins for a logo."),
-                            tr!("Le panneau Propriétés donne le verdict pour l'image sélectionnée, et le détail des mesures en infobulle. Les réglages valent pour la session.", "The Properties panel gives the verdict for the selected image, and the detail of the measurements in a tooltip. The settings apply for the session."),
+                            tr!("Le panneau Propriétés donne le verdict pour l'image sélectionnée, et le détail des mesures en infobulle. Les réglages sont gardés d'un lancement à l'autre.", "The Properties panel gives the verdict for the selected image, and the detail of the measurements in a tooltip. The settings are kept from one launch to the next."),
                         ],
                     );
                     section(
@@ -5268,7 +5386,7 @@ impl App {
                         tr!("Traitements (menu Traitements)", "Tasks (Processing menu)"),
                         &[
                             tr!("Aucun traitement ne se lance de lui-même, ni à l'ouverture ni ensuite : chacun se lance d'ici, du menu contextuel ou d'un bouton. Seul l'affichage suit ce que vous faites (aperçu et propriétés du fichier sélectionné, vignettes en vue Vignettes, examen des images quand vous choisissez le tri des icônes).", "No task starts by itself, neither on opening nor afterwards: each one is started from here, from the context menu or from a button. Only the display follows what you do (preview and properties of the selected file, thumbnails in the Thumbnails view, examination of images when you choose the icon sorting)."),
-                            tr!("« Lancer les traitements automatiques » (en tête du menu) enchaîne plusieurs traitements sur la portée choisie (« Sur : » l'onglet actif, la sélection ou toute l'image), chacun lancé dès que le précédent est fini. Ordre par défaut : analyser l'OS, extraire les éléments de navigation web, identifier les types par signature, récupérer par carving, extraire les objets enfants des conteneurs, puis de nouveau identifier les types, analyser l'OS et extraire les éléments de navigation web (ils voient alors ce que le carving et l'extraction ont ajouté : un système dans un disque virtuel, un navigateur dans une archive…), puis indexer le contenu (le filtre « Recherche dans le contenu » y cherche ensuite ; un fichier binaire d'apparence aléatoire y est reconnu et écarté comme chiffré), et enfin détecter les fichiers chiffrés par entropie. L'ordre se règle dans Réglages > Paramètres > Traitements automatiques : une étape s'y ajoute, s'y retire, s'y déplace, et peut revenir plusieurs fois.", "“Run automatic processing” (at the top of the menu) chains several tasks on the chosen scope (“On:” the active tab, the selection or the whole image), each one started as soon as the previous one is finished. Default order: analyze the OS, extract web browsing artifacts, identify file types by signature, recover by carving, extract child objects from containers, then again identify file types, analyze the OS and extract web browsing artifacts (they then see what carving and extraction added: a system in a virtual disk, a browser in an archive…), then index the content (the “Content search” filter then searches it; a binary file of random appearance is recognized there and set aside as encrypted), and finally detect encrypted files by entropy. The order is set in Settings > Preferences > Automatic processing: a step can be added, removed or moved there, and can come back several times."),
+                            tr!("« Lancer les traitements automatiques » (en tête du menu) enchaîne plusieurs traitements sur la portée choisie (« Sur : » l'onglet actif, la sélection ou toute l'image), chacun lancé dès que le précédent est fini. Ordre par défaut : analyser l'OS, extraire les éléments de navigation web, identifier les types par signature, récupérer par carving, extraire les objets enfants des conteneurs, puis de nouveau identifier les types, analyser l'OS et extraire les éléments de navigation web (ils voient alors ce que le carving et l'extraction ont ajouté : un système dans un disque virtuel, un navigateur dans une archive…), puis indexer le contenu (le filtre « Recherche dans le contenu » y cherche ensuite ; un fichier binaire d'apparence aléatoire y est reconnu et écarté comme chiffré), et enfin détecter les fichiers chiffrés par entropie. L'ordre se règle dans Réglages > Paramètres > Traitements automatiques : une étape s'y ajoute, s'y retire, s'y déplace, et peut revenir plusieurs fois. Deux traitements hors de l'ordre par défaut peuvent y être ajoutés : calculer les empreintes des fichiers, et détecter les icônes et logos (avec les réglages de son onglet des Paramètres).", "“Run automatic processing” (at the top of the menu) chains several tasks on the chosen scope (“On:” the active tab, the selection or the whole image), each one started as soon as the previous one is finished. Default order: analyze the OS, extract web browsing artifacts, identify file types by signature, recover by carving, extract child objects from containers, then again identify file types, analyze the OS and extract web browsing artifacts (they then see what carving and extraction added: a system in a virtual disk, a browser in an archive…), then index the content (the “Content search” filter then searches it; a binary file of random appearance is recognized there and set aside as encrypted), and finally detect encrypted files by entropy. The order is set in Settings > Preferences > Automatic processing: a step can be added, removed or moved there, and can come back several times. Two tasks outside the default order can be added there: compute file hashes, and detect icons and logos (with the settings of its Preferences tab)."),
                             tr!("Chaque étape est le traitement du menu du même nom : son résultat s'ouvre dans son onglet et le menu Analyse le retrouve, comme s'il avait été lancé à la main. Une étape sans rien à faire est passée, et le journal dit pourquoi : pas d'image brute à balayer en mode logique, portée qui ne couvre aucun volume entier pour le carving ou l'analyse du système… Celle-ci n'est pas passée faute de système reconnu : les volumes sans système sont analysés quand même. Une identification des types qui revient dans l'ordre ne lit que les fichiers pas encore identifiés : les autres donneraient le même type. Le carving prend les types, l'alignement et l'espace balayé de sa fenêtre, l'extraction les options de la sienne (par défaut : tous les types, 512 octets, espace non alloué ; conteneurs imbriqués et documents compris).", "Each step is the menu task of the same name: its result opens in its tab and the Analysis menu finds it, as if it had been started by hand. A step with nothing to do is skipped, and the log says why: no raw image to scan in logical mode, scope covering no whole volume for carving or system analysis… The latter is not skipped for lack of a recognized system: volumes without a system are analyzed anyway. A type identification that comes back in the order only reads files not yet identified: the others would give the same type. Carving takes the types, the alignment and the scanned space from its window, extraction the options from its own (by default: all types, 512 bytes, unallocated space; nested containers and documents included)."),
                             tr!("La portée des traitements automatiques est figée au lancement (changer ensuite d'onglet ou de sélection n'y fait rien) et revue à chaque étape : les objets enfants extraits sous un conteneur de la portée, ou les fichiers carvés d'une partition choisie en entière, sont traités par les étapes suivantes ; rien hors d'elle. Le carving et l'analyse du système portent sur des volumes entiers (espace libre, registre, comptes, journaux) : ils ne s'appliquent qu'aux volumes que la portée couvre en entier (toute l'image, ou une partition choisie) ; sur un dossier ou des fichiers, ils sont passés, et le journal le dit.", "The scope of automatic processing is fixed at launch (changing tab or selection afterwards does nothing to it) and reviewed at each step: child objects extracted under a container of the scope, or carved files of a partition chosen in full, are processed by the following steps; nothing outside it. Carving and system analysis cover whole volumes (free space, registry, accounts, logs): they only apply to the volumes the scope covers in full (the whole image, or a chosen partition); on a folder or files, they are skipped, and the log says so."),
                             tr!("Pendant l'enchaînement, le menu Traitements dit où il en est (étape 3 sur 10…) et aucun autre traitement ne se lance ; la barre d'état le rappelle devant le traitement en cours. « Arrêter », dans la barre d'état ou le menu Traitements, interrompt l'étape en cours et ne lance pas les suivantes ; une étape interrompue par une erreur n'arrête pas les suivantes. Lancé pendant un traitement (les empreintes de l'image à l'ouverture, par exemple), l'enchaînement attend qu'il finisse. Le journal de la session note le lancement, chaque étape et le bilan.", "During the chain, the Processing menu says where it stands (step 3 of 10…) and no other task starts; the status bar shows it before the current task. “Stop”, in the status bar or the Processing menu, interrupts the current step and does not start the following ones; a step interrupted by an error does not stop the following ones. Started during a task (the image hashes on opening, for example), the chain waits for it to finish. The session log notes the launch, each step and the summary."),
@@ -5352,13 +5470,13 @@ impl App {
                             tr!("« Ouvrir avec le logiciel par défaut » (clic droit sur un fichier, ou panneau Propriétés) copie le fichier hors de la preuve, en lecture seule et jamais exécutable, dans un dossier de travail du dossier des fichiers temporaires, effacé à la fermeture d'OExplore, puis le confie au système, qui l'ouvre avec le logiciel associé à son extension. Le chemin de la copie et son SHA-256 sont notés au journal de la session. Ce logiciel n'est pas confiné comme les lecteurs d'OExplore : un programme, un script, un raccourci, un installateur ou une image disque demande d'abord confirmation. Sous Windows, la copie est marquée « venue d'Internet » : Office l'ouvre en mode protégé, macros bloquées.", "“Open with the default application” (right-click on a file, or Properties panel) copies the file out of the evidence, read-only and never executable, into a working folder of the temporary files folder, erased when OExplore closes, then hands it to the system, which opens it with the application associated with its extension. The path of the copy and its SHA-256 are noted in the session log. This application is not confined like OExplore's viewers: a program, a script, a shortcut, an installer or a disk image first asks for confirmation. On Windows, the copy is marked “from the Internet”: Office opens it in protected mode, macros blocked."),
                             tr!("Le journal de la session (menu Affichage) note chaque opération, à l'heure du fuseau et au format choisis dans Réglages > Paramètres > Horodatage (en UTC par défaut), décalage indiqué : ouvertures, traitements et leurs bilans, exports et leurs empreintes, refus d'écriture, anomalies. Il sert pendant l'utilisation : il n'est pas enregistré, ni au fil de l'eau, ni à la demande, et disparaît à la fermeture d'OExplore. Ce qui doit rester se garde dans l'affaire, le rapport d'examen et les fiches d'export, qui portent leur date, la version d'OExplore et leurs empreintes.", "The session log (View menu) notes each operation, in the time zone and format chosen in Settings > Preferences > Timestamps (UTC by default), offset indicated: openings, tasks and their summaries, exports and their hashes, write refusals, anomalies. It serves during use: it is not saved, neither as it goes nor on request, and disappears when OExplore closes. What must remain is kept in the case, the examination report and the export sheets, which bear their date, the OExplore version and their hashes."),
                             tr!("Exporter la liste des éléments sélectionnés (menu Fichier, ou clic droit sur une sélection) : CSV des fichiers et dossiers sélectionnés dans l'onglet actif, un dossier suivi de tout son contenu (sans les objets enfants des conteneurs), sans rien copier, avec exactement les colonnes affichées dans la liste de l'onglet, dans leur ordre (dates écrites en entier, taille en octets) : cinq colonnes affichées, cinq colonnes au CSV. Si Réglages > Paramètres > Export demande l'empreinte (oui par défaut), une dernière colonne « SHA-256 calculé à l'export » s'y ajoute : chaque fichier est lu dans la preuve pendant l'écriture de la liste (une empreinte incomplète ou un fichier illisible y est dit, et au journal). Ou bodyfile pour mactime (The Sleuth Kit) : une date à l'heure locale du poste d'origine (FAT, exFAT, ZIP) y est écrite 0, car mactime la prendrait pour de l'UTC ; le bodyfile est toujours en secondes UTC, quel que soit le fuseau appliqué. Dans tout CSV, une cellule qui commencerait par = + - @ est neutralisée, pour qu'un nom de fichier piégé ne devienne pas une formule dans un tableur.", "Export the list of selected items (File menu, or right-click on a selection): CSV of the files and folders selected in the active tab, a folder followed by all its content (without the containers' child objects), without copying anything, with exactly the columns shown in the tab's list, in their order (dates written in full, size in bytes): five columns shown, five columns in the CSV. If Settings > Preferences > Export asks for the hash (yes by default), a last column “SHA-256 computed at export” is added: each file is read in the evidence while the list is written (an incomplete hash or an unreadable file is stated there, and in the log). Or bodyfile for mactime (The Sleuth Kit): a date in the local time of the original computer (FAT, exFAT, ZIP) is written 0 there, because mactime would take it for UTC; the bodyfile is always in UTC seconds, whatever time zone is applied. In any CSV, a cell that would start with = + - @ is neutralized, so that a booby-trapped file name does not become a formula in a spreadsheet."),
-                            tr!("Balises : clic droit > « Baliser » pose une nouvelle balise ou l'une des balises déjà créées sur un ou plusieurs éléments, fichiers ou dossiers (dans la liste, les vignettes ou l'arborescence ; un dossier balisé l'est lui-même, pas son contenu) ; Ctrl+1 à Ctrl+9 posent les neuf premières balises sur la sélection. Chaque balise apparaît dans le filtre du panneau de gauche, avec son nombre d'éléments : cochez-en une ou plusieurs pour ne garder que les éléments qui portent l'une d'elles, mettez-en à « - » pour écarter leurs éléments. La case « Éléments balisés » cochée garde tous les éléments balisés ; à « - », les éléments sans balise (ce qui reste à examiner) : elle décoche alors les balises cochées, et cocher une balise la vide. Les balises sont gardées avec l'affaire ; elles n'ont pas de commentaire.", "Tags: right-click > “Tag” applies a new tag or one of the tags already created to one or more items, files or folders (in the list, the thumbnails or the tree; a tagged folder is tagged itself, not its content); Ctrl+1 to Ctrl+9 apply the first nine tags to the selection. Each tag appears in the left panel's filter, with its number of items: check one or more to keep only the items that bear one of them, set some to “-” to set their items aside. The “Tagged items” box checked keeps all tagged items; at “-”, the items without a tag (what remains to be examined): it then unchecks the checked tags, and checking a tag empties it. Tags are kept with the case; they have no comment."),
+                            tr!("Balises : clic droit > « Baliser » pose une nouvelle balise ou l'une des balises déjà créées sur un ou plusieurs éléments, fichiers ou dossiers (dans la liste, les vignettes ou l'arborescence ; un dossier balisé l'est lui-même, pas son contenu) ; Ctrl+1 à Ctrl+9 posent les neuf premières balises sur la sélection. Un élément peut porter plusieurs balises : en poser une s'ajoute à celles qu'il porte ; dans le menu « Baliser », une balise que portent déjà tous les éléments visés est cochée (✔), et la choisir la leur retire. Chaque balise apparaît dans le filtre du panneau de gauche, avec son nombre d'éléments : cochez-en une ou plusieurs pour ne garder que les éléments qui portent l'une d'elles, mettez-en à « - » pour écarter leurs éléments. La case « Éléments balisés » cochée garde tous les éléments balisés ; à « - », les éléments sans balise (ce qui reste à examiner) : elle décoche alors les balises cochées, et cocher une balise la vide. Les balises sont gardées avec l'affaire ; elles n'ont pas de commentaire.", "Tags: right-click > “Tag” applies a new tag or one of the tags already created to one or more items, files or folders (in the list, the thumbnails or the tree; a tagged folder is tagged itself, not its content); Ctrl+1 to Ctrl+9 apply the first nine tags to the selection. An item can bear several tags: applying one adds it to those it bears; in the “Tag” menu, a tag that all the targeted items already bear is checked (✔), and choosing it removes it from them. Each tag appears in the left panel's filter, with its number of items: check one or more to keep only the items that bear one of them, set some to “-” to set their items aside. The “Tagged items” box checked keeps all tagged items; at “-”, the items without a tag (what remains to be examined): it then unchecks the checked tags, and checking a tag empties it. Tags are kept with the case; they have no comment."),
                             tr!("Menu Balises > « Ajouter une balise… » : crée une balise, et la pose si vous le voulez sur les éléments sélectionnés de l'onglet actif, fichiers ou dossiers. Sans sélection, la balise est seulement créée, prête à être posée. « Gérer les balises… » liste toutes les balises avec leur nombre d'éléments et leur raccourci : « Afficher » ouvre leurs éléments dans un onglet ; « Poser sur la sélection » et « Retirer de la sélection » agissent sur les éléments sélectionnés de l'onglet actif ; « Renommer… » change le nom sur tous les éléments (vers un nom existant, les deux balises sont réunies) ; « Supprimer… » retire la balise de tous les éléments. Une balise reste listée, même sans élément, jusqu'à sa suppression ; la liste des balises est enregistrée avec l'affaire. Chaque changement est noté au journal de la session.", "Tags menu > “Add a tag…”: creates a tag, and applies it if you wish to the selected items of the active tab, files or folders. Without a selection, the tag is only created, ready to be applied. “Manage tags…” lists all tags with their number of items and their shortcut: “Show” opens their items in a tab; “Apply to the selection” and “Remove from the selection” act on the selected items of the active tab; “Rename…” changes the name on all items (to an existing name, the two tags are merged); “Delete…” removes the tag from all items. A tag stays listed, even without items, until it is deleted; the list of tags is saved with the case. Each change is noted in the session log."),
                             tr!("Menu Analyse : une ligne par sorte de traitement (analyse de l'OS, éléments de navigation web, objets enfants), avec l'horodatage de son lancement (UTC). Un clic rouvre l'onglet du résultat déjà calculé, sans rien relancer. Un nouveau lancement de la même sorte remplace le précédent : seul le dernier est gardé.", "Analysis menu: one line per kind of task (OS analysis, web browsing artifacts, child objects), with the timestamp of its launch (UTC). A click reopens the tab of the result already computed, without restarting anything. A new run of the same kind replaces the previous one: only the last one is kept."),
                             tr!("Enregistrer l'affaire (menu Fichier) : un fichier JSON, à l'endroit choisi, qui garde le dernier traitement de chaque catégorie (quand, sur quoi, avec quels réglages, terminé ou non) et ses résultats : empreintes des fichiers et de l'image (avec la vérification d'intégrité AFF4), vérification des signatures, entropie, balises, fichiers carvés (position, taille, fiabilité), conteneurs dont les objets enfants ont été extraits, éléments de navigation web (les plus récents de chaque fichier de navigateur), analyses du système, indexation du contenu (ce qu'elle a fait de chaque fichier ; l'index lui-même, texte extrait compris, est rangé dans un dossier à côté du fichier d'affaire, « <affaire> (texte indexé) », et rechargé avec elle). Un résultat recalculé remplace l'ancien : rien n'est gardé en double. Le fichier est écrit à côté puis renommé : une affaire déjà enregistrée au même endroit reste intacte si l'écriture échoue. Son SHA-256 est noté au journal de la session.", "Save the case (File menu): a JSON file, at the chosen location, which keeps the last task of each category (when, on what, with which settings, finished or not) and its results: file and image hashes (with the AFF4 integrity verification), signature verification, entropy, tags, carved files (position, size, reliability), containers whose child objects were extracted, web browsing artifacts (the most recent of each browser file), system analyses, content indexing (what it did with each file; the index itself, extracted text included, is stored in a folder next to the case file, “<case> (texte indexé)”, and reloaded with it). A recomputed result replaces the old one: nothing is kept twice. The file is written alongside then renamed: a case already saved at the same location remains intact if the writing fails. Its SHA-256 is noted in the session log."),
                             tr!("Charger l'affaire (menu Fichier, rien ne doit être ouvert) : la preuve est rouverte, et cherchée auprès de l'examinateur si elle a changé de place. Son identité est contrôlée d'abord : une taille ou une empreinte stockée différente, et rien n'est rétabli. Ensuite, les fichiers carvés reviennent dans « $Carving » sans relire le support, les conteneurs sont réextraits (les objets enfants ne sont pas des données à part, mais une vue sur les octets de la preuve ; leur nombre est comparé à celui de l'enregistrement), les résultats retrouvent leurs éléments (par volume, chemin et référence MFT ou inode), et chaque analyse du système et chaque extraction des éléments de navigation web se rouvre dans un onglet. Les empreintes de l'image recalculées ensuite sont comparées à celles de l'affaire. Une affaire enregistrée avant que l'examinateur, le numéro de dossier et les commentaires de balise ne soient retirés se charge comme une autre : son examinateur et son dossier sont notés au journal, ses commentaires n'y sont pas repris (leur nombre est dit) ; ses balises reviennent.", "Load the case (File menu, nothing must be open): the evidence is reopened, and the examiner is asked where it is if it has moved. Its identity is checked first: a different size or stored hash, and nothing is restored. Then carved files come back into “$Carving” without rereading the medium, containers are re-extracted (child objects are not separate data, but a view on the bytes of the evidence; their number is compared with that of the save), results find their items again (by volume, path and MFT reference or inode), and each system analysis and each web browsing artifact extraction reopens in a tab. Image hashes recomputed afterwards are compared with those of the case. A case saved before the examiner, the case number and the tag comments were removed loads like any other: its examiner and its case number are noted in the log, its comments are not carried over (their number is stated); its tags come back."),
                             tr!("Résultats en attente : ceux d'un volume chiffré (LUKS, FileVault…) n'ont pas d'élément tant que le volume n'est pas déverrouillé ; conteneurs, objets enfants, rapports compris. Ils sont rattachés dès que l'élément réapparaît, et gardés en attendant dans l'affaire enregistrée. Les anciens dossiers d'examen (balises, empreintes) se chargent de la même façon ; leurs commentaires ne sont pas repris, et c'est dit.", "Pending results: those of an encrypted volume (LUKS, FileVault…) have no item as long as the volume is not unlocked; containers, child objects, reports included. They are attached as soon as the item reappears, and kept meanwhile in the saved case. Old examination folders (tags, hashes) load the same way; their comments are not carried over, and this is stated."),
-                            tr!("Rapport d'examen (menu Fichier) : une fenêtre demande le n° de procédure et le n° de l'affaire (texte libre), le dossier où l'enregistrer (bouton « Parcourir… », ou chemin collé), le nom du rapport et son format, PDF ou HTML. Le rapport est un dossier de ce nom : il contient le rapport et un dossier « fichiers » où sont copiés les fichiers balisés, un sous-dossier par balise. Seuls les éléments balisés figurent au rapport, rangés par balise (ordre du menu Balises), puis, dans une même balise, par date de création, à défaut de modification, à défaut par ordre alphabétique du nom. Pour chacun : emplacement, état, type, taille, dates, référence, position, intégrité, copie et ses empreintes MD5, SHA-1 et SHA-256. Dans le PDF comme dans la page HTML, le titre de chaque fichier et le chemin de sa copie sont des liens qui ouvrent la copie avec le logiciel associé ; relatifs au dossier du rapport, ils restent valables si ce dossier est déplacé en entier (le lecteur demande en général confirmation ; les lecteurs de PDF intégrés à certains navigateurs ne suivent pas ces liens). Un programme, un script ou un document actif copié est signalé en rouge : l'ouvrir par son lien peut l'exécuter. En tête : procédure, affaire, date, version d'OExplore, et la preuve avec ses empreintes et leur vérification. Le PDF intègre ses polices (un caractère qu'elles ne dessinent pas y est écrit [U+XXXX], et c'est dit) ; la page HTML est autonome, sans script, tout texte venu de la preuve y est échappé. Le dossier du rapport ne doit pas exister : rien n'est écrasé. Le SHA-256 du rapport est noté au journal de la session.", "Examination report (File menu): a window asks for the procedure number and the case number (free text), the folder where to save it (“Browse…” button, or pasted path), the name of the report and its format, PDF or HTML. The report is a folder of that name: it contains the report and a “files” folder where the tagged files are copied, one subfolder per tag. Only tagged items appear in the report, grouped by tag (order of the Tags menu), then, within a tag, by creation date, failing that by modification date, failing that in alphabetical order of name. For each: location, status, type, size, dates, reference, position, integrity, copy and its MD5, SHA-1 and SHA-256 hashes. In the PDF as in the HTML page, the title of each file and the path of its copy are links that open the copy with the associated application; relative to the report folder, they remain valid if that folder is moved as a whole (the viewer generally asks for confirmation; the PDF viewers built into some browsers do not follow these links). A copied program, script or active document is flagged in red: opening it through its link may run it. At the top: procedure, case, date, OExplore version, and the evidence with its hashes and their verification. The PDF embeds its fonts (a character they do not draw is written [U+XXXX] there, and this is stated); the HTML page is self-contained, without script, all text coming from the evidence is escaped there. The report folder must not exist: nothing is overwritten. The SHA-256 of the report is noted in the session log."),
+                            tr!("Rapport d'examen (menu Fichier) : une fenêtre demande le n° de procédure et le n° de l'affaire (texte libre), le dossier où l'enregistrer (bouton « Parcourir… », ou chemin collé), le nom du rapport et son format, PDF ou HTML. Le rapport est un dossier de ce nom : il contient le rapport et un dossier « fichiers » où sont copiés les fichiers balisés, un sous-dossier par balise. Seuls les éléments balisés figurent au rapport, rangés par balise (ordre du menu Balises), puis, dans une même balise, par date de création, à défaut de modification, à défaut par ordre alphabétique du nom. Un élément qui porte plusieurs balises figure sous chacune, et son fichier est copié dans le sous-dossier de chacune. Chacun est présenté sur deux colonnes : à gauche l'image de son aperçu (celle du panneau Aperçu : l'image réduite, la première page d'un PDF, une ou plusieurs scènes d'une vidéo, une page dessinée d'après le texte ou le document), à droite son emplacement, état, type, taille, dates, référence, position, intégrité, copie et ses empreintes MD5, SHA-1 et SHA-256. Dans le PDF comme dans la page HTML, le titre de chaque fichier et le chemin de sa copie sont des liens qui ouvrent la copie avec le logiciel associé ; relatifs au dossier du rapport, ils restent valables si ce dossier est déplacé en entier (le lecteur demande en général confirmation ; les lecteurs de PDF intégrés à certains navigateurs ne suivent pas ces liens). Un programme, un script ou un document actif copié est signalé en rouge : l'ouvrir par son lien peut l'exécuter. En tête : procédure, affaire, date, version d'OExplore, et la preuve avec ses empreintes et leur vérification. Le PDF intègre ses polices (un caractère qu'elles ne dessinent pas y est écrit [U+XXXX], et c'est dit) ; la page HTML est autonome, sans script, tout texte venu de la preuve y est échappé. Le dossier du rapport ne doit pas exister : rien n'est écrasé. Le SHA-256 du rapport est noté au journal de la session.", "Examination report (File menu): a window asks for the procedure number and the case number (free text), the folder where to save it (“Browse…” button, or pasted path), the name of the report and its format, PDF or HTML. The report is a folder of that name: it contains the report and a “files” folder where the tagged files are copied, one subfolder per tag. Only tagged items appear in the report, grouped by tag (order of the Tags menu), then, within a tag, by creation date, failing that by modification date, failing that in alphabetical order of name. An item that bears several tags appears under each, and its file is copied into the subfolder of each. Each is presented in two columns: on the left the image of its preview (that of the Preview panel: the reduced image, the first page of a PDF, one or several scenes of a video, a page drawn from the text or the document), on the right its location, status, type, size, dates, reference, position, integrity, copy and its MD5, SHA-1 and SHA-256 hashes. In the PDF as in the HTML page, the title of each file and the path of its copy are links that open the copy with the associated application; relative to the report folder, they remain valid if that folder is moved as a whole (the viewer generally asks for confirmation; the PDF viewers built into some browsers do not follow these links). A copied program, script or active document is flagged in red: opening it through its link may run it. At the top: procedure, case, date, OExplore version, and the evidence with its hashes and their verification. The PDF embeds its fonts (a character they do not draw is written [U+XXXX] there, and this is stated); the HTML page is self-contained, without script, all text coming from the evidence is escaped there. The report folder must not exist: nothing is overwritten. The SHA-256 of the report is noted in the session log."),
                             tr!("La preuve n'est jamais modifiée : tout est ouvert en lecture seule.", "The evidence is never modified: everything is opened read-only."),
                             tr!("Aide > Langue : Français ou English, l'anglais par défaut. Le choix vaut aussitôt pour toute l'interface (menus, fenêtres, colonnes, manuel, journal) et pour ce qui est calculé ensuite (analyses, rapports, exports), et il est gardé d'un lancement à l'autre. Ce qui est déjà écrit ou calculé (lignes du journal, résultats d'une analyse, détails relevés à l'ouverture) garde la langue d'alors jusqu'à sa prochaine lecture. Les noms que OExplore donne aux éléments qu'il ajoute à l'arborescence ($Orphelins, $Non alloué, $Carving, $Instantanés, Pièces jointes…) restent en français dans les deux langues : ils font partie des chemins enregistrés dans les affaires, les exports et les rapports.", "Help > Language: Français or English, English by default. The choice applies at once to the whole interface (menus, windows, columns, manual, log) and to what is computed afterwards (analyses, reports, exports), and it is kept from one launch to the next. What is already written or computed (log lines, results of an analysis, details read on opening) keeps its former language until it is next read. The names OExplore gives to the items it adds to the tree ($Orphelins, $Non alloué, $Carving, $Instantanés, Pièces jointes…) stay in French in both languages: they are part of the paths saved in cases, exports and reports."),
                             tr!("D'un lancement à l'autre, OExplore garde seulement les colonnes de la liste, les paramètres du menu Réglages, le dernier dossier et le dernier format du rapport d'examen, le dernier dossier de destination des exports et le choix de l'arborescence, la langue de l'interface, et la position de sa fenêtre, dans le fichier app.ron de son dossier de données (~/.local/share/oexplore sous Linux, ~/Library/Application Support/OExplore sous macOS, %APPDATA%\\OExplore\\data sous Windows). Rien de la preuve n'y est écrit.", "From one launch to the next, OExplore only keeps the list columns, the Settings menu preferences, the last folder and format of the examination report, the last export destination folder and the tree structure choice, the interface language, and the position of its window, in the app.ron file of its data folder (~/.local/share/oexplore on Linux, ~/Library/Application Support/OExplore on macOS, %APPDATA%\\OExplore\\data on Windows). Nothing from the evidence is written there."),
@@ -5451,12 +5569,12 @@ impl App {
                 });
             };
             row(ui, tr!("État", "Status"), node.status.label().to_string());
-            match self.sh.tags.get(&key).cloned() {
-                Some(t) => {
+            match self.sh.tags.get(&key).filter(|b| !b.is_empty()).cloned() {
+                Some(b) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.weak(tr!("Balise", "Tag"));
-                        ui.label(RichText::new(&t.label).strong());
-                        if ui.small_button(tr!("Modifier…", "Edit…")).clicked() {
+                        ui.weak(if b.len() > 1 { tr!("Balises", "Tags") } else { tr!("Balise", "Tag") });
+                        ui.label(RichText::new(crate::balises::texte(&b)).strong());
+                        if ui.small_button(tr!("Modifier…", "Edit…")).on_hover_text(tr!("Ajouter une balise, ou retirer l'une de celles-ci", "Add a tag, or remove one of these")).clicked() {
                             self.sh.actions.push(Action::Tag(vec![key]));
                         }
                     });
@@ -5780,16 +5898,11 @@ impl App {
         }
     }
 
-    /// Réglages de la détection des icônes, repris d'OView. Les images sont
-    /// mesurées une fois : changer de mode, de seuil ou de critères reclasse
-    /// aussitôt sans rien relire ; seule une limite de taille montée fait
-    /// examiner les images devenues éligibles.
-    fn icon_window(&mut self, ctx: &egui::Context) {
-        if !self.sh.icon_window {
-            return;
-        }
-        // Pour chaque critère, nombre d'images déjà mesurées qui le remplissent,
-        // coché ou non : on sait ce qu'une case va faire avant de la cocher.
+    /// Ce que montre l'onglet « Icônes et logos » de Réglages > Paramètres :
+    /// pour chaque critère, le nombre d'images déjà mesurées qui le
+    /// remplissent, coché ou non (on sait ce qu'une case va faire avant de la
+    /// cocher), le nombre d'images mesurées, l'examen en cours ou arrêté.
+    fn etat_icones(&mut self) -> OngletIcones {
         let version = self.sh.meta_version;
         if self.icon_work.counts.is_none_or(|c| c.0 != version) {
             let limit = self.sh.icons.refined_max_side();
@@ -5807,100 +5920,7 @@ impl App {
         }
         let (_, counts, measured) = self.icon_work.counts.unwrap_or_default();
         let progress = self.icon_work.job.and_then(|id| self.jobs.iter().find(|j| j.id == id)).map(|j| (j.done.load(Ordering::Relaxed), j.total.load(Ordering::Relaxed)));
-        let paused = self.icon_work.paused;
-        let images = |n: usize| if n <= 1 { trf!("{n} image", "{n} image") } else { trf!("{n} images", "{n} images") };
-        let (mut open, mut changed) = (true, false);
-        let s = &mut self.sh.icons;
-        egui::Window::new(tr!("Détection des icônes et logos", "Icon and logo detection")).open(&mut open).resizable(true).vscroll(true).default_width(400.0).default_height(560.0).show(ctx, |ui| {
-            let warn = ui.visuals().warn_fg_color;
-            ui.weak(tr!("Les images sont seulement mesurées : aucun fichier n'est déplacé ni modifié. Un seul des deux modes est actif à la fois.", "Images are only measured: no file is moved or modified. Only one of the two modes is active at a time."));
-            ui.separator();
-
-            // -- par seuil
-            changed |= ui.radio_value(&mut s.mode, IconMode::Threshold, RichText::new(tr!("Par seuil", "By threshold")).strong()).changed();
-            ui.add_enabled_ui(s.mode == IconMode::Threshold, |ui| {
-                ui.indent("icones_seuil", |ui| {
-                    ui.label(tr!("Seuil de détection", "Detection threshold"));
-                    ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(80.0);
-                    changed |= ui.add(egui::Slider::new(&mut s.threshold, 0.15..=0.85).fixed_decimals(2)).changed();
-                    ui.weak(trf!(
-                        "Plus bas = plus d'images classées icônes. Cinq mesures sont combinées en un score, comparé à ce seuil ; \
-                         le canal de transparence n'y entre pas. Images jusqu'à {} seulement.", "Lower = more images classified as icons. Five measurements are combined into a score, compared with this threshold; the transparency channel does not enter into it. Images up to {} only.",
-                        icon_detect::limit_label(s.max_side)
-                    ));
-                });
-            });
-            ui.add_space(6.0);
-            ui.separator();
-
-            // -- affiné
-            changed |= ui.radio_value(&mut s.mode, IconMode::Refined, RichText::new(tr!("Affiné", "Refined")).strong()).changed();
-            ui.add_enabled_ui(s.mode == IconMode::Refined, |ui| {
-                ui.indent("icones_affine", |ui| {
-                    ui.weak(tr!("Une image est classée icône dès qu'un des critères cochés est rempli. À droite, le nombre d'images déjà mesurées qui remplissent chaque critère.", "An image is classified as an icon as soon as one of the checked criteria is met. On the right, the number of images already measured that meet each criterion."));
-                    ui.add_space(4.0);
-                    for (criterion, count) in Criterion::ALL.into_iter().zip(counts) {
-                        ui.horizontal(|ui| {
-                            changed |= ui.checkbox(s.criteria.get_mut(criterion), criterion.label()).changed();
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.weak(images(count));
-                            });
-                        });
-                        ui.indent(("icones_critere", criterion.label()), |ui| {
-                            ui.weak(criterion.requirement());
-                        });
-                    }
-                    if s.criteria.count() == 0 {
-                        ui.colored_label(warn, tr!("Aucun critère coché : aucune image n'est classée icône.", "No criterion checked: no image is classified as an icon."));
-                    }
-                    ui.add_space(6.0);
-                    ui.label(tr!("Taille maximale", "Maximum size"));
-                    ui.add_enabled_ui(!s.refined_unlimited, |ui| {
-                        ui.spacing_mut().slider_width = (ui.available_width() - 80.0).max(80.0);
-                        let r = ui.add(egui::Slider::new(&mut s.refined_max_side, icon_detect::MAX_SIDE_RANGE).logarithmic(true).suffix(tr!(" px", " px")));
-                        // Pris en compte au lâcher du curseur : sinon chaque pixel de
-                        // course ferait examiner de nouvelles images.
-                        changed |= r.drag_stopped() || (r.changed() && !r.dragged());
-                    });
-                    changed |= ui.checkbox(&mut s.refined_unlimited, tr!("Sans limite", "No limit")).changed();
-                    ui.weak(
-                        tr!("Plus grand côté au-delà duquel une image n'est jamais classée icône, ni même décodée. Baisser la limite est \
-                         immédiat ; la monter fait examiner les images devenues éligibles. Au-delà de 800 px, une planche de BD ou un \
-                         scan à marges blanches remplit souvent « Tour d'une seule couleur ».", "Longest side beyond which an image is never classified as an icon, nor even decoded. Lowering the limit is immediate; raising it has the newly eligible images examined. Beyond 800 px, a comic page or a scan with white margins often meets “Single-color rim”."),
-                    );
-                    if s.refined_unlimited {
-                        ui.colored_label(warn, tr!("Toutes les images sont décodées : sur un gros volume de photos, l'examen peut être long.", "All images are decoded: on a large volume of photos, the examination may take long."));
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            ui.separator();
-            match progress {
-                Some((done, total)) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(trf!("Examen en cours : {done} / {total} image(s).", "Examination in progress: {done} / {total} image(s)."));
-                    });
-                }
-                None if paused => {
-                    ui.colored_label(warn, tr!("Examen arrêté. Il reprend au prochain choix dans la liste « Icônes » des filtres, ou depuis le menu Traitements.", "Examination stopped. It resumes at the next choice in the filters' “Icons” list, or from the Processing menu."));
-                }
-                None => {
-                    ui.weak(trf!(
-                        "{} mesurée(s) jusqu'ici. Les images sont examinées quand un onglet trie les icônes, ou depuis le menu Traitements. \
-                         Ces réglages valent pour la session.", "{} measured so far. Images are examined when a tab sorts icons, or from the Processing menu. These settings apply for the session.",
-                        images(measured)
-                    ));
-                }
-            }
-        });
-        if !open {
-            self.sh.icon_window = false;
-        }
-        if changed {
-            // Les onglets refont leur liste avec la nouvelle règle.
-            self.sh.meta_version += 1;
-        }
+        OngletIcones { comptes: counts, mesurees: measured, progression: progress, arrete: self.icon_work.paused }
     }
 
     /// Panneau de gauche, à deux onglets : l'arborescence de la preuve, et les
@@ -6163,9 +6183,7 @@ impl App {
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() * 0.28);
             ui.label(RichText::new("OExplore").size(crate::theme::pt(34.0)).strong());
-            ui.add_space(4.0);
-            ui.label(tr!("Ouvrez une image disque pour parcourir ses partitions, y compris les fichiers effacés.", "Open a disk image to browse its partitions, including deleted files."));
-            ui.add_space(14.0);
+            ui.add_space(18.0);
             if self.busy(JobKind::Open) {
                 ui.spinner();
             } else {
@@ -6193,13 +6211,9 @@ impl App {
                     self.load_affaire();
                 }
             }
-            ui.add_space(10.0);
-            ui.weak(tr!("Formats : dd / brut (y compris segmenté .001), E01, AFF4 (disque, fichiers logiques, chiffré, réparti), ISO, DMG, VHD, VHDX, VDI, VMDK, QCOW2. Vous pouvez aussi déposer le fichier ici.", "Formats: dd / raw (including split .001), E01, AFF4 (disk, logical files, encrypted, split), ISO, DMG, VHD, VHDX, VDI, VMDK, QCOW2. You can also drop the file here."));
-            ui.weak(tr!("Disque, volume ou dossier du poste : lus en direct sous le système de fichiers, fichiers cachés, système et effacés compris.", "Disk, volume or folder of this computer: read directly below the file system, hidden, system and deleted files included."));
-            ui.weak(tr!("Mac : HFS+ (journal compris) et APFS, tous les volumes du conteneur et leurs instantanés ; un volume FileVault s'ouvre avec un mot de passe ou la clé de secours.", "Mac: HFS+ (journal included) and APFS, all volumes of the container and their snapshots; a FileVault volume opens with a password or the recovery key."));
-            ui.weak(tr!("Volume LUKS : il s'ouvre avec sa phrase de passe. BitLocker : ouvrez le dossier en mode logique, le système lit et déchiffre les fichiers.", "LUKS volume: it opens with its passphrase. BitLocker: open the folder in logical mode, the system reads and decrypts the files."));
-            ui.weak(tr!("L'image n'est jamais modifiée : tout est ouvert en lecture seule.", "The image is never modified: everything is opened read-only."));
-            ui.weak(tr!("Aide > Manuel : tout ce que le logiciel prend en charge.", "Help > Manual: everything the software supports."));
+            // Seuls le titre et les boutons : les formats pris en charge et le
+            // reste sont dans Aide > Manuel. Une ouverture qui a échoué le dit
+            // encore ici, sous les boutons.
             if let Some(e) = &self.error {
                 ui.add_space(14.0);
                 ui.colored_label(self.sh.pal.deleted, trf!("Ouverture impossible : {e}", "Cannot open: {e}"));
@@ -6341,20 +6355,7 @@ impl eframe::App for App {
         if self.show_log {
             egui::TopBottomPanel::bottom("journal").resizable(true).default_height(140.0).frame(cadre).show(ctx, |ui| {
                 theme::panneau(ui);
-                ui.horizontal(|ui| {
-                    ui.strong(tr!("Journal", "Log"));
-                    let r = ui.add(
-                        egui::Label::new(RichText::new(trf!(
-                            "{} (Réglages > Paramètres > Horodatage). Il sert pendant la session : il n'est pas enregistré, et disparaît à la fermeture.", "{} (Settings > Preferences > Timestamps). It serves during the session: it is not saved, and disappears on closing.",
-                            crate::journal::entete(&self.journal_horloge)
-                        ))
-                        .color(self.sh.pal.weak))
-                        .sense(egui::Sense::click()),
-                    );
-                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("Fuseau et format des heures du journal : Réglages > Paramètres > Horodatage.", "Time zone and time format of the log: Settings > Preferences > Timestamps.")).clicked() {
-                        self.settings_window.open_horodatage();
-                    }
-                });
+                ui.strong(tr!("Journal", "Log"));
                 self.journal_view.show(ui, &self.log, self.sh.pal.weak, &self.journal_horloge);
             });
         }
@@ -6472,7 +6473,6 @@ impl eframe::App for App {
         self.balise_windows(ctx);
         self.carve_window(ctx);
         self.hashsets_window(ctx);
-        self.icon_window(ctx);
         let pal = self.sh.pal;
         if let Some(path) = self.devices.ui(ctx, &pal) {
             self.open_image(path);
@@ -6489,10 +6489,18 @@ impl eframe::App for App {
                 self.bases_volumes = Some((Arc::downgrade(ev), rows.collect()));
             }
         }
+        let icones = if self.settings_window.open { self.etat_icones() } else { OngletIcones::default() };
         let volumes = self.bases_volumes.as_ref().map_or(&[][..], |b| &b.1[..]);
         let preuve = self.sh.ev.as_ref().map(|ev| PreuveFuseau { chemin: ev.path.display().to_string(), fuseau: self.fuseau_preuve.as_ref(), volumes });
-        if let Some(found) = self.settings_window.ui(ctx, &mut self.settings, &pal, preuve) {
+        if let Some(found) = self.settings_window.ui(ctx, &mut self.settings, &pal, preuve, icones) {
             self.log(found);
+        }
+        // Réglages de la détection des icônes changés (onglet, valeurs par
+        // défaut rétablies) : les onglets refont leur liste avec la nouvelle règle.
+        let icones = self.settings.icones.repaired();
+        if icones != self.sh.icons {
+            self.sh.icons = icones;
+            self.sh.meta_version += 1;
         }
         match self.settings_window.demande.take() {
             Some(DemandeFuseau::Appliquer(f)) => self.set_fuseau(Some(f), Origine::Manuel),
@@ -6913,10 +6921,12 @@ mod tests {
         let ev = app.sh.ev.clone().unwrap();
         let fichier = jobs::all_files(&ev)[0];
         app.pose_balise(vec![fichier], "photo");
+        // Une seconde balise sur le même fichier : une seconde ligne dans l'affaire.
+        app.pose_balise(vec![fichier], "à verser");
         let snapshot = |app: &App| affaire::Snapshot {
             ev: app.sh.ev.clone().unwrap(),
             hashes: Vec::new(),
-            tags: app.sh.tags.iter().map(|(k, t)| (*k, t.clone())).collect(),
+            tags: app.sh.tags_affaire(),
             tag_names: app.sh.tag_names.iter().cloned().collect(),
             idents: Vec::new(),
             entropy: Vec::new(),
@@ -6945,10 +6955,10 @@ mod tests {
         run_until(&mut app, &ctx, "chargement de l'affaire", |a| a.sh.ev.is_some() && a.pending_affaire.is_none() && a.affaire_job.is_none() && !a.sh.tags.is_empty());
         assert_eq!(lines(&app, "Affaire enregistrée par « A. Martin », dossier « 2026/42 ».").len(), 1, "{:#?}", app.log);
         assert_eq!(lines(&app, "1 commentaire(s) de balise de cette affaire ne sont pas repris").len(), 1, "{:#?}", app.log);
-        assert_eq!(app.sh.tags.get(&fichier), Some(&Tag { label: "photo".into() }));
+        assert_eq!(app.sh.tags.get(&fichier), Some(&Balises::from(["photo".to_string(), "à verser".to_string()])), "les deux balises reviennent");
         let json = serde_json::to_string(&affaire::build(&snapshot(&app), &std::sync::atomic::AtomicBool::new(false)).unwrap()).unwrap();
         assert!(!json.contains("\"examinateur\"") && !json.contains("\"dossier\"") && !json.contains("\"commentaire\"") && !json.contains("Martin"), "{json}");
-        assert!(json.contains("\"balise\":\"photo\""), "{json}");
+        assert!(json.contains("\"balise\":\"photo\"") && json.contains("\"balise\":\"à verser\""), "{json}");
     }
 
     /// Parcours complet dans l'application : extraction récursive, empreintes,
@@ -6972,7 +6982,7 @@ mod tests {
         let kids: Vec<Key> = (1..vol.catalog.nodes.len() as u32).filter(|&i| vol.node(i).flags & F_EMBEDDED != 0).map(|i| (0u16, i)).collect();
         assert!(kids.len() >= 5);
         for k in &kids {
-            app.sh.tags.insert(*k, crate::case::Tag { label: vol.catalog.path(k.1) });
+            app.sh.tags.insert(*k, Balises::from([vol.catalog.path(k.1)]));
         }
         let hashes_before: HashMap<String, String> = app.sh.hashes.iter().map(|(k, h)| (vol.catalog.path(k.1), h.sha256.clone())).collect();
         let idents_before = app.sh.meta[0].iter().filter(|m| m.ident.is_some()).count();
@@ -6998,7 +7008,7 @@ mod tests {
         let vol2 = &ev2.volumes[0];
         let hashes_after: HashMap<String, String> = app.sh.hashes.iter().map(|(k, h)| (vol2.catalog.path(k.1), h.sha256.clone())).collect();
         assert_eq!(hashes_after, hashes_before);
-        let wrong = app.sh.tags.iter().filter(|(k, t)| vol2.catalog.path(k.1) != t.label).count();
+        let wrong = app.sh.tags.iter().filter(|(k, t)| *t != &Balises::from([vol2.catalog.path(k.1)])).count();
         assert_eq!((app.sh.tags.len(), wrong), (kids.len(), 0));
         assert_eq!(app.sh.meta[0].iter().filter(|m| m.ident.is_some()).count(), idents_before);
         assert!(app.affaire_pending.is_empty(), "{} en attente", app.affaire_pending.entries());
@@ -7035,7 +7045,7 @@ mod tests {
         let kids: Vec<Key> = vol.catalog.children(archive.1).iter().map(|&i| (0u16, i)).filter(|k| !vol.node(k.1).is_dir).collect();
         assert!(!kids.is_empty(), "{:#?}", app.log);
         for k in &kids {
-            app.sh.tags.insert(*k, crate::case::Tag { label: vol.catalog.path(k.1) });
+            app.sh.tags.insert(*k, Balises::from([vol.catalog.path(k.1)]));
         }
         let path = dir.join("affaire.json");
         app.save_affaire_to(path.clone());
@@ -7078,7 +7088,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let ev2 = app.sh.ev.clone().unwrap();
-        let wrong = app.sh.tags.iter().filter(|(k, t)| ev2.volumes[0].catalog.path(k.1) != t.label).count();
+        let wrong = app.sh.tags.iter().filter(|(k, t)| *t != &Balises::from([ev2.volumes[0].catalog.path(k.1)])).count();
         assert_eq!((app.sh.tags.len(), wrong), (kids.len(), 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7266,6 +7276,42 @@ mod tests {
         app.sh.contenu.vider();
     }
 
+    /// Les empreintes des fichiers et la détection des icônes, ajoutées à la
+    /// liste des étapes : lancées sur la portée, puis passées quand elles
+    /// reviennent, tout étant déjà fait. Les icônes examinées, la case
+    /// « Icônes et logos » du filtre Type devient utilisable.
+    #[test]
+    fn traitements_automatiques_empreintes_et_icones() {
+        let (mut app, ctx) = opened("empreintes-icones");
+        run_until(&mut app, &ctx, "empreintes de l'image", |a| a.running_treatment().is_none());
+        // Les images de cette clé ne sont que dans l'espace libre : le carving les retrouve d'abord.
+        app.settings.auto_steps = vec![Step::Carving, Step::Hashes, Step::Icons, Step::Hashes, Step::Icons];
+        assert!(!app.sh.icones_examinees());
+        app.start_auto(Scope::Image);
+        run_until(&mut app, &ctx, "traitements automatiques", |a| a.auto.is_none());
+        let steps = lines(&app, "Traitements automatiques, étape ");
+        let expected = [
+            "étape 1 sur 5 (Récupérer par carving).",
+            "étape 2 sur 5 (Calculer les empreintes des fichiers).",
+            "étape 3 sur 5 (Détecter les icônes et logos).",
+            "étape 4 sur 5 (Calculer les empreintes des fichiers) : passée, empreintes des ",
+            "étape 5 sur 5 (Détecter les icônes et logos) : passée, les ",
+        ];
+        assert_eq!(steps.len(), expected.len(), "{steps:#?}");
+        for (got, want) in steps.iter().zip(expected) {
+            assert!(got.contains(want), "{got} ≠ {want}");
+        }
+        assert!(lines(&app, "Traitements automatiques terminés")[0].contains("3 étape(s) faite(s), 2 passée(s), rien à faire sur 5"), "{:#?}", app.log);
+        // Toutes les empreintes des fichiers, et chaque image examinée, avec son bilan au journal.
+        let ev = app.sh.ev.clone().unwrap();
+        let files = jobs::all_files(&ev);
+        assert!(files.iter().all(|k| app.sh.hashes.contains_key(k)));
+        let images: Vec<Key> = files.iter().copied().filter(|&k| app.sh.ident(k).category == Category::Image).collect();
+        assert!(!images.is_empty() && images.iter().all(|&k| app.sh.meta(k).icon.is_some()));
+        assert!(app.sh.icones_examinees());
+        assert_eq!(lines(&app, "Détection des icônes : ").len(), 1, "{:#?}", app.log);
+    }
+
     #[test]
     fn arreter_les_traitements_automatiques() {
         let (mut app, ctx) = opened("arret");
@@ -7354,8 +7400,12 @@ mod tests {
         // Posée (Ajouter une balise), puis sur deux éléments (Gérer, Ctrl+1).
         app.pose_balise(vec![a], " photo ");
         app.manage_balise(ManageAction::Pose("photo".into()), vec![a, b]);
-        assert_eq!(app.sh.tags[&a], Tag { label: "photo".into() });
+        assert_eq!(app.sh.tags[&a], Balises::from(["photo".to_string()]));
         assert_eq!(app.sh.balises(), vec![("photo".to_string(), 2), ("à verser".to_string(), 0)]);
+        // Une seconde balise sur le même élément : elle s'ajoute à la première.
+        app.pose_balise(vec![a], "à verser");
+        assert_eq!(app.sh.tags[&a], Balises::from(["photo".to_string(), "à verser".to_string()]));
+        assert_eq!(app.sh.balises(), vec![("photo".to_string(), 2), ("à verser".to_string(), 1)]);
         // Afficher : un onglet avec ses éléments (les balises n'ont plus de commentaire à y montrer).
         app.manage_balise(ManageAction::Show("photo".into()), Vec::new());
         let shown = app.dock.iter_all_tabs().map(|(_, t)| t).find_map(|t| match &t.target {
@@ -7364,10 +7414,17 @@ mod tests {
         });
         let shown = shown.expect("onglet des éléments de la balise");
         assert_eq!((shown.title.as_str(), shown.items.len(), shown.detail.len()), ("Balise « photo » (2)", 2, 0));
-        // Retirée de la sélection : plus aucun des deux n'est annoté.
+        // Retirée de la sélection : l'autre balise de « a » reste ; « b » n'est plus annoté.
         app.manage_balise(ManageAction::Unpose("photo".into()), vec![a, b]);
-        assert_eq!((app.sh.tags.get(&a), app.sh.tags.get(&b)), (None, None));
+        assert_eq!((app.sh.tags.get(&a), app.sh.tags.get(&b)), (Some(&Balises::from(["à verser".to_string()])), None));
+        // Le menu « Baliser » retire une balise que portent tous les éléments visés.
+        app.pose_balise(vec![a], "photo");
+        app.sh.actions.push(Action::RetireBalise(vec![a], "à verser".into()));
+        app.run_actions();
+        assert_eq!(app.sh.tags.get(&a), Some(&Balises::from(["photo".to_string()])));
+        assert!(app.log.last().unwrap().1.starts_with("Balise « à verser » retirée de 1 élément(s)"));
         // Renommée vers un nom existant : réunies.
+        app.retire_balise(&[a], "photo");
         app.pose_balise(vec![b], "photo");
         app.manage_balise(ManageAction::Rename { from: "photo".into(), to: "à verser".into() }, Vec::new());
         assert_eq!(app.sh.balises(), vec![("à verser".to_string(), 1)]);

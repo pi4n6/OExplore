@@ -360,24 +360,9 @@ fn ext_label(e: &str) -> String {
     }
 }
 
-/// Tri des icônes et logos, comme dans OView : aucun fichier n'est touché, la
-/// liste est seulement filtrée. Les images pas encore examinées le sont en
-/// tâche de fond, et la liste se met à jour à mesure.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IconFilter {
-    All,
-    Hide,
-    Only,
-}
-
-impl IconFilter {
-    fn label(self) -> &'static str {
-        match self {
-            IconFilter::All => tr!("Icônes : affichées", "Icons: shown"),
-            IconFilter::Hide => tr!("Icônes : masquées", "Icons: hidden"),
-            IconFilter::Only => tr!("Icônes seulement", "Icons only"),
-        }
-    }
+/// Libellé de la case « Icônes et logos » du filtre Type, sous « Images ».
+fn icones_label() -> &'static str {
+    tr!("Icônes et logos", "Icons and logos")
 }
 
 /// Recherche par nom. La recherche par empreinte est passée au filtre de la colonne « MD5 ».
@@ -866,7 +851,8 @@ pub fn integrity_text(c: Completeness) -> String {
 trait Connu {
     fn horloge(&self) -> &crate::dates::Horloge;
     fn empreintes(&self, key: Key) -> Option<&oexplore_engine::hash::Hashes>;
-    fn balise(&self, key: Key) -> Option<&str>;
+    /// Les balises de l'élément en une ligne (« à verser, photo »).
+    fn balise(&self, key: Key) -> Option<String>;
     /// « Connu (nom du jeu) », « À signaler (nom du jeu) ».
     fn jeu(&self, key: Key) -> Option<String>;
 }
@@ -878,8 +864,8 @@ impl Connu for Shared {
     fn empreintes(&self, key: Key) -> Option<&oexplore_engine::hash::Hashes> {
         self.hash(key)
     }
-    fn balise(&self, key: Key) -> Option<&str> {
-        self.tags.get(&key).map(|t| t.label.as_str())
+    fn balise(&self, key: Key) -> Option<String> {
+        self.tags.get(&key).filter(|b| !b.is_empty()).map(crate::balises::texte)
     }
     fn jeu(&self, key: Key) -> Option<String> {
         self.known(key).map(|(kind, name)| format!("{} ({name})", kind.label()))
@@ -913,7 +899,7 @@ fn cell_text<S: Connu + ?Sized>(sh: &S, vol: &Volume, key: Key, node: &Node, ide
         Col::Reference => node.fs_ref.to_string(),
         Col::Sha256 => sh.empreintes(key).map(|h| incomplete(&h.sha256, h.complete())).unwrap_or_default(),
         Col::Hash => sh.empreintes(key).map(|h| incomplete(&h.md5, h.complete())).unwrap_or_default(),
-        Col::Tag => sh.balise(key).map(str::to_string).unwrap_or_default(),
+        Col::Tag => sh.balise(key).unwrap_or_default(),
         Col::Known => sh.jeu(key).unwrap_or_default(),
         Col::Status => node.status.label().to_string(),
         Col::Integrity if node.is_dir => String::new(),
@@ -987,8 +973,8 @@ impl Connu for ColonnesExport {
     fn empreintes(&self, key: Key) -> Option<&oexplore_engine::hash::Hashes> {
         self.empreintes.get(&key)
     }
-    fn balise(&self, key: Key) -> Option<&str> {
-        self.balises.get(&key).map(String::as_str)
+    fn balise(&self, key: Key) -> Option<String> {
+        self.balises.get(&key).cloned()
     }
     fn jeu(&self, key: Key) -> Option<String> {
         self.jeux.get(&key).cloned()
@@ -1032,7 +1018,7 @@ impl ColonnesExport {
                 r.empreintes.insert(key, h.clone());
             }
             if let Some(b) = Connu::balise(sh, key).filter(|_| balise) {
-                r.balises.insert(key, b.to_string());
+                r.balises.insert(key, b);
             }
             if let Some(j) = jeu.then(|| Connu::jeu(sh, key)).flatten() {
                 r.jeux.insert(key, j);
@@ -1071,13 +1057,13 @@ pub fn tableau_export(sh: &Shared, hits: Option<&HitSet>, keys: &[Key]) -> Table
     TableauExport { titres: colonnes.titres, lignes }
 }
 
-/// Un filtre du panneau : celui d'une colonne de la liste, ou le tri des icônes.
+/// Un filtre du panneau : celui d'une colonne de la liste. Le tri des icônes
+/// et logos est une case du filtre Type, sous « Images ».
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Section {
     Col(Col),
     /// Emplacement : le filtre de la colonne du même nom.
     Place,
-    Icons,
     /// Recherche dans le contenu indexé : en tête du panneau.
     Contenu,
 }
@@ -1085,15 +1071,14 @@ enum Section {
 impl Section {
     /// Tous les filtres du panneau, dans l'ordre par défaut des colonnes.
     fn all() -> impl Iterator<Item = Section> {
-        std::iter::once(Section::Contenu).chain(Col::ALL.iter().filter_map(|c| c.section())).chain([Section::Icons])
+        std::iter::once(Section::Contenu).chain(Col::ALL.iter().filter_map(|c| c.section()))
     }
 
     /// Les filtres du panneau : la recherche dans le contenu en tête, puis
-    /// ceux des colonnes dans l'ordre de la liste, les icônes à la fin.
+    /// ceux des colonnes dans l'ordre de la liste.
     fn ordered(columns: &Columns) -> Vec<Section> {
         let mut v = vec![Section::Contenu];
         v.extend(columns.order.iter().filter_map(|e| e.0.section()));
-        v.push(Section::Icons);
         v
     }
 
@@ -1126,7 +1111,6 @@ impl Section {
             Section::Col(Col::Details) => tr!("Particularités", "Flags"),
             Section::Col(c) => c.label(),
             Section::Place => tr!("Emplacement", "Location"),
-            Section::Icons => tr!("Icônes et logos", "Icons and logos"),
             Section::Contenu => tr!("Recherche dans le contenu", "Content search"),
         }
     }
@@ -1152,6 +1136,13 @@ struct Filter {
     // dossiers, ou sauf eux), puis une case par entrée de `Category::ALL`.
     dossiers: Coche,
     cats: [Coche; Category::ALL.len()],
+    /// Sous « Images » cochée, et seulement alors, la case « Icônes et
+    /// logos », reconnus à leurs pixels (`icon_detect`) : cochée, les images
+    /// retenues ne sont que des icônes ; « sauf », les icônes sont écartées.
+    /// Utilisable une fois la détection lancée (`Shared::icones_examinees`).
+    /// Aucun fichier n'est touché : les images de la liste pas encore
+    /// examinées le sont en tâche de fond, et la liste se met à jour à mesure.
+    icones: Coche,
     /// Sous une catégorie cochée, les extensions cochées ou « sauf » ; une
     /// extension absente est vide. Par défaut aucune : toutes les extensions
     /// d'une catégorie cochée sont retenues, y compris celles qui apparaissent
@@ -1183,14 +1174,13 @@ struct Filter {
     /// aucune balise (ce qui reste à examiner).
     balise: Coche,
     /// Balises (nom exact) cochées ou « sauf » ; une balise absente est vide.
-    /// Un élément ne porte qu'une balise, les balises cochées s'additionnent donc.
+    /// Un élément peut en porter plusieurs : il est gardé s'il porte l'une des
+    /// balises cochées, écarté s'il porte l'une de celles à « sauf ».
     balises: BTreeMap<String, Coche>,
     /// Fichiers qu'un jeu d'empreintes signale.
     flagged: Coche,
     // Emplacement
     place: String,
-    // Icônes et logos
-    icons: IconFilter,
     // Recherche dans le contenu : la requête, telle que saisie.
     contenu: String,
     /// La requête est une expression régulière (cherchée dans tout le texte extrait).
@@ -1213,6 +1203,7 @@ impl Default for Filter {
             size_max: SizeBound { on: false, value: 10.0, unit: SizeUnit::M },
             dossiers: Coche::Vide,
             cats: [Coche::Vide; Category::ALL.len()],
+            icones: Coche::Vide,
             extensions: HashMap::new(),
             origin: TypeOrigin::Any,
             created: DateRange::default(),
@@ -1233,7 +1224,6 @@ impl Default for Filter {
             balises: BTreeMap::new(),
             flagged: Coche::Vide,
             place: String::new(),
-            icons: IconFilter::All,
             contenu: String::new(),
             contenu_regex: false,
             non_indexes: Coche::Vide,
@@ -1316,7 +1306,6 @@ impl Filter {
             || self.hash_state != HashState::Any
             || oui(&self.duplicates)
             || self.integrity != Integrity::Ignored
-            || self.icons == IconFilter::Only
             || !self.contenu.trim().is_empty()
             || self.contenu_liste.is_some()
             || oui(&self.non_indexes)
@@ -1332,6 +1321,15 @@ impl Filter {
             Coche::Oui => true,
             Coche::Sauf => false,
             Coche::Vide => !self.cats.contains(&Coche::Oui) && self.origin == TypeOrigin::Any,
+        }
+    }
+
+    /// La case « Icônes et logos », qui ne vaut que sous « Images » cochée.
+    fn icones_effectives(&self) -> Coche {
+        if self.cat(Category::Image) == Coche::Oui {
+            self.icones
+        } else {
+            Coche::Vide
         }
     }
 
@@ -1352,6 +1350,10 @@ impl Filter {
     fn set_cat(&mut self, c: Category, etat: Coche) {
         self.cats[rang_categorie(c)] = etat;
         self.extensions.remove(&c);
+        // « Images » décochée : la case des icônes, qui n'apparaît que sous elle cochée, est vidée.
+        if c == Category::Image && etat != Coche::Oui {
+            self.icones = Coche::Vide;
+        }
     }
 
     /// Change la case d'une extension sous une catégorie cochée (vide : retirée).
@@ -1394,7 +1396,6 @@ impl Filter {
             // Pas de filtre ; celui de l'emplacement est `Section::Place`.
             Section::Col(Col::Accessed | Col::Changed | Col::Reference | Col::Sha256 | Col::Place) => false,
             Section::Col(Col::Integrity) => self.integrity != Integrity::Ignored,
-            Section::Icons => self.icons != IconFilter::All,
             Section::Contenu => !self.contenu.trim().is_empty() || !self.non_indexes.est_vide() || self.contenu_liste.is_some(),
         }
     }
@@ -1433,6 +1434,7 @@ impl Filter {
                     Coche::Oui => oui.push(tr!("Dossiers", "Folders").to_string()),
                     Coche::Sauf => sauf.push(tr!("Dossiers", "Folders").to_string()),
                 }
+                let icones = icones_label().to_lowercase();
                 for c in Category::ALL {
                     match self.cat(c) {
                         Coche::Vide => {}
@@ -1440,6 +1442,11 @@ impl Filter {
                         Coche::Oui => {
                             let (o, x) = (exts(c, Coche::Oui), exts(c, Coche::Sauf));
                             let mut t = c.label().to_string();
+                            match self.icones_effectives() {
+                                Coche::Oui if c == Category::Image => t = format!("{t} : {icones}"),
+                                Coche::Sauf if c == Category::Image => t = trf!("{t} sauf {icones}", "{t} except {icones}"),
+                                _ => {}
+                            }
                             if !o.is_empty() {
                                 t = format!("{t} ({})", dire(o));
                             }
@@ -1530,7 +1537,6 @@ impl Filter {
             // Pas de filtre ; celui de l'emplacement est `Section::Place`.
             Section::Col(Col::Accessed | Col::Changed | Col::Reference | Col::Sha256 | Col::Place) => String::new(),
             Section::Col(Col::Integrity) => self.integrity.label().to_lowercase(),
-            Section::Icons => self.icons.label().to_string(),
             Section::Contenu => match (self.demande_contenu(), self.non_indexes) {
                 (d, Coche::Sauf) if d.est_vide() => tr!("sauf fichiers non indexés", "except unindexed files").to_string(),
                 (d, _) if d.est_vide() => tr!("fichiers non indexés", "unindexed files").to_string(),
@@ -1558,6 +1564,7 @@ impl Filter {
             Section::Col(Col::Type) => {
                 self.dossiers = Coche::Vide;
                 self.cats = d.cats;
+                self.icones = Coche::Vide;
                 self.extensions.clear();
                 self.origin = TypeOrigin::Any;
             }
@@ -1589,7 +1596,6 @@ impl Filter {
             // Pas de filtre ; celui de l'emplacement est `Section::Place`.
             Section::Col(Col::Accessed | Col::Changed | Col::Reference | Col::Sha256 | Col::Place) => {}
             Section::Col(Col::Integrity) => self.integrity = Integrity::Ignored,
-            Section::Icons => self.icons = IconFilter::All,
             Section::Contenu => {
                 self.contenu.clear();
                 self.contenu_regex = false;
@@ -2413,7 +2419,6 @@ impl Tab {
             || [Col::Entropy, Col::Hash, Col::Tag, Col::Known].iter().any(|&c| f.is_active(Section::Col(c)))
             || f.is_active(Section::Contenu)
             || !f.mismatch.est_vide()
-            || f.icons != IconFilter::All
             || matches!(self.sort, Col::Type | Col::Sha256 | Col::Hash | Col::Known | Col::Tag | Col::Entropy)
     }
 
@@ -2544,7 +2549,7 @@ impl Tab {
         // Ce que chaque élément doit fournir : rien de ce qu'aucun filtre ne
         // regarde n'est calculé (le type d'un fichier pas encore identifié se
         // déduit de son nom, et coûte à l'échelle de centaines de milliers).
-        let needs_ident = f.types_de_fichiers() || !f.mismatch.est_vide() || entropy_on || f.icons != IconFilter::All;
+        let needs_ident = f.types_de_fichiers() || !f.mismatch.est_vide() || entropy_on;
         let hash_on = f.is_active(Section::Col(Col::Hash));
         let (created_on, modified_on) = (f.created.is_active(), f.modified.is_active());
         let common_ok = |key: Key, node: &Node, mismatch: bool| {
@@ -2556,8 +2561,8 @@ impl Tab {
                 && (!parts_on || parts_ok(node.flags, mismatch))
                 && (f.balise.est_vide() || retenu([(f.balise, sh.tags.contains_key(&key))]))
                 && (f.balises.is_empty() || {
-                    let label = sh.tags.get(&key).map(|t| t.label.trim());
-                    retenu(f.balises.iter().map(|(b, &c)| (c, label == Some(b.as_str()))))
+                    let portees = sh.tags.get(&key);
+                    retenu(f.balises.iter().map(|(b, &c)| (c, portees.is_some_and(|p| p.contains(b.as_str())))))
                 })
                 && (f.flagged.est_vide() || retenu([(f.flagged, sh.known(key).is_some_and(|k| k.0 == crate::case::ListKind::Flagged))]))
                 && (place.is_empty() || format!("{}{}", vol.short_place(), vol.catalog.path(node.parent)).to_lowercase().contains(&place))
@@ -2570,6 +2575,9 @@ impl Tab {
         // Chaque catégorie cochée a sa liste d'extensions, même vide : le panneau
         // distingue « aucun fichier » de « pas encore compté ».
         let mut exts: HashMap<Category, HashMap<String, usize>> = Category::ALL.iter().filter(|&&c| f.cat(c) == Coche::Oui).map(|&c| (c, HashMap::new())).collect();
+        // « Icônes et logos » cochée sous « Images » : les images retenues ne sont que des icônes.
+        let icones = f.icones_effectives();
+        let icones_oui = icones == Coche::Oui;
         let types_on = f.cats.iter().any(|c| !c.est_vide());
         let types_oui = f.cats.contains(&Coche::Oui);
         let p2p_rempli = !f.cat(Category::PeerToPeer).est_vide();
@@ -2587,6 +2595,9 @@ impl Tab {
                 continue;
             }
             let ident = if needs_ident { sh.ident(key) } else { Ident::default() };
+            // Retenu seulement s'il est une icône : par la case « Icônes et logos »,
+            // et par aucune autre case cochée.
+            let mut icone_requise = false;
             if types_on {
                 // Un fichier en cours de téléchargement d'un client pair à pair
                 // (« film.avi.!ut ») est aussi du pair à pair, quel que soit le
@@ -2598,18 +2609,25 @@ impl Tab {
                     continue;
                 }
                 let mut cochee = false;
-                let mut garde = false;
+                // Retenu par une case cochée, sans condition ; ou par les images, à condition d'être une icône.
+                let (mut garde, mut garde_si_icone) = (false, false);
                 for &c in cats.iter().filter(|&&c| f.cat(c) == Coche::Oui) {
                     cochee = true;
                     // Les extensions sont comptées avant d'écarter celles qui ne
                     // sont pas retenues : chacune reste proposée, pour être changée.
                     let ext = node.ext();
-                    garde |= f.extensions.get(&c).is_none_or(|m| retenu(m.iter().map(|(e, &x)| (x, *e == ext))));
+                    let ext_ok = f.extensions.get(&c).is_none_or(|m| retenu(m.iter().map(|(e, &x)| (x, *e == ext))));
                     *exts.entry(c).or_default().entry(ext).or_default() += 1;
+                    if c == Category::Image && icones_oui {
+                        garde_si_icone |= ext_ok;
+                    } else {
+                        garde |= ext_ok;
+                    }
                 }
-                if (types_oui && !cochee) || (cochee && !garde) {
+                if (types_oui && !cochee) || (cochee && !garde && !garde_si_icone) {
                     continue;
                 }
+                icone_requise = !garde && garde_si_icone;
             }
             let meta = sh.meta(key);
             let hash = if hash_on { sh.hash(key) } else { None };
@@ -2660,19 +2678,23 @@ impl Tab {
                     content_hits += 1;
                 }
             }
-            // Seules les images se trient ; une image pas encore examinée n'est pas une icône.
-            let icon_ok = match f.icons {
-                IconFilter::All => true,
-                mode if ident.category != Category::Image => mode == IconFilter::Hide,
-                mode => {
-                    let scan = meta.icon;
-                    if scan.is_none_or(|s| s.needs(icon_limit)) {
-                        icon_missing.push(key);
-                    }
-                    let icon = scan.is_some_and(|s| s.is_icon(&rule));
-                    icons_hidden += usize::from(icon && mode == IconFilter::Hide);
-                    icon == (mode == IconFilter::Only)
+            // Seules les images se trient ; une image pas encore examinée n'est pas
+            // une icône. L'examen est demandé en dernier : seulement pour les
+            // images que les autres filtres ont retenues.
+            let icon_ok = if (icone_requise || icones == Coche::Sauf) && ident.category == Category::Image {
+                let scan = meta.icon;
+                if scan.is_none_or(|s| s.needs(icon_limit)) {
+                    icon_missing.push(key);
                 }
+                let icon = scan.is_some_and(|s| s.is_icon(&rule));
+                if icones == Coche::Sauf {
+                    icons_hidden += usize::from(icon);
+                    !icon
+                } else {
+                    icon
+                }
+            } else {
+                true
             };
             if icon_ok {
                 items.push(key);
@@ -3021,7 +3043,7 @@ impl Tab {
                     if self.sel.len() > 1 {
                         count.push_str(&trf!(" · {} sélectionné(s)", " · {} selected", self.sel.len()));
                     }
-                    if self.filter.icons == IconFilter::Hide && self.icons_hidden > 0 {
+                    if self.filter.icones_effectives() == Coche::Sauf && self.icons_hidden > 0 {
                         count.push_str(&trf!(" · {} icône(s) masquée(s)", " · {} icon(s) hidden", self.icons_hidden));
                     }
                     let active = self.active_filters();
@@ -3414,6 +3436,10 @@ impl Tab {
                         ed.changed = true;
                     }
                     if etat == Coche::Oui {
+                        // Sous « Images » cochée, et seulement alors : la case des icônes et logos.
+                        if cat == Category::Image {
+                            self.icones_ui(ui, sh, ed);
+                        }
                         self.type_exts_ui(ui, cat, ed);
                     }
                 }
@@ -3431,7 +3457,9 @@ impl Tab {
                 ui.weak(
                     tr!("Aucune case remplie : tous les types, dossiers compris. Cochés : il suffit d'un (« Dossiers » et « Images » : les dossiers et les images) ; \
                      « - » : écartés. Un type de fichier coché écarte les dossiers, sauf « Dossiers » cochée aussi ; un type à « - » seul les laisse. \
-                     Un type coché montre les extensions de ses fichiers, toutes retenues tant qu'aucune n'est remplie : cochez celles à garder seules, « - » celles à écarter.", "No box filled: all types, folders included. Checked: one is enough (“Folders” and “Images”: folders and images); “-”: set aside. A checked file type sets folders aside, unless “Folders” is checked too; a type at “-” alone leaves them. A checked type shows the extensions of its files, all kept as long as none is filled: check those to keep alone, “-” those to set aside."),
+                     Un type coché montre les extensions de ses fichiers, toutes retenues tant qu'aucune n'est remplie : cochez celles à garder seules, « - » celles à écarter. \
+                     « Images » cochée montre aussi « Icônes et logos » : cochée, elle ne garde, des images, que les icônes et logos ; à « - », elle les écarte. \
+                     Elle attend la détection des icônes et logos (menu Traitements, ou traitements automatiques).", "No box filled: all types, folders included. Checked: one is enough (“Folders” and “Images”: folders and images); “-”: set aside. A checked file type sets folders aside, unless “Folders” is checked too; a type at “-” alone leaves them. A checked type shows the extensions of its files, all kept as long as none is filled: check those to keep alone, “-” those to set aside. “Images” checked also shows “Icons and logos”: checked, it keeps, of the images, only icons and logos; at “-”, it sets them aside. It waits for icon and logo detection (Processing menu, or automatic processing)."),
                 );
             }
             Section::Col(col @ (Col::Created | Col::Modified)) => {
@@ -3598,31 +3626,6 @@ impl Tab {
                      Sur un disque lu en direct, un secteur illisible n'est connu qu'une fois lu (empreinte de l'image, lecture du fichier).", "Established without reading the content, from the file's metadata and what is known of the image: nothing to compute. On a disk read directly, an unreadable sector is only known once read (image hash, reading of the file)."),
                 );
             }
-            Section::Icons => {
-                ui.horizontal(|ui| {
-                    let mut icons_changed = false;
-                    egui::ComboBox::from_id_salt(("icones", id))
-                        .selected_text(self.filter.icons.label())
-                        .show_ui(ui, |ui| {
-                            for mode in [IconFilter::All, IconFilter::Hide, IconFilter::Only] {
-                                icons_changed |= ui.selectable_value(&mut self.filter.icons, mode, mode.label()).changed();
-                            }
-                        })
-                        .response
-                        .on_hover_text(
-                            tr!("Icônes et logos reconnus à leurs pixels (transparence, cadre uni, aplats…). \
-                             Les images sont examinées en tâche de fond ; aucun fichier n'est modifié.", "Icons and logos recognized by their pixels (transparency, plain frame, flat areas…). Images are examined in the background; no file is modified."),
-                        );
-                    if icons_changed {
-                        ed.changed = true;
-                        // Un choix de l'utilisateur : l'examen reprend s'il avait été arrêté.
-                        sh.actions.push(Action::DetectIcons(Vec::new(), IconAsk::Explicit));
-                    }
-                    if self.filter.icons != IconFilter::All && ui.small_button(tr!("Réglages…", "Settings…")).on_hover_text(tr!("Choisir comment les icônes sont détectées", "Choose how icons are detected")).clicked() {
-                        sh.icon_window = true;
-                    }
-                });
-            }
         }
         if self.filter.is_active(s) {
             ui.add_space(2.0);
@@ -3632,6 +3635,47 @@ impl Tab {
             }
         }
         ui.add_space(4.0);
+    }
+
+    /// Sous « Images » cochée du filtre Type, la case à trois états « Icônes
+    /// et logos » : cochée, seulement les icônes parmi les images ; « - »,
+    /// sauf elles. Tant que la détection n'a examiné aucune image (menu
+    /// Traitements, ou traitements automatiques), elle est grisée, avec
+    /// « traitement à lancer ». Ses réglages sont dans Réglages > Paramètres >
+    /// Icônes et logos.
+    fn icones_ui(&mut self, ui: &mut egui::Ui, sh: &mut Shared, ed: &mut Edits) {
+        let id = self.id;
+        let dispo = sh.icones_examinees();
+        let weak = ui.visuals().weak_text_color();
+        ui.indent(("icones", id), |ui| {
+            ui.horizontal(|ui| {
+                let r = ui
+                    .add_enabled(dispo, Case::new(&mut self.filter.icones, icones_label()))
+                    .on_hover_text(tr!(
+                        "Icônes et logos reconnus à leurs pixels (transparence, cadre uni, aplats…), selon Réglages > Paramètres > Icônes et logos. \
+                         Cochée : parmi les images, seulement eux. « - » : les images sauf eux. Les images de la liste pas encore examinées \
+                         le sont en tâche de fond ; aucun fichier n'est modifié.",
+                        "Icons and logos recognized by their pixels (transparency, plain frame, flat areas…), according to Settings > Preferences > Icons and logos. \
+                         Checked: among the images, only them. “-”: the images except them. The list's images not yet examined \
+                         are examined in the background; no file is modified."
+                    ))
+                    .on_disabled_hover_text(tr!(
+                        "Ce filtre attend la détection des icônes et logos : menu Traitements > Détecter les icônes et logos, ou une étape des traitements automatiques.",
+                        "This filter is waiting for icon and logo detection: Processing menu > Detect icons and logos, or a step of automatic processing."
+                    ));
+                if !dispo {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(tr!("traitement à lancer", "task to run")).color(weak).italics());
+                }
+                if r.changed() {
+                    ed.changed = true;
+                    // Un choix de l'utilisateur : l'examen reprend s'il avait été arrêté.
+                    if !self.filter.icones.est_vide() {
+                        sh.actions.push(Action::DetectIcons(Vec::new(), IconAsk::Explicit));
+                    }
+                }
+            });
+        });
     }
 
     /// Sous une catégorie cochée du filtre Type, les extensions de ses fichiers,
@@ -4562,7 +4606,7 @@ fn sort_items(items: &mut Vec<Key>, ev: &oexplore_engine::Evidence, sh: &Shared,
             by(items, &dirs, &names, &k, asc)
         }
         Col::Tag => {
-            let k: Vec<Option<String>> = items.iter().map(|k| sh.tags.get(k).map(|t| t.label.to_lowercase())).collect();
+            let k: Vec<Option<String>> = items.iter().map(|k| sh.tags.get(k).map(|b| crate::balises::texte(b).to_lowercase())).collect();
             by(items, &dirs, &names, &k, asc)
         }
         Col::Known => {
@@ -4734,7 +4778,7 @@ pub(crate) mod tests {
         let ev = evidence_of(cat);
         let ctx = egui::Context::default();
         let mut sh = Shared::for_tests(ev.clone(), &ctx);
-        sh.tags.insert((0, id), crate::case::Tag { label: "Photos".into() });
+        sh.tags.insert((0, id), ["Photos".into()].into());
         let t = tableau_export(&sh, None, &[(0, id)]);
         let attendus: Vec<String> = sh.columns.visible().iter().map(|&c| if c == Col::Size { "Taille (octets)".to_string() } else { c.label().to_string() }).collect();
         assert_eq!(t.titres, attendus);
@@ -4784,7 +4828,7 @@ pub(crate) mod tests {
         let keys: Vec<Key> = ["/hasard.bin", "/DOSSIER/lisez_moi.txt", "/DOSSIER"].iter().map(|p| (0u16, cat.find_path(p).unwrap())).collect();
         let ctx = egui::Context::default();
         let mut sh = Shared::for_tests(ev.clone(), &ctx);
-        sh.tags.insert(keys[1], crate::case::Tag { label: "Notes".into() });
+        sh.tags.insert(keys[1], ["Notes".into()].into());
         // Cinq colonnes affichées, l'emplacement d'abord.
         let cinq = [Col::Name, Col::Size, Col::Modified, Col::Tag, Col::Place];
         for e in sh.columns.order.iter_mut() {
@@ -4876,7 +4920,7 @@ pub(crate) mod tests {
         files.retain(|&id| !ev.volumes[0].node(id).is_dir);
         // Quatre fichiers par balise : « a », « b », « c ».
         for (i, &id) in files.iter().enumerate() {
-            sh.tags.insert((0, id), crate::case::Tag { label: ["a", "b", "c"][i % 3].to_string() });
+            sh.tags.insert((0, id), [["a", "b", "c"][i % 3].to_string()].into());
         }
         let mut tab = Tab::new(1, Target::Dir(0, ROOT));
         tab.recursive = true;
@@ -4915,6 +4959,108 @@ pub(crate) mod tests {
         assert_eq!(frame(7.0, &mut tab), 1);
         assert!(ev.volumes[0].node(tab.items[0].1).is_dir);
         assert_eq!(tab.filter.summary(Section::Col(Col::Tag)).as_deref(), Some("sans balise"));
+    }
+
+    /// Filtre Type : la case « Icônes et logos », à trois états, n'apparaît
+    /// que sous « Images » cochée, et reste grisée, « traitement à lancer »,
+    /// tant que la détection n'a examiné aucune image. Cochée, seulement les
+    /// icônes parmi les images ; « - », les images sauf elles. Une image pas
+    /// encore examinée n'est pas une icône, et son examen est demandé ;
+    /// « Images » décochée vide la case.
+    #[test]
+    fn filtre_icones_sous_images() {
+        use crate::icon_detect::{IconReport, IconScan};
+        let ev = big_evidence(1, 16);
+        let ctx = egui::Context::default();
+        let mut sh = Shared::for_tests(ev.clone(), &ctx);
+        let mut files = Vec::new();
+        ev.volumes[0].catalog.descendants(ROOT, &mut files);
+        files.retain(|&id| !ev.volumes[0].node(id).is_dir);
+        let ext = |id: u32| ev.volumes[0].node(id).ext();
+        let images: Vec<u32> = files.iter().copied().filter(|&id| matches!(ext(id).as_str(), "jpg" | "png")).collect();
+        let textes = files.iter().filter(|&&id| ext(id) == "txt").count();
+        assert_eq!((files.len(), images.len(), textes), (16, 4, 2));
+        let mut tab = Tab::new(1, Target::Dir(0, ROOT));
+        tab.recursive = true;
+        // Le filtre Type déroulé : les textes qu'il dessine.
+        let textes_du_filtre = |tab: &mut Tab, sh: &mut Shared| -> Vec<String> {
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 1400.0))), ..Default::default() };
+                out = ctx
+                    .run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let mut ed = Edits::default();
+                            tab.section_ui(ui, sh, Section::Col(Col::Type), true, false, &mut ed);
+                        });
+                    })
+                    .shapes
+                    .iter()
+                    .filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_string()) } else { None })
+                    .collect();
+            }
+            out
+        };
+        // « Images » vide : pas de case des icônes.
+        let t = textes_du_filtre(&mut tab, &mut sh);
+        assert!(t.iter().any(|x| x == "Images") && !t.iter().any(|x| x == "Icônes et logos"), "{t:?}");
+        // « Images » cochée : la case, grisée tant que la détection n'a rien examiné.
+        tab.filter.set_cat(Category::Image, Coche::Oui);
+        assert!(!sh.icones_examinees());
+        let t = textes_du_filtre(&mut tab, &mut sh);
+        assert!(t.iter().any(|x| x == "Icônes et logos") && t.iter().any(|x| x == "traitement à lancer"), "{t:?}");
+        // Deux icônes (toutes les mesures au plus haut : icônes dans les deux modes), une photo examinée, une pas encore.
+        let fort = IconReport { score: 1.0, tiny: false, has_alpha: true, alpha: 1.0, transparency: 1.0, frame: 1.0, margin: 1.0, palette: 1.0, flatness: 1.0 };
+        let icone = IconScan { side: 64, report: Some(fort), limit: 800 };
+        let photo = IconScan { side: 600, report: Some(IconReport::default()), limit: 800 };
+        sh.icone_pour_essai((0, images[0]), icone);
+        sh.icone_pour_essai((0, images[1]), icone);
+        sh.icone_pour_essai((0, images[2]), photo);
+        assert!(sh.icones_examinees());
+        let t = textes_du_filtre(&mut tab, &mut sh);
+        assert!(t.iter().any(|x| x == "Icônes et logos") && !t.iter().any(|x| x == "traitement à lancer"), "{t:?}");
+        let frame = |t: f64, tab: &mut Tab, sh: &mut Shared| {
+            tab.dirty = true;
+            let input = egui::RawInput { time: Some(t), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| tab.ui(ui, sh));
+            });
+            let mut v = tab.items.clone();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(frame(1.0, &mut tab, &mut sh).len(), 4, "les quatre images");
+        // Cochée : les deux icônes ; l'image pas encore examinée l'est.
+        tab.filter.icones = Coche::Oui;
+        let mut deux = vec![(0, images[0]), (0, images[1])];
+        deux.sort_unstable();
+        assert_eq!(frame(2.0, &mut tab, &mut sh), deux);
+        assert!(sh.actions.iter().any(|a| matches!(a, Action::DetectIcons(k, IconAsk::Auto) if k == &vec![(0, images[3])])), "examen demandé pour l'image pas encore vue");
+        assert_eq!(tab.filter.summary(Section::Col(Col::Type)).as_deref(), Some("Images : icônes et logos"));
+        // Avec « Texte » cochée en plus : il suffit d'une case, les textes s'ajoutent aux icônes.
+        let texte = Category::ALL.into_iter().find(|&c| sh.ident((0, files.iter().copied().find(|&id| ext(id) == "txt").unwrap())).category == c).unwrap();
+        tab.filter.set_cat(texte, Coche::Oui);
+        assert_eq!(frame(3.0, &mut tab, &mut sh).len(), 2 + textes);
+        tab.filter.set_cat(texte, Coche::Vide);
+        // « - » : les images sauf les icônes ; le décompte des icônes écartées.
+        tab.filter.icones = Coche::Sauf;
+        let sauf = frame(4.0, &mut tab, &mut sh);
+        assert_eq!(sauf, { let mut v = vec![(0, images[2]), (0, images[3])]; v.sort_unstable(); v });
+        assert_eq!(tab.icons_hidden, 2);
+        assert_eq!(tab.filter.summary(Section::Col(Col::Type)).as_deref(), Some("Images sauf icônes et logos"));
+        // « Images » décochée, ou à « - » : la case des icônes est vidée.
+        for etat in [Coche::Vide, Coche::Sauf] {
+            tab.filter.set_cat(Category::Image, Coche::Oui);
+            tab.filter.icones = Coche::Oui;
+            tab.filter.set_cat(Category::Image, etat);
+            assert_eq!(tab.filter.icones, Coche::Vide);
+        }
+        assert_eq!(frame(5.0, &mut tab, &mut sh).len(), 17 - 4, "« Images » à « - » : tout sauf les images");
+        // Effacer le filtre Type vide aussi la case des icônes.
+        tab.filter.set_cat(Category::Image, Coche::Oui);
+        tab.filter.icones = Coche::Sauf;
+        tab.filter.clear(Section::Col(Col::Type));
+        assert!(tab.filter.icones.est_vide() && !tab.filter.is_active(Section::Col(Col::Type)));
     }
 
     /// Filtre « Recherche dans le contenu » : les fichiers dont un document
@@ -5141,7 +5287,7 @@ pub(crate) mod tests {
         for s in attend {
             assert!(s.manque(&sh).is_some(), "{s:?}");
         }
-        for s in [Section::Col(Col::Name), Section::Col(Col::Type), Section::Col(Col::Status), Section::Col(Col::Details), Section::Place, Section::Icons] {
+        for s in [Section::Col(Col::Name), Section::Col(Col::Type), Section::Col(Col::Status), Section::Col(Col::Details), Section::Place] {
             assert!(s.manque(&sh).is_none(), "{s:?} n'attend aucun traitement");
         }
         let mut files = Vec::new();
@@ -5545,7 +5691,7 @@ pub(crate) mod tests {
         assert_eq!(tab.selected_items(), vec![(0, file), (0, dir)]);
         assert_eq!(tab.selected_files(&sh), vec![(0, file)]);
         // Balisé, le dossier est retenu par le filtre de sa balise, sous-dossiers inclus.
-        sh.tags.insert((0, dir), crate::case::Tag { label: "à verser".into() });
+        sh.tags.insert((0, dir), ["à verser".into()].into());
         tab.recursive = true;
         tab.filter.set_balise("à verser", Coche::Oui);
         tab.rebuild(&sh);
@@ -5884,8 +6030,8 @@ pub(crate) mod tests {
         // Avec un filtre qui vaut pour les dossiers (balise) : le dossier balisé.
         tab.filter.text.clear();
         tab.recursive = true;
-        sh.tags.insert((0, archives), crate::case::Tag { label: "à verser".into() });
-        sh.tags.insert((0, note), crate::case::Tag { label: "à verser".into() });
+        sh.tags.insert((0, archives), ["à verser".into()].into());
+        sh.tags.insert((0, note), ["à verser".into()].into());
         tab.filter.balise = Coche::Oui;
         assert_eq!(liste(&mut tab, &sh), vec![archives]);
         tab.filter.dossiers = Coche::Sauf;
@@ -6129,11 +6275,12 @@ pub(crate) mod tests {
         let all: Vec<Section> = Section::all().collect();
         assert!(all.iter().all(|&s| !f.is_active(s) && f.summary(s).is_none()));
         // Dans le panneau : le contenu en tête, l'emplacement juste avant les
-        // particularités, les icônes à la fin ; pas de filtre « Dossier » à part.
+        // particularités ; pas de filtre « Dossier » à part, ni d'« Icônes et
+        // logos » à part (une case du filtre Type, sous « Images »).
         let order = Section::ordered(&Columns::default());
         assert_eq!(order[0], Section::Contenu);
         let d = order.iter().position(|&s| s == Section::Col(Col::Details)).expect("particularités");
-        assert!(order[d - 1] == Section::Place && order.last() == Some(&Section::Icons));
+        assert!(order[d - 1] == Section::Place);
         assert!(all.iter().all(|s| order.contains(s)) && all.len() == order.len());
         assert!(!all.contains(&Section::Col(Col::Place)) && all.contains(&Section::Place));
         f.status[1] = Coche::Oui;

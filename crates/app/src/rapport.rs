@@ -9,11 +9,16 @@
 //! figurent au rapport ; ils y sont rangés
 //! par balise (dans l'ordre du menu Balises), puis, dans une même balise, par
 //! date de création, à défaut par date de modification, et à défaut par ordre
-//! alphabétique du nom.
+//! alphabétique du nom. Un élément qui porte plusieurs balises figure sous
+//! chacune d'elles (et son fichier est copié dans le sous-dossier de chacune).
+//!
+//! Chaque fichier qui a un aperçu y est montré par son image, celle du panneau
+//! Aperçu (`thumbs::image_apercu`), faite pendant le traitement.
 //!
 //! Rien n'est jamais écrasé : le dossier du rapport ne doit pas exister, et la
 //! garde du support examiné refuse tout emplacement sur la preuve.
 
+use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,12 +27,21 @@ use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
 
 use oexplore_engine::catalog::{fmt_size, Node, Status};
+use oexplore_engine::container::Passwords;
 use oexplore_engine::hash::Hashes;
 use oexplore_engine::Evidence;
 
 use crate::jobs::{csv_dates, image_offset, place_of, safe_name, Bus, Finish, Job, Key, Msg};
-use crate::report::{Champ, Entree, Groupe, Rapport, Ton};
+use crate::media::MediaServer;
+use crate::report::{Apercu, Champ, Entree, Groupe, Rapport, Ton, Vignette};
 use crate::theme::Palette;
+use crate::thumbs::ThumbKind;
+
+/// Plus grand côté de l'image d'un aperçu, en pixels (une page dessinée et
+/// une planche de scènes ont leur propre taille).
+const COTE_APERCU: u32 = 512;
+/// Qualité du JPEG d'un aperçu.
+const QUALITE_APERCU: u8 = 85;
 
 /// Dossier des copies, dans le dossier du rapport.
 pub fn dossier_fichiers() -> &'static str {
@@ -182,9 +196,10 @@ impl Fenetre {
 
     /// Dessine la fenêtre ; rend la demande quand « Créer le rapport » est
     /// cliqué et que tout est en ordre. `elements`, `balises` : ce qui est
-    /// balisé dans la preuve ouverte ; `occupe` : pourquoi un traitement ne
-    /// peut pas être lancé maintenant (un autre est en cours).
-    pub fn ui(&mut self, ctx: &egui::Context, elements: usize, balises: usize, occupe: Option<&str>, pal: &Palette) -> Option<Demande> {
+    /// balisé dans la preuve ouverte ; `multiples` : les éléments qui portent
+    /// plusieurs balises ; `occupe` : pourquoi un traitement ne peut pas être
+    /// lancé maintenant (un autre est en cours).
+    pub fn ui(&mut self, ctx: &egui::Context, elements: usize, balises: usize, multiples: usize, occupe: Option<&str>, pal: &Palette) -> Option<Demande> {
         if !self.open {
             return None;
         }
@@ -225,8 +240,13 @@ impl Fenetre {
             } else {
                 ui.label(trf!(
                     "{elements} élément(s) balisé(s), sous {balises} balise(s) : seuls eux figurent au rapport, rangés par balise, puis par date de création, \
-                     à défaut de modification, à défaut par nom. Leurs fichiers sont copiés avec le rapport.", "{elements} tagged item(s), under {balises} tag(s): only they appear in the report, grouped by tag, then by creation date, failing that by modification date, failing that by name. Their files are copied with the report."
+                     à défaut de modification, à défaut par nom, chacun avec l'image de son aperçu. Leurs fichiers sont copiés avec le rapport.", "{elements} tagged item(s), under {balises} tag(s): only they appear in the report, grouped by tag, then by creation date, failing that by modification date, failing that by name, each with the image of its preview. Their files are copied with the report."
                 ));
+                if multiples > 0 {
+                    weak(ui, trf!(
+                        "{multiples} élément(s) portent plusieurs balises : chacun figure sous chacune d'elles, et son fichier est copié dans le sous-dossier de chacune.", "{multiples} item(s) bear several tags: each appears under each of them, and its file is copied into the subfolder of each."
+                    ));
+                }
             }
             match &verif {
                 Ok(dossier) => {
@@ -298,15 +318,23 @@ impl Fenetre {
 
 // ------------------------------------------------------------------ éléments
 
-/// Un élément balisé, avec ce que l'interface en sait.
+/// Un élément balisé sous l'une de ses balises, avec ce que l'interface en
+/// sait. Un élément qui porte plusieurs balises a un `Element` pour chacune.
 #[derive(Clone, Debug)]
 pub struct Element {
     pub key: Key,
     pub balise: String,
+    /// Toutes les balises que porte l'élément, `balise` comprise, dans
+    /// l'ordre du menu Balises : citées au rapport quand il en porte plusieurs.
+    pub balises: Vec<String>,
     /// Type reconnu par sa signature.
     pub type_nom: String,
     /// Jeu d'empreintes où il figure : (à signaler ?, texte).
     pub jeu: Option<(bool, String)>,
+    /// Sorte d'aperçu attendue d'après son type (`thumbs::kind_for`) ;
+    /// `None` : le panneau Aperçu n'en montre pas d'image (dossier,
+    /// programme…), le rapport non plus.
+    pub apercu: Option<ThumbKind>,
 }
 
 /// Lettres sans accents, en minuscules : l'ordre alphabétique d'un nom.
@@ -364,6 +392,20 @@ pub struct Contexte {
     pub image_hash: Option<Hashes>,
     pub integrity: Option<Vec<oexplore_engine::source::Check>>,
     pub horloge: crate::dates::Horloge,
+    /// Pour l'image des aperçus, comme les vignettes : mots de passe des
+    /// archives de la session, service de diffusion (ffmpeg), scènes d'une
+    /// planche vidéo (0 : une seule image).
+    pub passwords: Passwords,
+    pub media: Option<Arc<MediaServer>>,
+    pub scenes: u32,
+}
+
+/// L'image de l'aperçu d'un fichier, telle que la montre le panneau Aperçu
+/// (et sa vignette) ; `None` si rien ne peut en être montré. Un décodeur qui
+/// échoue sur un fichier piégé ne fait que priver l'élément de son aperçu.
+fn faire_apercu(ev: &Arc<Evidence>, key: Key, kind: ThumbKind, ctx: &Contexte) -> Option<Arc<Apercu>> {
+    let img = catch_unwind(AssertUnwindSafe(|| crate::thumbs::image_apercu(ev, key, kind, &ctx.passwords, ctx.media.as_deref(), ctx.scenes, COTE_APERCU))).ok().flatten()?;
+    Apercu::depuis(&img, QUALITE_APERCU).map(Arc::new)
 }
 
 /// Ce que la copie d'un élément a donné.
@@ -375,8 +417,9 @@ enum Copie {
     Dossier,
 }
 
-/// Le contenu du rapport, d'après les éléments rangés et leurs copies.
-fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Element], copies: &[Copie], etabli: &str) -> Rapport {
+/// Le contenu du rapport, d'après les éléments rangés, leurs copies et les
+/// images de leurs aperçus (par élément ; `None` : aperçu impossible).
+fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Element], copies: &[Copie], apercus: &HashMap<Key, Option<Arc<Apercu>>>, etabli: &str) -> Rapport {
     let mut identification = vec![
         Champ::new(tr!("N° de procédure", "Procedure no."), demande.procedure.clone()),
         Champ::new(tr!("N° de l'affaire", "Case no."), demande.affaire.clone()),
@@ -390,6 +433,19 @@ fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Elemen
         let Some(vol) = ev.volumes.get(e.key.0 as usize).filter(|v| (e.key.1 as usize) < v.catalog.nodes.len()) else { continue };
         let n = vol.node(e.key.1);
         let mut champs = vec![Champ::new("Partition", vol.place()), Champ::mono(tr!("Chemin dans la preuve", "Path in the evidence"), vol.catalog.path(e.key.1))];
+        if e.balises.len() > 1 {
+            champs.push(Champ::new(tr!("Balises", "Tags"), e.balises.join(", ")));
+        }
+        // La colonne de gauche : l'image de l'aperçu, sinon pourquoi il n'y en a pas.
+        let vignette = match apercus.get(&e.key).cloned().flatten() {
+            Some(a) => Vignette::Image(a),
+            None if n.is_dir => Vignette::Texte(tr!("Dossier : pas d'aperçu", "Folder: no preview").into()),
+            // Un aperçu attendu à coup sûr (image, PDF, vidéo) qui n'a pas pu être fait : dit.
+            None if e.apercu.is_some_and(ThumbKind::attendue) && apercus.contains_key(&e.key) => {
+                Vignette::Texte(tr!("Aperçu impossible : le fichier n'a pas pu être lu ou décodé", "Preview impossible: the file could not be read or decoded").into())
+            }
+            None => Vignette::Texte(tr!("Pas d'aperçu pour ce fichier", "No preview for this file").into()),
+        };
         let flags = crate::tab::particularities_text(n.flags);
         champs.push(Champ::new(tr!("État", "Status"), n.status.label()).ton(if n.is_deleted() { Ton::Alerte } else { Ton::Normal }));
         if !flags.is_empty() {
@@ -455,19 +511,25 @@ fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Elemen
             }
             Copie::Dossier => champs.push(Champ::new(tr!("Copie", "Copy"), tr!("dossier : son contenu n'est pas copié", "folder: its content is not copied"))),
         }
-        let entree = Entree { numero: i + 1, nom: n.name.clone(), lien, champs };
+        let entree = Entree { numero: i + 1, nom: n.name.clone(), lien, vignette, champs };
         match groupes.last_mut().filter(|g| g.balise == e.balise) {
             Some(g) => g.entrees.push(entree),
             None => groupes.push(Groupe { balise: e.balise.clone(), entrees: vec![entree] }),
         }
     }
     let total = elements.len();
+    let distincts = elements.iter().map(|e| e.key).collect::<HashSet<Key>>().len();
     let mut presentation = vec![trf!(
-        "{total} élément(s) balisé(s), sous {} balise(s). Seuls les éléments balisés figurent dans ce rapport. Ils sont rangés par balise, \
+        "{distincts} élément(s) balisé(s), sous {} balise(s). Seuls les éléments balisés figurent dans ce rapport. Ils sont rangés par balise, \
          puis, dans une même balise, par date de création, à défaut par date de modification, de la plus ancienne à la plus récente ; \
-         les éléments sans aucune de ces deux dates viennent ensuite, par ordre alphabétique du nom.", "{total} tagged item(s), under {} tag(s). Only tagged items appear in this report. They are grouped by tag, then, within a tag, by creation date, failing that by modification date, from the oldest to the most recent; items with neither of these two dates come next, in alphabetical order of name.",
+         les éléments sans aucune de ces deux dates viennent ensuite, par ordre alphabétique du nom.", "{distincts} tagged item(s), under {} tag(s). Only tagged items appear in this report. They are grouped by tag, then, within a tag, by creation date, failing that by modification date, from the oldest to the most recent; items with neither of these two dates come next, in alphabetical order of name.",
         groupes.len()
     )];
+    if total > distincts {
+        presentation.push(trf!(
+            "Un élément qui porte plusieurs balises figure sous chacune d'elles, avec un numéro sous chacune : {total} entrées en tout. Ses autres balises sont citées avec lui.", "An item that bears several tags appears under each of them, with a number under each: {total} entries in all. Its other tags are cited with it."
+        ));
+    }
     presentation.push(trf!(
         "Les fichiers balisés sont copiés dans le dossier « {DOSSIER_FICHIERS} » du rapport, un sous-dossier par balise : {faites} copie(s){}{}.", "The tagged files are copied into the report's “{DOSSIER_FICHIERS}” folder, one subfolder per tag: {faites} copy(ies){}{}.",
         if incompletes > 0 { trf!(", dont {incompletes} INCOMPLÈTE(S)", ", of which {incompletes} INCOMPLETE") } else { String::new() },
@@ -478,6 +540,9 @@ fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Elemen
         z => trf!("Les dates enregistrées en UTC sont à l'heure du fuseau {z}, avec leur décalage", "Dates recorded in UTC are in the time of time zone {z}, with their offset"),
     };
     let notes = vec![
+        tr!("L'aperçu de chaque fichier, à gauche de ses informations, est l'image que montre le panneau Aperçu d'OExplore (l'image elle-même réduite, la première page d'un PDF, une ou \
+         plusieurs scènes d'une vidéo, une page dessinée d'après le texte ou le document), enregistrée en JPEG : il illustre l'élément, sa copie seule fait foi.", "The preview of each file, to the left of its information, is the image shown by OExplore's Preview panel (the image itself reduced, the first page of a PDF, one or several scenes of a video, a page drawn from the text or the document), saved as JPEG: it illustrates the item, only its copy is authoritative.")
+            .to_string(),
         tr!("La preuve a été lue en lecture seule. Les empreintes MD5, SHA-1 et SHA-256 de chaque copie ont été calculées pendant la copie, sur les octets \
          lus dans la preuve ; un fichier homonyme déjà copié dans la même balise fait précéder le nom de la copie d'un numéro (« 1_nom »).", "The evidence was read read-only. The MD5, SHA-1 and SHA-256 hashes of each copy were computed during the copy, on the bytes read in the evidence; a file of the same name already copied in the same tag has a number prefixed to the copy's name (“1_name”).")
             .to_string(),
@@ -503,6 +568,7 @@ fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Elemen
     .join(" — ");
     Rapport {
         sous_titre: trf!("Preuve : {}", "Evidence: {}", ev.title()),
+        distincts,
         identification,
         preuve: crate::report::champs_preuve(ev, ctx.image_hash.as_ref(), ctx.integrity.as_deref(), &ctx.horloge),
         presentation,
@@ -534,6 +600,8 @@ pub fn spawn(bus: Bus, job: Job, ev: Arc<Evidence>, demande: Demande, elements: 
             return;
         }
         let mut copies: Vec<Copie> = Vec::with_capacity(elements.len());
+        // Une image par fichier, même s'il figure sous plusieurs balises.
+        let mut apercus: HashMap<Key, Option<Arc<Apercu>>> = HashMap::new();
         for (i, e) in elements.iter().enumerate() {
             if job.cancelled() {
                 break;
@@ -549,6 +617,9 @@ pub fn spawn(bus: Bus, job: Job, ev: Arc<Evidence>, demande: Demande, elements: 
             if n.is_dir {
                 copies.push(Copie::Dossier);
                 continue;
+            }
+            if let Some(kind) = e.apercu {
+                apercus.entry(e.key).or_insert_with(|| faire_apercu(&ev, e.key, kind, &ctx));
             }
             let sous = fichiers.join(safe_name(&e.balise));
             if let Err(err) = std::fs::create_dir_all(oexplore_engine::hash::long_path(&sous)) {
@@ -584,7 +655,7 @@ pub fn spawn(bus: Bus, job: Job, ev: Arc<Evidence>, demande: Demande, elements: 
         // échapperait aux contrôles ne doit pas fermer OExplore.
         let fichier = demande.fichier();
         let ecrit = catch_unwind(AssertUnwindSafe(|| {
-            let r = composer(&ev, &demande, &ctx, &elements, &copies, &etabli);
+            let r = composer(&ev, &demande, &ctx, &elements, &copies, &apercus, &etabli);
             match demande.format {
                 Format::Html => (crate::report::html(&r).into_bytes(), 0, r),
                 Format::Pdf => {
@@ -616,7 +687,7 @@ pub fn spawn(bus: Bus, job: Job, ev: Arc<Evidence>, demande: Demande, elements: 
                 let mut m = trf!(
                     "Rapport d'examen écrit : {} (SHA-256 {sha}) ; {} élément(s) balisé(s) sous {} balise(s), {} fichier(s) copié(s) dans {}", "Examination report written: {} (SHA-256 {sha}); {} tagged item(s) under {} tag(s), {} file(s) copied to {}",
                     fichier.display(),
-                    rapport.elements(),
+                    rapport.distincts,
                     rapport.groupes.len(),
                     faites.len(),
                     dossier.join(dossier_fichiers()).display()
@@ -698,7 +769,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let bus = Bus::new(tx, egui::Context::default());
         let job = Job::new(41, crate::jobs::JobKind::Export, "Rapport d'examen");
-        let ctx = Contexte { image_hash: None, integrity: None, horloge: crate::dates::Horloge::default() };
+        let ctx = Contexte { image_hash: None, integrity: None, horloge: crate::dates::Horloge::default(), passwords: Passwords::default(), media: None, scenes: 0 };
         spawn(bus, job, ev.clone(), demande.clone(), elements.to_vec(), ctx);
         let mut msgs = Vec::new();
         loop {
@@ -738,7 +809,7 @@ mod tests {
             }
         }
         let ev = Arc::new(ev);
-        let el = |i: usize, balise: &str| Element { key: (0, ids[i]), balise: balise.into(), type_nom: "Texte".into(), jeu: None };
+        let el = |i: usize, balise: &str| Element { key: (0, ids[i]), balise: balise.into(), balises: vec![balise.into()], type_nom: "Texte".into(), jeu: None, apercu: Some(ThumbKind::Document) };
         let mut elements = vec![el(5, "Photos"), el(0, "Photos"), el(2, "Photos"), el(4, "Documents"), el(1, "Photos"), el(3, "Photos")];
         ranger(&ev, &mut elements);
         let noms: Vec<String> = elements.iter().map(|e| ev.volumes[0].node(e.key.1).name.clone()).collect();
@@ -782,6 +853,10 @@ mod tests {
                     for t in titres {
                         assert_eq!(liens.iter().filter(|l| **l == t).count(), 2, "titre et copie vers le même fichier : {t}");
                     }
+                    // Chaque fichier texte a l'image de son aperçu : une page dessinée.
+                    assert_eq!(h.matches("<img class=\"apercu\"").count(), 6, "un aperçu par fichier");
+                    assert_eq!(h.matches("<td class=\"vignette\"><img class=\"apercu\"").count(), 6, "l'aperçu dans la colonne de gauche, les informations à droite");
+                    assert!(h.contains("src=\"data:image/jpeg;base64,/9j/"), "JPEG inscrit dans la page");
                 }
                 Format::Pdf => {
                     assert!(octets.starts_with(b"%PDF-1.7") && octets.ends_with(b"%%EOF\n"));
@@ -798,6 +873,7 @@ mod tests {
                         let c = format!("fichiers/{balise}/n00{i}");
                         assert_eq!(cibles.iter().filter(|x| **x == c).count(), 2, "{c} : {cibles:?}");
                     }
+                    assert_eq!(texte.matches("/Subtype /Image").count(), 6, "un aperçu par fichier");
                 }
             }
             // Le même dossier une seconde fois : refusé, rien n'est écrasé.
@@ -814,6 +890,47 @@ mod tests {
         }
     }
 
+    /// Un élément qui porte deux balises figure sous chacune : une entrée par
+    /// balise, qui cite les deux, une copie dans le sous-dossier de chacune, et
+    /// une seule image de son aperçu intégrée au PDF. Il compte pour un élément.
+    #[test]
+    fn element_sous_plusieurs_balises() {
+        let dir = std::env::temp_dir().join(format!("oexplore-rapport-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ev = Arc::new(preuve_ntfs(&dir));
+        let (a, b) = (ev.volumes[0].catalog.find_path("/Index/n000").unwrap(), ev.volumes[0].catalog.find_path("/Index/n001").unwrap());
+        let balises = vec!["Photos".to_string(), "À verser".to_string()];
+        let el = |k: u32, balise: &str, toutes: &[String]| Element { key: (0, k), balise: balise.into(), balises: toutes.to_vec(), type_nom: "Texte".into(), jeu: None, apercu: Some(ThumbKind::Document) };
+        let mut elements = vec![el(a, "Photos", &balises), el(a, "À verser", &balises), el(b, "Photos", &["Photos".to_string()])];
+        ranger(&ev, &mut elements);
+        for format in [Format::Html, Format::Pdf] {
+            let nom = format!("multi {}", format.extension());
+            let demande = Demande { procedure: String::new(), affaire: String::new(), dossier: dir.join(&nom), nom: nom.clone(), format };
+            let msgs = lancer(&ev, &demande, &elements);
+            assert!(msgs.iter().any(|m| m.starts_with("Rapport d'examen écrit") && m.contains("2 élément(s) balisé(s) sous 2 balise(s), 3 fichier(s) copié(s)")), "{msgs:?}");
+            for balise in ["Photos", "À verser"] {
+                assert!(demande.dossier.join(dossier_fichiers()).join(balise).join("n000").is_file(), "copie sous « {balise} »");
+            }
+            let octets = std::fs::read(demande.fichier()).unwrap();
+            match format {
+                Format::Html => {
+                    let h = String::from_utf8(octets).unwrap();
+                    assert!(h.contains("<h2>Éléments balisés (2)</h2>"), "chaque élément compté une fois");
+                    assert!(h.contains("3 entrées en tout"));
+                    assert_eq!(h.matches("— n000</a></h3>").count(), 2, "sous chacune de ses deux balises");
+                    assert_eq!(h.matches("<th>Balises</th><td>Photos, À verser</td>").count(), 2, "ses balises citées avec lui");
+                    assert_eq!(h.matches("<img class=\"apercu\"").count(), 3);
+                }
+                Format::Pdf => {
+                    let texte = String::from_utf8_lossy(&octets);
+                    assert_eq!(texte.matches("/Subtype /Image").count(), 2, "un aperçu par fichier, pas par entrée");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Titre en lien vers la copie, pas de lien sans copie (dossier, échec) ;
     /// un programme ou un script copié est signalé : son lien peut le lancer.
     #[test]
@@ -823,7 +940,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ev = preuve_ntfs(&dir);
         let id = |p: &str| ev.volumes[0].catalog.find_path(p).unwrap();
-        let el = |k: u32| Element { key: (0, k), balise: "B".into(), type_nom: "Texte".into(), jeu: None };
+        let el = |k: u32| Element { key: (0, k), balise: "B".into(), balises: vec!["B".into()], type_nom: "Texte".into(), jeu: None, apercu: None };
         let elements = [el(id("/Index/n000")), el(id("/Index/n001")), el(id("/Index/n002")), el(id("/Index"))];
         let copies = [
             Copie::Faite("fichiers/B/outil.EXE".into(), Hashes::default()),
@@ -832,8 +949,8 @@ mod tests {
             Copie::Dossier,
         ];
         let demande = Demande { procedure: String::new(), affaire: String::new(), dossier: dir.join("r"), nom: "r".into(), format: Format::Html };
-        let ctx = Contexte { image_hash: None, integrity: None, horloge: crate::dates::Horloge::default() };
-        let r = composer(&ev, &demande, &ctx, &elements, &copies, "2026-12-13T19:00:00Z");
+        let ctx = Contexte { image_hash: None, integrity: None, horloge: crate::dates::Horloge::default(), passwords: Passwords::default(), media: None, scenes: 0 };
+        let r = composer(&ev, &demande, &ctx, &elements, &copies, &HashMap::new(), "2026-12-13T19:00:00Z");
         let entrees = &r.groupes[0].entrees;
         let liens: Vec<Option<&str>> = entrees.iter().map(|e| e.lien.as_deref()).collect();
         assert_eq!(liens, [Some("fichiers/B/outil.EXE"), Some("fichiers/B/n001"), None, None]);
@@ -860,7 +977,7 @@ mod tests {
         let pal = crate::theme::palette(true);
         for occupe in [None, Some("« Empreintes » en cours")] {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                assert!(f.ui(ctx, 3, 2, occupe, &pal).is_none());
+                assert!(f.ui(ctx, 3, 2, 1, occupe, &pal).is_none());
             });
         }
         assert!(f.open);

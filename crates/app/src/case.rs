@@ -3,18 +3,25 @@
 //! dossiers d'examen (format 1 : balises, commentaires et empreintes), que
 //! « Charger l'affaire » reprend. Les affaires elles-mêmes : `affaire`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use oexplore_engine::hash::Hashes;
 
-/// Balise posée par l'examinateur sur un élément : un libellé, sans
-/// commentaire (retiré à la cinquante-huitième passe).
+/// Une balise posée par l'examinateur sur un élément : un libellé, sans
+/// commentaire (retiré à la cinquante-huitième passe). Un élément peut en
+/// porter plusieurs : l'affaire les garde une par ligne, un élément en ayant
+/// autant de lignes que de balises (`Balises` pour celles d'un élément).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tag {
     /// Court : « à verser au dossier », « photo suspecte »…
     pub label: String,
 }
+
+/// Les balises que porte un élément : leurs libellés, sans espaces autour,
+/// sans doublon, dans l'ordre du menu Balises. Jamais vide dans
+/// `Shared::tags` : un élément qui n'en porte plus n'y figure plus.
+pub type Balises = BTreeSet<String>;
 
 impl Tag {
     pub fn is_empty(&self) -> bool {

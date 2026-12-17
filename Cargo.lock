@@ -2895,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "oexplore"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2927,7 +2927,7 @@ dependencies = [
 
 [[package]]
 name = "oexplore-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "oexplore-images-cles"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "flate2",
  "heic-decoder",

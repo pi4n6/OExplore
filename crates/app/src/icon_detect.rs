@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 
 use oexplore_engine::catalog::Volume;
+use serde::{Deserialize, Serialize};
 
 /// Au-delà de ce côté, une image n'est jamais considérée comme une icône, et
 /// n'est donc jamais décodée pour analyse.
@@ -181,7 +182,7 @@ impl Criterion {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum IconMode {
     /// Le score global comparé au seuil.
     #[default]
@@ -191,7 +192,8 @@ pub enum IconMode {
 }
 
 /// Critères cochés en mode affiné.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IconCriteria {
     pub alpha: bool,
     pub transparency: bool,
@@ -237,8 +239,10 @@ impl IconCriteria {
     }
 }
 
-/// Réglages de la détection, le temps de la session.
-#[derive(Clone, Copy, Debug)]
+/// Réglages de la détection (Réglages > Paramètres > Icônes et logos),
+/// gardés d'un lancement à l'autre avec les autres réglages.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IconSettings {
     /// Par seuil, ou par critères cochés (mode affiné).
     pub mode: IconMode,
@@ -246,7 +250,7 @@ pub struct IconSettings {
     pub threshold: f32,
     /// Critères retenus en mode affiné.
     pub criteria: IconCriteria,
-    /// Côté maximal d'une image candidate, en mode par seuil.
+    /// Côté maximal d'une image candidate, en mode par seuil (non réglable).
     pub max_side: u32,
     /// Même limite en mode affiné, réglable dans la fenêtre.
     pub refined_max_side: u32,
@@ -267,7 +271,22 @@ impl Default for IconSettings {
     }
 }
 
+/// Bornes du seuil de détection (curseur de l'onglet).
+pub const THRESHOLD_RANGE: std::ops::RangeInclusive<f32> = 0.15..=0.85;
+
 impl IconSettings {
+    /// Réglages relus du fichier de réglages, ramenés à ce que l'onglet
+    /// permet : seuil dans `THRESHOLD_RANGE` (illisible : celui par défaut),
+    /// limite du mode affiné dans `MAX_SIDE_RANGE`, limite du mode par seuil
+    /// fixe. Un fichier retouché ne fait ainsi jamais décoder plus d'images
+    /// que l'onglet ne le permettrait.
+    pub fn repaired(mut self) -> IconSettings {
+        self.threshold = if self.threshold.is_finite() { self.threshold.clamp(*THRESHOLD_RANGE.start(), *THRESHOLD_RANGE.end()) } else { DEFAULT_THRESHOLD };
+        self.max_side = DEFAULT_MAX_SIDE;
+        self.refined_max_side = self.refined_max_side.clamp(*MAX_SIDE_RANGE.start(), *MAX_SIDE_RANGE.end());
+        self
+    }
+
     /// La règle de classement que les réglages désignent.
     pub fn rule(&self) -> IconRule {
         match self.mode {

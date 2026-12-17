@@ -15,7 +15,7 @@ modified.
 
 ![OExplore: an NTFS image, with the file list, the MFT properties and the hash log](docs/capture.png)
 
-> **Status: version 0.2.0, under development.** OExplore has not yet been
+> **Status: version 0.2.1, under development.** OExplore has not yet been
 > validated by a laboratory. Before using it in a case, compare its results
 > with those of a reference tool (see [Limitations](#limitations)).
 

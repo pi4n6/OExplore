@@ -263,32 +263,44 @@ fn scene_sheet(url: &str, count: u32) -> Option<egui::ColorImage> {
 
 /// `scenes` : nombre de scènes d'une planche vidéo ; 0 pour une seule image.
 fn make(req: &Request, media: Option<&MediaServer>, scenes: u32) -> Option<egui::ColorImage> {
-    let vol = req.ev.volumes.get(req.key.0 as usize)?;
-    if (req.key.1 as usize) >= vol.catalog.nodes.len() || vol.data_len(req.key.1) == 0 {
+    image_apercu(&req.ev, req.key, req.kind, &req.passwords, media, scenes, THUMB)
+}
+
+/// L'image de ce que montre le panneau Aperçu d'un fichier, comme sa
+/// vignette : l'image elle-même, la première page d'un PDF, une image ou une
+/// planche de scènes d'une vidéo, la pochette d'un son, une page dessinée
+/// d'après le texte, le document, le conteneur ou le courriel. Sert aux
+/// vignettes et au rapport d'examen. `kind` : la sorte attendue d'après le
+/// type connu (signature, ou à défaut extension) ; `cote` : plus grand côté
+/// visé, en pixels, pour une image, un PDF ou une image de vidéo (une page
+/// dessinée et une planche ont leur propre taille). `None` : rien à montrer.
+pub fn image_apercu(ev: &Arc<Evidence>, key: Key, kind: ThumbKind, passwords: &Passwords, media: Option<&MediaServer>, scenes: u32, cote: u32) -> Option<egui::ColorImage> {
+    let vol = ev.volumes.get(key.0 as usize)?;
+    if (key.1 as usize) >= vol.catalog.nodes.len() || vol.data_len(key.1) == 0 {
         return None;
     }
     // Le type d'après le contenu, comme l'Aperçu : celui de la demande ne venait
     // peut-être que de l'extension (« photo.dat » qui est un JPEG, « notes.jpg »
     // qui est du texte).
-    let ident = crate::jobs::identify(&req.ev, req.key);
-    let kind = if ident.by_content { kind_for(&ident)? } else { req.kind };
+    let ident = crate::jobs::identify(ev, key);
+    let kind = if ident.by_content { kind_for(&ident)? } else { kind };
     match kind {
         ThumbKind::Image | ThumbKind::Pdf => {
-            if vol.data_len(req.key.1) > MAX_INPUT {
+            if vol.data_len(key.1) > MAX_INPUT {
                 return None;
             }
             if kind == ThumbKind::Image {
                 // Format que les décodeurs connaissent ? Sinon rien n'est lu au-delà de l'en-tête.
-                let head = vol.read_head(req.key.1, 4096).ok()?;
+                let head = vol.read_head(key.1, 4096).ok()?;
                 if !crate::images::decodable(&head) {
                     return None;
                 }
             }
-            let bytes = vol.read_head(req.key.1, MAX_INPUT as usize).ok()?;
+            let bytes = vol.read_head(key.1, MAX_INPUT as usize).ok()?;
             if kind == ThumbKind::Image {
-                decode_image(&bytes, THUMB)
+                decode_image(&bytes, cote)
             } else {
-                render_pdf(bytes, 0, THUMB as f32).ok().map(|r| r.0)
+                render_pdf(bytes, 0, cote as f32).ok().map(|r| r.0)
             }
         }
         // Lu en Rust, sans outil externe : seulement un son reconnu à son contenu, comme pour le lecteur de l'Aperçu.
@@ -296,10 +308,10 @@ fn make(req: &Request, media: Option<&MediaServer>, scenes: u32) -> Option<egui:
             if !(ident.by_content && ident.category == Category::Audio) {
                 return None;
             }
-            let src = NodeSource { volume: vol.clone(), id: req.key.1 };
+            let src = NodeSource { volume: vol.clone(), id: key.1 };
             let read = |pos: u64, n: usize| -> Option<Vec<u8>> {
                 use oexplore_engine::source::ImageSource;
-                let n = n.min(vol.data_len(req.key.1).saturating_sub(pos) as usize);
+                let n = n.min(vol.data_len(key.1).saturating_sub(pos) as usize);
                 let mut buf = vec![0u8; n];
                 let mut done = 0;
                 while done < n {
@@ -311,13 +323,13 @@ fn make(req: &Request, media: Option<&MediaServer>, scenes: u32) -> Option<egui:
                 buf.truncate(done);
                 Some(buf)
             };
-            let audio = crate::pochette::lire(&read, vol.data_len(req.key.1));
-            if let Some(img) = audio.image.as_deref().and_then(|b| decode_image(b, THUMB)) {
+            let audio = crate::pochette::lire(&read, vol.data_len(key.1));
+            if let Some(img) = audio.image.as_deref().and_then(|b| decode_image(b, cote)) {
                 return Some(img);
             }
             crate::apercus::page_audio(ident.type_label(), &audio).map(|p| crate::apercus::dessiner(&p))
         }
-        ThumbKind::Document => crate::apercus::page(&req.ev, req.key, &ident, &req.passwords).map(|p| crate::apercus::dessiner(&p)),
+        ThumbKind::Document => crate::apercus::page(ev, key, &ident, passwords).map(|p| crate::apercus::dessiner(&p)),
         ThumbKind::Video => {
             if !(ident.by_content && ident.category == Category::Video) {
                 return None;
@@ -326,7 +338,7 @@ fn make(req: &Request, media: Option<&MediaServer>, scenes: u32) -> Option<egui:
             // MP4, MOV, MKV, WebM, AVI, MPEG-TS, MPEG-PS, FLV, DAV, ASF, MXF, flux bruts) :
             // une seule image complète par scène, sans ffmpeg. Les images
             // identiques sont omises.
-            let src = NodeSource { volume: vol.clone(), id: req.key.1 };
+            let src = NodeSource { volume: vol.clone(), id: key.1 };
             let mut seule = None;
             if let Ok(found) = crate::imagescles::scenes(&src, if scenes >= 2 { scenes as usize } else { 1 }) {
                 let frames: Vec<RgbaImage> = found.into_iter().map(|s| s.image).collect();
@@ -334,7 +346,7 @@ fn make(req: &Request, media: Option<&MediaServer>, scenes: u32) -> Option<egui:
                     return Some(compose(&frames));
                 }
                 seule = frames.first().map(|one| {
-                    let small = imageops::resize(one, THUMB.min(one.width()), (one.height() as u64 * THUMB.min(one.width()) as u64 / one.width().max(1) as u64).max(1) as u32, FilterType::Triangle);
+                    let small = imageops::resize(one, cote.min(one.width()), (one.height() as u64 * cote.min(one.width()) as u64 / one.width().max(1) as u64).max(1) as u32, FilterType::Triangle);
                     egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw())
                 });
                 // Une seule image demandée : c'est fait. Une planche avec une
@@ -350,7 +362,7 @@ fn make(req: &Request, media: Option<&MediaServer>, scenes: u32) -> Option<egui:
             let Some(media) = media else { return seule };
             let url = media.publish(Arc::new(src));
             let sheet = if scenes >= 2 { scene_sheet(&url, scenes) } else { None };
-            let img = sheet.or_else(|| media::frame_at(&url, 1.0, THUMB)).or_else(|| media::frame_at(&url, 0.0, THUMB));
+            let img = sheet.or_else(|| media::frame_at(&url, 1.0, cote)).or_else(|| media::frame_at(&url, 0.0, cote));
             media.release(&url);
             img.or(seule)
         }
@@ -405,6 +417,11 @@ impl ThumbCache {
         }
         self.map.retain(|_, entry| entry.2 != ThumbKind::Video);
         self.queue.0.lock().unwrap().retain(|r| r.kind != ThumbKind::Video);
+    }
+
+    /// Scènes d'une planche vidéo, telles que réglées ; 0 : une seule image.
+    pub fn video_scenes(&self) -> u32 {
+        self.scenes.load(Ordering::Relaxed)
     }
 
     /// À appeler une fois par image affichée.

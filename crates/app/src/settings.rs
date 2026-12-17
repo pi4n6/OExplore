@@ -8,6 +8,7 @@ use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
 
 use crate::dates::{self, Fuseau};
+use crate::icon_detect::{self, Criterion, IconMode, IconSettings};
 use oexplore_engine::format_dates::{self, FormatDate};
 use crate::media::{self, FfmpegInfo, ToolInfo};
 use crate::mpv::{self, MpvInfo};
@@ -95,6 +96,10 @@ pub struct Settings {
     /// la soixante-neuvième passe. L'avertissement s'affiche au lancement tant
     /// qu'elle est inférieure à `AVERTISSEMENT`.
     pub avertissement: u32,
+    /// Détection des icônes et logos (onglet « Icônes et logos ») : mode,
+    /// seuil, critères, limite de taille. Absente des réglages d'avant le
+    /// 16 décembre 2026 : réglages par défaut.
+    pub icones: IconSettings,
 }
 
 /// Version du texte de l'avertissement de responsabilité, montré au premier
@@ -143,6 +148,7 @@ impl Default for Settings {
             export_empreinte: true,
             langue: crate::langue::Langue::default(),
             avertissement: 0,
+            icones: IconSettings::default(),
         }
     }
 }
@@ -165,6 +171,7 @@ impl Settings {
         self.index_max_document_mib = self.index_max_document_mib.clamp(1, 4096);
         self.index_max_binaire_mib = self.index_max_binaire_mib.clamp(1, 65536);
         self.index_min_chaine = self.index_min_chaine.clamp(3, 64);
+        self.icones = self.icones.repaired();
         // Chemin relatif ou vide (fichier retouché) : il dépendrait du dossier courant.
         if matches!(&self.temporaires, crate::prive::Emplacement::Dossier(d) if !d.is_absolute()) {
             self.temporaires = crate::prive::Emplacement::default();
@@ -357,6 +364,7 @@ enum Tab {
     Chargement,
     Horodatage,
     Videos,
+    Icones,
     ObjetsEnfants,
     Ressources,
     Temporaires,
@@ -365,7 +373,7 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 9] = [Tab::Outils, Tab::Chargement, Tab::Horodatage, Tab::Videos, Tab::ObjetsEnfants, Tab::Ressources, Tab::Temporaires, Tab::Automatiques, Tab::Export];
+    const ALL: [Tab; 10] = [Tab::Outils, Tab::Chargement, Tab::Horodatage, Tab::Videos, Tab::Icones, Tab::ObjetsEnfants, Tab::Ressources, Tab::Temporaires, Tab::Automatiques, Tab::Export];
 
     fn label(self) -> &'static str {
         match self {
@@ -373,6 +381,7 @@ impl Tab {
             Tab::Chargement => tr!("Chargement", "Loading"),
             Tab::Horodatage => tr!("Horodatage", "Timestamps"),
             Tab::Videos => tr!("Vidéos", "Videos"),
+            Tab::Icones => tr!("Icônes et logos", "Icons and logos"),
             Tab::ObjetsEnfants => tr!("Analyse des objets enfants", "Child object analysis"),
             Tab::Ressources => tr!("Ressources", "Resources"),
             Tab::Temporaires => tr!("Fichiers temporaires", "Temporary files"),
@@ -380,6 +389,21 @@ impl Tab {
             Tab::Export => "Export",
         }
     }
+}
+
+/// Ce que l'onglet « Icônes et logos » montre à côté des réglages
+/// (`Settings::icones`) : l'état de l'examen des images, relevé par
+/// l'application.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OngletIcones {
+    /// Par critère du mode affiné : nombre d'images déjà mesurées qui le remplissent.
+    pub comptes: [usize; Criterion::ALL.len()],
+    /// Images déjà mesurées.
+    pub mesurees: usize,
+    /// Examen en cours : images faites, et à faire en tout.
+    pub progression: Option<(u64, u64)>,
+    /// Examen arrêté à la demande.
+    pub arrete: bool,
 }
 
 /// Fenêtre Réglages > Paramètres.
@@ -393,6 +417,10 @@ pub struct SettingsWindow {
     /// Nombre de scènes pendant qu'on fait glisser le curseur : appliqué au
     /// lâcher, sinon chaque cran ferait refaire les vignettes vidéo.
     scenes_draft: Option<u32>,
+    /// Limite de taille du mode affiné (icônes) pendant qu'on fait glisser le
+    /// curseur : appliquée au lâcher, sinon chaque pixel de course ferait
+    /// examiner de nouvelles images.
+    cote_draft: Option<u32>,
     /// Étape choisie pour être ajoutée aux traitements automatiques.
     auto_add: crate::auto::Step,
     /// Décalage fixe pendant qu'on fait glisser le curseur : appliqué au
@@ -439,10 +467,114 @@ impl SettingsWindow {
         self.tab = Tab::Horodatage;
     }
 
+    /// Ouvre la fenêtre sur l'onglet Icônes et logos.
+    pub fn open_icones(&mut self) {
+        self.open = true;
+        self.tab = Tab::Icones;
+    }
+
+    /// Onglet « Icônes et logos » : réglages de la détection, repris d'OView,
+    /// gardés d'un lancement à l'autre. Les images sont mesurées une fois :
+    /// changer de mode, de seuil ou de critères reclasse aussitôt sans rien
+    /// relire ; seule une limite de taille montée fait examiner les images
+    /// devenues éligibles. Le filtre qui s'en sert est la case « Icônes et
+    /// logos » du filtre Type, sous « Images ».
+    fn icones_tab(&mut self, ui: &mut egui::Ui, s: &mut IconSettings, o: &OngletIcones) {
+        let images = |n: usize| if n <= 1 { trf!("{n} image", "{n} image") } else { trf!("{n} images", "{n} images") };
+        let warn = ui.visuals().warn_fg_color;
+        ui.strong(tr!("Détection des icônes et logos", "Icon and logo detection"));
+        ui.weak(tr!("Le filtre Type, sous « Images », a une case « Icônes et logos » : cochée, seulement eux ; à « - », sauf eux. Les images sont seulement mesurées : aucun fichier n'est déplacé ni modifié. Un seul des deux modes est actif à la fois.", "The Type filter, under “Images”, has an “Icons and logos” box: checked, only them; at “-”, except them. Images are only measured: no file is moved or modified. Only one of the two modes is active at a time."));
+        ui.separator();
+        egui::ScrollArea::vertical().max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+            // -- par seuil
+            ui.radio_value(&mut s.mode, IconMode::Threshold, RichText::new(tr!("Par seuil", "By threshold")).strong());
+            ui.add_enabled_ui(s.mode == IconMode::Threshold, |ui| {
+                ui.indent("icones_seuil", |ui| {
+                    ui.label(tr!("Seuil de détection", "Detection threshold"));
+                    ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(80.0);
+                    ui.add(egui::Slider::new(&mut s.threshold, icon_detect::THRESHOLD_RANGE).fixed_decimals(2));
+                    ui.weak(trf!(
+                        "Plus bas = plus d'images classées icônes. Cinq mesures sont combinées en un score, comparé à ce seuil ; \
+                         le canal de transparence n'y entre pas. Images jusqu'à {} seulement.", "Lower = more images classified as icons. Five measurements are combined into a score, compared with this threshold; the transparency channel does not enter into it. Images up to {} only.",
+                        icon_detect::limit_label(s.max_side)
+                    ));
+                });
+            });
+            ui.add_space(6.0);
+            ui.separator();
+
+            // -- affiné
+            ui.radio_value(&mut s.mode, IconMode::Refined, RichText::new(tr!("Affiné", "Refined")).strong());
+            ui.add_enabled_ui(s.mode == IconMode::Refined, |ui| {
+                ui.indent("icones_affine", |ui| {
+                    ui.weak(tr!("Une image est classée icône dès qu'un des critères cochés est rempli. À droite, le nombre d'images déjà mesurées qui remplissent chaque critère.", "An image is classified as an icon as soon as one of the checked criteria is met. On the right, the number of images already measured that meet each criterion."));
+                    ui.add_space(4.0);
+                    for (criterion, count) in Criterion::ALL.into_iter().zip(o.comptes) {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(s.criteria.get_mut(criterion), criterion.label());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.weak(images(count));
+                            });
+                        });
+                        ui.indent(("icones_critere", criterion.label()), |ui| {
+                            ui.weak(criterion.requirement());
+                        });
+                    }
+                    if s.criteria.count() == 0 {
+                        ui.colored_label(warn, tr!("Aucun critère coché : aucune image n'est classée icône.", "No criterion checked: no image is classified as an icon."));
+                    }
+                    ui.add_space(6.0);
+                    ui.label(tr!("Taille maximale", "Maximum size"));
+                    ui.add_enabled_ui(!s.refined_unlimited, |ui| {
+                        ui.spacing_mut().slider_width = (ui.available_width() - 80.0).max(80.0);
+                        // Pris en compte au lâcher du curseur : sinon chaque pixel de
+                        // course ferait examiner de nouvelles images.
+                        let mut cote = self.cote_draft.unwrap_or(s.refined_max_side);
+                        let r = ui.add(egui::Slider::new(&mut cote, icon_detect::MAX_SIDE_RANGE).logarithmic(true).suffix(tr!(" px", " px")));
+                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                            s.refined_max_side = cote;
+                            self.cote_draft = None;
+                        } else if r.dragged() {
+                            self.cote_draft = Some(cote);
+                        }
+                    });
+                    ui.checkbox(&mut s.refined_unlimited, tr!("Sans limite", "No limit"));
+                    ui.weak(
+                        tr!("Plus grand côté au-delà duquel une image n'est jamais classée icône, ni même décodée. Baisser la limite est \
+                         immédiat ; la monter fait examiner les images devenues éligibles. Au-delà de 800 px, une planche de BD ou un \
+                         scan à marges blanches remplit souvent « Tour d'une seule couleur ».", "Longest side beyond which an image is never classified as an icon, nor even decoded. Lowering the limit is immediate; raising it has the newly eligible images examined. Beyond 800 px, a comic page or a scan with white margins often meets “Single-color rim”."),
+                    );
+                    if s.refined_unlimited {
+                        ui.colored_label(warn, tr!("Toutes les images sont décodées : sur un gros volume de photos, l'examen peut être long.", "All images are decoded: on a large volume of photos, the examination may take long."));
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+        ui.separator();
+        match o.progression {
+            Some((done, total)) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(trf!("Examen en cours : {done} / {total} image(s).", "Examination in progress: {done} / {total} image(s)."));
+                });
+            }
+            None if o.arrete => {
+                ui.colored_label(warn, tr!("Examen arrêté. Il reprend dès que la case « Icônes et logos » du filtre Type change, ou depuis le menu Traitements.", "Examination stopped. It resumes as soon as the Type filter's “Icons and logos” box changes, or from the Processing menu."));
+            }
+            None => {
+                ui.weak(trf!(
+                    "{} mesurée(s) jusqu'ici. Les images sont examinées quand un onglet trie les icônes, ou depuis le menu Traitements.", "{} measured so far. Images are examined when a tab sorts icons, or from the Processing menu.",
+                    images(o.mesurees)
+                ));
+            }
+        }
+    }
+
     /// Dessine la fenêtre si elle est ouverte. À la fin d'une détection, rend
     /// la ligne à écrire dans le journal. `preuve` : la preuve ouverte, pour
-    /// l'onglet Horodatage.
-    pub fn ui(&mut self, ctx: &egui::Context, settings: &mut Settings, pal: &Palette, preuve: Option<PreuveFuseau<'_>>) -> Option<String> {
+    /// l'onglet Horodatage ; `icones` : ce que montre l'onglet Icônes et logos.
+    pub fn ui(&mut self, ctx: &egui::Context, settings: &mut Settings, pal: &Palette, preuve: Option<PreuveFuseau<'_>>, icones: OngletIcones) -> Option<String> {
         if !self.open {
             return None;
         }
@@ -588,6 +720,7 @@ impl SettingsWindow {
                 ui.colored_label(ui.visuals().warn_fg_color, tr!("ffmpeg est introuvable : seules les vidéos H.264, HEVC, MPEG-1/2, MPEG-4 Part 2, H.263, Sorenson Spark, MPEG-4 de Microsoft, WMV 7, 8 et 9, VC-1, DV, ProRes, VP8, VP9, Theora, RealVideo 1 à 10, AV1, VP6, Cinepak et MJPEG (MP4, MOV, 3GP, MKV, WebM, AVI, MPEG-TS, MPEG-PS, FLV, WMV, RealMedia, MXF, DV, IVF, Ogg, flux brut…) ont une vignette, décodée par OExplore lui-même.", "ffmpeg cannot be found: only H.264, HEVC, MPEG-1/2, MPEG-4 Part 2, H.263, Sorenson Spark, Microsoft MPEG-4, WMV 7, 8 and 9, VC-1, DV, ProRes, VP8, VP9, Theora, RealVideo 1 to 10, AV1, VP6, Cinepak and MJPEG videos (MP4, MOV, 3GP, MKV, WebM, AVI, MPEG-TS, MPEG-PS, FLV, WMV, RealMedia, MXF, DV, IVF, Ogg, raw stream…) have a thumbnail, decoded by OExplore itself."));
             }
                 }
+                Tab::Icones => self.icones_tab(ui, &mut settings.icones, &icones),
                 Tab::ObjetsEnfants => children_tab(ui, settings),
                 Tab::Ressources => resources_tab(ui, settings),
                 Tab::Temporaires => self.temporaires_tab(ui, settings, pal),
@@ -599,6 +732,7 @@ impl SettingsWindow {
                 if ui.add_enabled(*settings != Settings::default(), egui::Button::new(tr!("Rétablir les valeurs par défaut", "Restore the default values"))).clicked() {
                     *settings = Settings::default();
                     self.scenes_draft = None;
+                    self.cote_draft = None;
                     self.format_perso = None;
                 }
                 ui.weak(tr!("Gardés d'un lancement à l'autre.", "Kept from one launch to the next."));
@@ -610,6 +744,7 @@ impl SettingsWindow {
         if !open {
             self.open = false;
             self.scenes_draft = None;
+            self.cote_draft = None;
             self.fixe_draft = None;
             self.format_perso = None;
         }
@@ -1209,6 +1344,8 @@ mod tests {
     fn onglets_des_parametres() {
         let noms: Vec<&str> = Tab::ALL.iter().map(|t| t.label()).collect();
         assert_eq!(noms[..2], ["Outils externes", "Chargement"]);
+        // Les réglages de la détection des icônes ont leur onglet.
+        assert!(noms.contains(&"Icônes et logos"));
         assert!(!noms.contains(&"Examen et traçabilité"));
         let ctx = egui::Context::default();
         let pal = crate::theme::palette(true);
@@ -1219,7 +1356,7 @@ mod tests {
             // La fenêtre se mesure d'abord, puis se dessine.
             for _ in 0..3 {
                 let out = ctx.run(egui::RawInput::default(), |ctx| {
-                    let _ = w.ui(ctx, s, &pal, None);
+                    let _ = w.ui(ctx, s, &pal, None, OngletIcones::default());
                 });
                 dernier = out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_string()) } else { None }).collect();
             }
@@ -1237,6 +1374,48 @@ mod tests {
         assert!(t.iter().any(|x| x == "Mode strict : aucun outil externe (ffmpeg, libmpv)"), "{t:?}");
         assert!(t.iter().any(|x| x.starts_with("Mode strict : les outils ci-dessous ne reçoivent rien de la preuve")), "{t:?}");
         assert!(!t.iter().any(|x| x.starts_with("Calculer les empreintes de l'image")), "{t:?}");
+        // L'onglet Icônes et logos : les réglages de la détection, ouverts depuis le filtre Type.
+        w.open = false;
+        w.open_icones();
+        assert!(w.open && w.tab == Tab::Icones);
+        let mut vus = Vec::new();
+        // La fenêtre, passée d'un onglet court à celui-ci, s'agrandit sur quelques images.
+        for _ in 0..12 {
+            let o = OngletIcones { comptes: [0, 2, 1, 0, 0, 0], mesurees: 7, progression: None, arrete: false };
+            let avant = s.icones;
+            let ecran = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1800.0))), ..Default::default() };
+            let out = ctx.run(ecran, |ctx| {
+                let _ = w.ui(ctx, &mut s, &pal, None, o);
+            });
+            assert_eq!(s.icones, avant, "rien de changé sans clic");
+            vus = out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_string()) } else { None }).collect();
+        }
+        for attendu in ["Détection des icônes et logos", "Par seuil", "Affiné", "Seuil de détection"] {
+            assert!(vus.iter().any(|x| x == attendu), "{attendu} : {vus:?}");
+        }
+        assert!(vus.iter().any(|x| x.starts_with("7 images mesurée(s) jusqu'ici")), "{vus:?}");
+        // Gardés d'un lancement à l'autre, comme les autres réglages.
+        assert!(vus.iter().any(|x| x == "Gardés d'un lancement à l'autre.") && !vus.iter().any(|x| x.contains("pour la session")), "{vus:?}");
+    }
+
+    /// Les réglages de la détection des icônes sont gardés avec les autres ;
+    /// absents (réglages d'avant), ceux par défaut ; retouchés hors des
+    /// bornes de l'onglet, ramenés dedans.
+    #[test]
+    fn reglages_des_icones_gardes_et_bornes() {
+        let mut s = Settings::default();
+        s.icones.mode = IconMode::Refined;
+        s.icones.threshold = 0.6;
+        s.icones.criteria.palette = true;
+        s.icones.refined_max_side = 2048;
+        let relu: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(relu.repaired().icones, s.icones);
+        let ancien: Settings = serde_json::from_str(r#"{"hash_on_open":false}"#).unwrap();
+        assert_eq!(ancien.repaired().icones, IconSettings::default());
+        let retouche: Settings = serde_json::from_str(r#"{"icones":{"threshold":7.0,"max_side":4000000000,"refined_max_side":1}}"#).unwrap();
+        let r = retouche.repaired().icones;
+        assert_eq!((r.threshold, r.max_side, r.refined_max_side), (0.85, icon_detect::DEFAULT_MAX_SIDE, *icon_detect::MAX_SIDE_RANGE.start()));
+        assert_eq!(r.criteria, IconSettings::default().criteria, "critères absents : ceux par défaut");
     }
 
     #[test]

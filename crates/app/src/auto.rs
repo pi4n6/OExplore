@@ -33,6 +33,10 @@ pub enum Step {
     Entropy,
     /// Indexer le contenu, pour la recherche dans le contenu.
     Index,
+    /// Calculer les empreintes des fichiers (MD5, SHA-1, SHA-256).
+    Hashes,
+    /// Détecter les icônes et logos parmi les images.
+    Icons,
 }
 
 /// Ordre par défaut : 1, 2, 3, 4, 5, 3, 1, 2, 6, 7. Les étapes refaites après le
@@ -64,8 +68,9 @@ pub fn migrate(steps: &mut Vec<Step>) {
 pub const MAX_STEPS: usize = 32;
 
 impl Step {
-    /// Dans l'ordre de leur numéro (1 à 7).
-    pub const ALL: [Step; 7] = [Step::Os, Step::Browser, Step::Signatures, Step::Carving, Step::Expand, Step::Entropy, Step::Index];
+    /// Dans l'ordre de leur numéro (1 à 9). Les empreintes des fichiers et les
+    /// icônes, ajoutées ensuite, ne font pas partie de l'ordre par défaut.
+    pub const ALL: [Step; 9] = [Step::Os, Step::Browser, Step::Signatures, Step::Carving, Step::Expand, Step::Entropy, Step::Index, Step::Hashes, Step::Icons];
 
     /// Le nom du traitement, tel qu'au menu Traitements.
     pub fn label(self) -> &'static str {
@@ -77,10 +82,12 @@ impl Step {
             Step::Expand => tr!("Extraire les objets enfants des conteneurs", "Extract child objects from containers"),
             Step::Entropy => tr!("Détecter les fichiers chiffrés (entropie)", "Detect encrypted files (entropy)"),
             Step::Index => tr!("Indexer le contenu", "Index the content"),
+            Step::Hashes => tr!("Calculer les empreintes des fichiers", "Compute file hashes"),
+            Step::Icons => tr!("Détecter les icônes et logos", "Detect icons and logos"),
         }
     }
 
-    /// Numéro de l'étape (1 à 7), celui de la demande d'origine.
+    /// Numéro de l'étape (1 à 9), celui de la demande d'origine.
     #[cfg(test)]
     pub fn number(self) -> usize {
         Step::ALL.iter().position(|&s| s == self).map_or(0, |i| i + 1)
@@ -112,10 +119,20 @@ impl Step {
                 tr!("Les fichiers de la portée pas encore indexés, avec les réglages de la fenêtre « Indexer le contenu » (par défaut : sans les programmes, \
                  sans l'espace non alloué ni le slack). Ensuite, le filtre « Recherche dans le contenu » des onglets y cherche aussitôt.", "The files of the scope not yet indexed, with the settings of the “Index the content” window (by default: without programs, without unallocated space or slack). Then the tabs' “Content search” filter searches them at once.")
             }
+            Step::Hashes => {
+                tr!("Les fichiers de la portée : MD5, SHA-1 et SHA-256 ; ceux déjà calculés ne le sont pas de nouveau. Ensuite, les filtres « MD5 » \
+                 (doublons compris) et « Jeu d'empreintes » des onglets s'en servent.", "The files of the scope: MD5, SHA-1 and SHA-256; those already computed are not computed again. Then the tabs' “MD5” (duplicates included) and “Hash set” filters use them.")
+            }
+            Step::Icons => {
+                tr!("Les images de la portée, avec les réglages de Réglages > Paramètres > Icônes et logos ; celles déjà examinées ne le sont pas \
+                 de nouveau ; un bilan est noté au journal. Ensuite, la case « Icônes et logos » du filtre Type (sous « Images ») s'en sert.", "The images of the scope, with the settings of Settings > Preferences > Icons and logos; those already examined are not examined again; a summary is noted in the log. Then the Type filter's “Icons and logos” box (under “Images”) uses them.")
+            }
         }
     }
 
-    /// Nom écrit dans le fichier des réglages : ne change pas d'une version à l'autre.
+    /// Nom écrit dans le fichier des réglages : ne change ni d'une version à
+    /// l'autre, ni avec la langue de l'interface (les réglages sont relus
+    /// avant qu'elle soit appliquée).
     fn key(self) -> &'static str {
         match self {
             Step::Os => "os",
@@ -123,13 +140,17 @@ impl Step {
             Step::Signatures => "signatures",
             Step::Carving => "carving",
             Step::Expand => "objets_enfants",
-            Step::Entropy => tr!("entropie", "entropy"),
+            Step::Entropy => "entropie",
             Step::Index => "indexation",
+            Step::Hashes => "empreintes",
+            Step::Icons => "icones",
         }
     }
 
     fn from_key(key: &str) -> Option<Step> {
-        Step::ALL.into_iter().find(|s| s.key() == key)
+        // « entropy » : écrit par une version d'avant le 17 décembre 2026,
+        // dont le nom de l'étape suivait la langue de l'interface.
+        Step::ALL.into_iter().find(|s| s.key() == key).or((key == "entropy").then_some(Step::Entropy))
     }
 }
 
@@ -336,7 +357,8 @@ pub fn settings_tab(ui: &mut egui::Ui, steps: &mut Vec<Step>, adding: &mut Step)
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("etape_a_ajouter").selected_text(adding.label()).width(300.0).show_ui(ui, |ui| {
+        // Assez haute pour toutes les étapes, sans défilement.
+        egui::ComboBox::from_id_salt("etape_a_ajouter").selected_text(adding.label()).width(300.0).height(420.0).show_ui(ui, |ui| {
             for s in Step::ALL {
                 ui.selectable_value(adding, s, s.label()).on_hover_text(s.describe());
             }
@@ -391,6 +413,9 @@ mod tests {
         migrate(&mut choisi);
         assert_eq!(choisi, [Step::Entropy, Step::Index]);
         assert!(order_text(&DEFAULT).starts_with("1. Analyser l'OS ; 2. Extraire les éléments de navigation web ; 3. Identifier"));
+        // Empreintes des fichiers et icônes : proposées, pas dans l'ordre par défaut.
+        assert_eq!((Step::Hashes.number(), Step::Icons.number()), (8, 9));
+        assert!(!DEFAULT.contains(&Step::Hashes) && !DEFAULT.contains(&Step::Icons));
     }
 
     #[test]
@@ -407,6 +432,18 @@ mod tests {
         // Une étape d'une version plus récente est ignorée, les autres restent.
         let back: Holder = serde_json::from_str(r#"{"steps":["carving","inconnue","entropie"]}"#).unwrap();
         assert_eq!(back.steps, vec![Step::Carving, Step::Entropy]);
+        // Les étapes ajoutées ensuite, sous leur propre nom.
+        let json = serde_json::to_string(&Holder { steps: vec![Step::Hashes, Step::Icons] }).unwrap();
+        assert_eq!(json, r#"{"steps":["empreintes","icones"]}"#);
+        assert_eq!(serde_json::from_str::<Holder>(&json).unwrap().steps, vec![Step::Hashes, Step::Icons]);
+        // Le nom de l'entropie ne dépend plus de la langue de l'interface ; celui
+        // qu'écrivait une session en anglais est encore lu.
+        oexplore_engine::langue::regler_sur_ce_fil(Some(true));
+        let en_anglais = serde_json::to_string(&Holder { steps: vec![Step::Entropy] }).unwrap();
+        let relu_en_anglais: Holder = serde_json::from_str(r#"{"steps":["entropie","entropy"]}"#).unwrap();
+        oexplore_engine::langue::regler_sur_ce_fil(None);
+        assert_eq!(en_anglais, r#"{"steps":["entropie"]}"#);
+        assert_eq!(relu_en_anglais.steps, vec![Step::Entropy, Step::Entropy]);
         let many = format!(r#"{{"steps":[{}]}}"#, vec!["\"os\""; 100].join(","));
         assert_eq!(serde_json::from_str::<Holder>(&many).unwrap().steps.len(), MAX_STEPS);
     }
