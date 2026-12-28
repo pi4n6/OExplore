@@ -5,7 +5,9 @@
 //! volume. Tout le reste (vue hexadécimale, empreintes, entropie, export, et
 //! plus tard le carving) lit les fichiers par ce seul chemin.
 
+use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::source::{ImageSource, Source};
@@ -146,6 +148,15 @@ pub const F_CRC_BAD: u32 = 1 << 21;
 /// protégée par un mot de passe) : son contenu ne se lit qu'avec le bon mot de
 /// passe, donné pour la session (voir `container::Passwords`).
 pub const F_ARCHIVE_ENCRYPTED: u32 = 1 << 22;
+/// Zone brute, qu'OExplore présente comme un fichier : espace non alloué d'un
+/// volume, slack de la MFT, espace libre d'une base SQLite. Des octets mis bout
+/// à bout, sans début de fichier : les premiers, restes d'un fichier effacé,
+/// ne disent rien du tout, et n'en donnent pas le type.
+pub const F_RAW_AREA: u32 = 1 << 23;
+/// Mode logique : fichier ou dossier dont le contenu est resté en ligne
+/// (OneDrive, iCloud…). Il est listé, jamais lu : le lire le ferait télécharger
+/// sur le support examiné. (Le rang 24 est pris par `carve`.)
+pub const F_ONLINE: u32 = 1 << 25;
 
 /// Attributs DOS (octet d'attributs FAT, champ de $STANDARD_INFORMATION NTFS)
 /// vers drapeaux : 0x02 « caché », 0x04 « système ».
@@ -306,6 +317,17 @@ pub struct Node {
 }
 
 impl Node {
+    /// Lien symbolique : son contenu est le chemin de sa cible, pas un fichier
+    /// de l'extension que son nom porte.
+    pub fn is_symlink(&self) -> bool {
+        self.flags & F_SYMLINK != 0 && !self.is_dir
+    }
+
+    /// Zone brute et non fichier (voir `F_RAW_AREA`) : elle n'a pas de type.
+    pub fn is_raw_area(&self) -> bool {
+        self.flags & F_RAW_AREA != 0
+    }
+
     pub fn dir(parent: u32, name: impl Into<String>, status: Status) -> Node {
         Node {
             parent,
@@ -572,6 +594,12 @@ pub fn runs_len(runs: &[Run]) -> u64 {
 /// `source::note_filled`). Les zones creuses et non écrites, lues comme des
 /// zéros par le système de fichiers lui-même, n'en sont pas.
 pub fn read_runs(src: &dyn ImageSource, runs: &[Run], offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    read_runs_as(src, runs, offset, buf, false)
+}
+
+/// Comme `read_runs` ; `residual` : les zones non écrites rendent leurs octets
+/// résiduels, tels qu'ils sont sur le support, au lieu de zéros.
+fn read_runs_as(src: &dyn ImageSource, runs: &[Run], offset: u64, buf: &mut [u8], residual: bool) -> io::Result<usize> {
     let mut pos = 0u64; // position logique du début du run courant
     let mut done = 0usize;
     for r in runs {
@@ -583,7 +611,7 @@ pub fn read_runs(src: &dyn ImageSource, runs: &[Run], offset: u64, buf: &mut [u8
         if cur < end {
             let rel = cur - pos;
             let want = (buf.len() - done).min((r.len - rel) as usize);
-            if r.sparse {
+            if r.sparse && !(residual && r.is_unwritten()) {
                 buf[done..done + want].fill(0);
                 if r.is_lost() {
                     crate::source::note_filled(want as u64);
@@ -596,6 +624,82 @@ pub fn read_runs(src: &dyn ImageSource, runs: &[Run], offset: u64, buf: &mut [u8
         pos = end;
     }
     Ok(done)
+}
+
+/// Extents d'un fichier, avec le début de chacun dans le contenu : l'extent d'une
+/// position s'y trouve par dichotomie. Sans cela, chaque lecture reparcourt la
+/// liste depuis son début, ce qui rend un fichier de centaines de milliers de
+/// fragments (base, disque virtuel, espace non alloué) très lent à lire par
+/// petits morceaux.
+struct Layout {
+    runs: Arc<[Run]>,
+    starts: Vec<u64>,
+    len: u64,
+}
+
+impl Layout {
+    /// Au-dessous de ce nombre d'extents, parcourir la liste coûte moins que chercher.
+    const MIN: usize = 64;
+    /// Listes gardées par fil : un fichier, et ceux dont il dépend (archive dans une archive).
+    const KEPT: usize = 4;
+
+    /// Celle de `runs`, établie une fois par fil et par liste. `None` : liste
+    /// courte. La liste est tenue par ce qui est gardé : son adresse ne peut pas
+    /// servir entre-temps à une autre.
+    fn of(runs: &Arc<[Run]>) -> Option<Rc<Layout>> {
+        thread_local! {
+            static RECENT: RefCell<Vec<Rc<Layout>>> = const { RefCell::new(Vec::new()) };
+        }
+        if runs.len() < Layout::MIN {
+            return None;
+        }
+        RECENT.with(|recent| {
+            let mut recent = recent.borrow_mut();
+            if let Some(i) = recent.iter().rposition(|l| Arc::ptr_eq(&l.runs, runs)) {
+                let found = recent.remove(i);
+                recent.push(found.clone());
+                return Some(found);
+            }
+            let mut pos = 0u64;
+            let starts = runs
+                .iter()
+                .map(|r| {
+                    let start = pos;
+                    pos = pos.saturating_add(r.len);
+                    start
+                })
+                .collect();
+            let made = Rc::new(Layout { runs: runs.clone(), starts, len: runs_len(runs) });
+            if recent.len() >= Layout::KEPT {
+                recent.remove(0);
+            }
+            recent.push(made.clone());
+            Some(made)
+        })
+    }
+
+    /// Premier extent utile à la position `offset`, et la position dans ce qui
+    /// reste de la liste à partir de lui.
+    fn seek(&self, offset: u64) -> (usize, u64) {
+        let i = self.starts.partition_point(|&s| s <= offset).saturating_sub(1);
+        (i, offset - self.starts[i])
+    }
+}
+
+/// Ce qu'il reste de `runs` à partir de l'extent qui porte `offset`, et `offset` compté depuis lui.
+fn from_offset(runs: &Arc<[Run]>, offset: u64) -> (&[Run], u64) {
+    match Layout::of(runs) {
+        Some(l) => {
+            let (i, rel) = l.seek(offset);
+            (&runs[i..], rel)
+        }
+        None => (runs, offset),
+    }
+}
+
+/// Longueur totale des extents d'un nœud.
+fn total_len(runs: &Arc<[Run]>) -> u64 {
+    Layout::of(runs).map_or_else(|| runs_len(runs), |l| l.len)
 }
 
 /// Comme `read_runs`, en ajoutant à `missing` les octets de remplacement rendus.
@@ -681,6 +785,11 @@ pub trait ExternalData: Send + Sync {
 /// source sous les autres (voir `ImageSource::missing`). Les zones creuses et
 /// non écrites, des zéros voulus par le système de fichiers, n'en sont pas.
 pub fn runs_missing(src: &dyn ImageSource, runs: &[Run], offset: u64, len: u64) -> u64 {
+    runs_missing_as(src, runs, offset, len, false)
+}
+
+/// Comme `runs_missing` ; `residual` : voir `read_runs_as`.
+fn runs_missing_as(src: &dyn ImageSource, runs: &[Run], offset: u64, len: u64, residual: bool) -> u64 {
     let end = offset.saturating_add(len);
     let mut pos = 0u64;
     let mut total = 0u64;
@@ -690,7 +799,7 @@ pub fn runs_missing(src: &dyn ImageSource, runs: &[Run], offset: u64, len: u64) 
             let (a, b) = (offset.max(pos), end.min(r_end));
             total += if r.is_lost() {
                 b - a
-            } else if r.sparse {
+            } else if r.sparse && !(residual && r.is_unwritten()) {
                 0
             } else {
                 src.missing(r.offset + (a - pos), b - a)
@@ -717,11 +826,14 @@ pub struct Completeness {
     /// Fichier reconstitué par carving dont seul le début a été retrouvé :
     /// tronqué, d'une longueur inconnue.
     pub truncated: bool,
+    /// Fichier reconstitué par carving dont le format n'écrit pas la longueur :
+    /// sa fin est estimée, rien ne dit qu'il est entier.
+    pub estimated: bool,
 }
 
 impl Completeness {
     pub fn is_complete(&self) -> bool {
-        self.missing == 0 && !self.truncated
+        self.missing == 0 && !self.truncated && !self.estimated
     }
 }
 
@@ -733,7 +845,7 @@ pub struct FsScan {
     /// Espace non alloué : la matière première du futur carving.
     pub free_runs: Vec<Run>,
     pub notes: Vec<String>,
-    pub external: Option<Box<dyn ExternalData>>,
+    pub external: Option<Arc<dyn ExternalData>>,
     /// Chiffrement constaté par l'analyseur lui-même (volumes APFS).
     pub encryption: Option<crate::crypto::Encryption>,
 }
@@ -790,7 +902,7 @@ pub struct Volume {
     pub catalog: Catalog,
     pub free_runs: Arc<[Run]>,
     pub notes: Vec<String>,
-    pub external: Option<Box<dyn ExternalData>>,
+    pub external: Option<Arc<dyn ExternalData>>,
     /// Chiffrement détecté sur ce volume, s'il y en a un.
     pub encryption: Option<crate::crypto::Encryption>,
     /// Volume membre d'un conteneur (APFS), ou entrée du conteneur lui-même.
@@ -807,7 +919,7 @@ impl Volume {
     /// Copie du volume avec un autre catalogue et un autre lecteur de contenu :
     /// tout le reste (source en lecture seule, espace libre, chiffrement…) est
     /// partagé. Sert à greffer des nœuds sans toucher au volume d'origine.
-    pub fn derive(&self, catalog: Catalog, external: Option<Box<dyn ExternalData>>) -> Volume {
+    pub fn derive(&self, catalog: Catalog, external: Option<Arc<dyn ExternalData>>) -> Volume {
         Volume {
             index: self.index,
             offset: self.offset,
@@ -827,6 +939,23 @@ impl Volume {
             unlock: self.unlock.clone(),
             params: self.params.clone(),
         }
+    }
+
+    /// Volume réduit aux fichiers `ids` : les mêmes octets, lus de la même
+    /// façon, sans le reste du catalogue. Le fichier `ids[i]` y porte le numéro
+    /// `i + 1`. Pour qui doit relire plus tard quelques fichiers sans retenir en
+    /// mémoire les millions d'éléments de leur volume.
+    pub fn reduced(&self, ids: &[u32]) -> Arc<Volume> {
+        let mut catalog = Catalog::new();
+        for &id in ids {
+            let mut n = self.node(id).clone();
+            (n.parent, n.extra) = (ROOT, None);
+            catalog.add(n);
+        }
+        catalog.finish();
+        let mut v = self.derive(catalog, self.external.clone());
+        (v.notes, v.params, v.free_runs) = (Vec::new(), Vec::new(), Arc::from(Vec::new()));
+        Arc::new(v)
     }
 
     /// « Partition 2 « Data » — NTFS » ; pour un dossier lu en mode logique,
@@ -872,7 +1001,13 @@ impl Volume {
                 }
             }
         }
-        let name = if !self.label.is_empty() || self.container.is_some() { &self.label } else { &self.part_name };
+        let name = if !self.label.is_empty() || self.container.is_some() {
+            &self.label
+        } else if self.part_name.is_empty() && crate::volume::is_space(&self.part_type) {
+            &self.part_type
+        } else {
+            &self.part_name
+        };
         if !name.is_empty() {
             s.push_str(&trf!(" « {name} »", " “{name}”"));
         }
@@ -922,33 +1057,6 @@ impl Volume {
         &self.catalog.nodes[id as usize]
     }
 
-    /// Octets du contenu dont on sait sans le lire qu'ils manquent : la part de
-    /// la taille déclarée que les extents ne couvrent pas (chaîne d'allocation
-    /// trop courte, fragments disparus), et les parties dont l'emplacement est
-    /// perdu. Une lecture peut en révéler d'autres (secteurs illisibles…).
-    pub fn known_missing(&self, id: u32) -> u64 {
-        let n = self.node(id);
-        let len = self.data_len(id);
-        let lost = match &n.data {
-            DataLoc::Runs(r) => {
-                let mut pos = 0u64;
-                let mut lost = 0u64;
-                for x in r.iter() {
-                    if pos >= len {
-                        break;
-                    }
-                    if x.is_lost() {
-                        lost += x.len.min(len - pos);
-                    }
-                    pos += x.len;
-                }
-                lost
-            }
-            _ => 0,
-        };
-        n.size.saturating_sub(len) + lost
-    }
-
     /// Octets de [`offset`, `offset + len`) du contenu de `id` dont on sait,
     /// sans le lire, qu'ils manquent ou seraient remplacés par des zéros :
     /// la part de la taille déclarée que rien ne décrit, les parties dont
@@ -967,7 +1075,10 @@ impl Volume {
         let within = if offset < avail {
             let want = avail - offset;
             match &n.data {
-                DataLoc::Runs(r) => runs_missing(self.source.as_ref(), r, offset, want),
+                DataLoc::Runs(r) => {
+                    let (runs, from) = from_offset(r, offset);
+                    runs_missing(self.source.as_ref(), runs, from, want)
+                }
                 DataLoc::External(key) => match &self.external {
                     Some(ext) => ext.missing(key, offset, want),
                     None => want,
@@ -983,7 +1094,8 @@ impl Volume {
     /// Intégrité du contenu de `id`, sans le lire (voir `Completeness`).
     pub fn completeness(&self, id: u32) -> Completeness {
         let n = self.node(id);
-        Completeness { missing: self.missing_range(id, 0, n.size), truncated: n.flags & crate::carve::F_CARVE_PARTIAL != 0 && n.status == Status::Carved }
+        let carved = |flag: u32| n.status == Status::Carved && n.flags & flag != 0;
+        Completeness { missing: self.missing_range(id, 0, n.size), truncated: carved(crate::carve::F_CARVE_PARTIAL), estimated: carved(crate::carve::F_CARVE_ESTIMATED) }
     }
 
     /// Nombre d'octets réellement lisibles pour ce nœud.
@@ -992,7 +1104,7 @@ impl Volume {
         match &n.data {
             DataLoc::None => 0,
             DataLoc::Inline(b) => n.size.min(b.len() as u64),
-            DataLoc::Runs(r) => n.size.min(runs_len(r)),
+            DataLoc::Runs(r) => n.size.min(total_len(r)),
             DataLoc::External(_) => n.size,
         }
     }
@@ -1021,7 +1133,10 @@ impl Volume {
                 buf.copy_from_slice(&b[offset as usize..offset as usize + want]);
                 Ok(want)
             }
-            DataLoc::Runs(r) => read_runs(self.source.as_ref(), r, offset, buf),
+            DataLoc::Runs(r) => {
+                let (runs, from) = from_offset(r, offset);
+                read_runs(self.source.as_ref(), runs, from, buf)
+            }
             DataLoc::External(key) => match &self.external {
                 Some(ext) => ext.read_at(key, offset, buf),
                 None => Ok(0),
@@ -1034,7 +1149,7 @@ impl Volume {
     /// contenu qui n'est pas décrit par des extents.
     pub fn alloc_len(&self, id: u32) -> u64 {
         match &self.node(id).data {
-            DataLoc::Runs(r) => runs_len(r).max(self.data_len(id)),
+            DataLoc::Runs(r) => total_len(r).max(self.data_len(id)),
             _ => self.data_len(id),
         }
     }
@@ -1047,13 +1162,13 @@ impl Volume {
         let DataLoc::Runs(runs) = &self.node(id).data else {
             return self.read_node(id, offset, buf);
         };
-        let len = runs_len(runs);
+        let len = total_len(runs);
         if offset >= len {
             return Ok(0);
         }
         let want = buf.len().min((len - offset) as usize);
-        let physical: Vec<Run> = runs.iter().map(|r| Run { sparse: r.sparse && !r.is_unwritten(), ..*r }).collect();
-        read_runs(self.source.as_ref(), &physical, offset, &mut buf[..want])
+        let (runs, from) = from_offset(runs, offset);
+        read_runs_as(self.source.as_ref(), runs, from, &mut buf[..want], true)
     }
     pub fn read_head(&self, id: u32, max: usize) -> io::Result<Vec<u8>> {
         let len = (self.data_len(id) as usize).min(max);
@@ -1109,8 +1224,8 @@ impl ImageSource for AllocatedSource {
         let n = crate::source::inside(self.len(), offset, len);
         let within = match &self.volume.node(self.id).data {
             DataLoc::Runs(runs) => {
-                let physical: Vec<Run> = runs.iter().map(|r| Run { sparse: r.sparse && !r.is_unwritten(), ..*r }).collect();
-                runs_missing(self.volume.source.as_ref(), &physical, offset, n)
+                let (runs, from) = from_offset(runs, offset);
+                runs_missing_as(self.volume.source.as_ref(), runs, from, n, true)
             }
             _ => self.volume.missing_range(self.id, offset, n),
         };
@@ -1205,6 +1320,64 @@ pub fn fmt_size(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lecture d'un fichier très fragmenté (P3 de la revue du 27 décembre) : la
+    /// recherche par dichotomie rend, à toute position, ce que rend le parcours
+    /// de la liste depuis son début : contenu, octets de remplacement, lacunes
+    /// connues, octets résiduels.
+    #[test]
+    fn extents_cherches_par_dichotomie() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut hasard = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let support: Vec<u8> = (0..200_000).map(|_| hasard(256) as u8).collect();
+        let src: Source = Arc::new(crate::source::MemSource(Arc::from(support)));
+        // Extents pleins, vides, creux, non écrits, perdus, et au-delà de la fin du support.
+        let runs: Vec<Run> = (0..700)
+            .map(|_| match hasard(10) {
+                0 => Run { offset: 0, len: hasard(900), sparse: true },
+                1 => Run { offset: 1 + hasard(190_000), len: hasard(900), sparse: true },
+                2 => Run { offset: LOST, len: hasard(900), sparse: true },
+                3 => Run { offset: 199_800, len: hasard(900), sparse: false },
+                4 => Run { offset: 5, len: 0, sparse: false },
+                _ => Run { offset: hasard(190_000), len: hasard(900), sparse: false },
+            })
+            .collect();
+        let physiques: Vec<Run> = runs.iter().map(|r| Run { sparse: r.sparse && !r.is_unwritten(), ..*r }).collect();
+        let total = runs_len(&runs);
+        let mut cat = Catalog::new();
+        let mut n = Node::dir(ROOT, "f", Status::Allocated);
+        (n.is_dir, n.size, n.data) = (false, total + 1000, DataLoc::Runs(runs.clone().into()));
+        let id = cat.add(n);
+        cat.finish();
+        let vol = Arc::new(Volume {
+            index: 0, offset: 0, len: src.len(), part_type: String::new(), part_name: String::new(), fs: FsKind::Ntfs, label: String::new(), cluster_size: 512, source: src.clone(), catalog: cat,
+            free_runs: Arc::from(vec![]), notes: Vec::new(), external: None, encryption: None, container: None, unlock: None, params: Vec::new(),
+        });
+        assert_eq!((vol.data_len(id), vol.alloc_len(id)), (total, total));
+        let alloues = AllocatedSource { volume: vol.clone(), id };
+        for i in 0..3000 {
+            let at = if i == 0 { 0 } else { hasard(total + 50) };
+            let want = 1 + hasard(5000) as usize;
+            let n = want.min(total.saturating_sub(at) as usize);
+            for (liste, residuel) in [(&runs, false), (&physiques, true)] {
+                let (mut a, mut b) = (vec![0xAAu8; want], vec![0xAAu8; want]);
+                let (lu, manque) = crate::source::count_filled(|| if residuel { vol.read_node_alloc(id, at, &mut a) } else { vol.read_node(id, at, &mut a) }.unwrap());
+                let (attendu, manque2) = crate::source::count_filled(|| read_runs(src.as_ref(), liste, at, &mut b[..n]).unwrap());
+                assert_eq!((lu, manque), (attendu, manque2), "{at} {want} {residuel}");
+                assert!(a == b, "{at} {want} {residuel}");
+            }
+            let (n, au_dela) = (n as u64, (at + want as u64).min(total + 1000).saturating_sub(at.max(total)));
+            assert_eq!(vol.missing_range(id, at, want as u64), runs_missing(src.as_ref(), &runs, at, n) + au_dela);
+            if at < total {
+                assert_eq!(alloues.missing(at, n), runs_missing(src.as_ref(), &physiques, at, n));
+            }
+        }
+    }
 
     #[test]
     fn boucles_et_parents_inexistants_rattaches_a_la_racine() {

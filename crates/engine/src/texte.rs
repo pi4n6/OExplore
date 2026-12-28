@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{Status, Volume};
+use crate::catalog::Volume;
 use crate::sig::{Category, Ident};
 
 /// Octets lus par tranche pour un texte brut ou des chaînes ; une tranche donne une partie.
@@ -142,18 +142,6 @@ pub trait Externe: Sync {
     fn extraire(&self, vol: &Arc<Volume>, id: u32, ident: &Ident, donnees: Option<&[u8]>, cancel: &AtomicBool, sortie: &mut dyn FnMut(String, String)) -> Result<(), String>;
 }
 
-/// Aucun extracteur externe.
-pub struct Aucun;
-
-impl Externe for Aucun {
-    fn prend(&self, _: &Arc<Volume>, _: u32, _: &Ident) -> Option<Result<Lecture, String>> {
-        None
-    }
-    fn extraire(&self, _: &Arc<Volume>, _: u32, _: &Ident, _: Option<&[u8]>, _: &AtomicBool, _: &mut dyn FnMut(String, String)) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 /// Issue de l'extraction d'un fichier.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Issue {
@@ -178,13 +166,16 @@ enum Route {
 }
 
 impl Route {
-    /// Marque mêlée à l'empreinte : un même contenu lu autrement n'est pas un doublon.
+    /// Marque mêlée à l'empreinte : un même contenu lu autrement n'est pas un
+    /// doublon. Elle change quand le décodage change (« 2 » : octets étrangers à
+    /// l'UTF-8 décodés un à un) : une nouvelle indexation relit alors ce qu'une
+    /// version antérieure avait lu.
     fn marque(self) -> &'static [u8] {
         match self {
             Route::Externe(_) => b"externe",
             Route::Bureautique => b"bureautique",
-            Route::Html => b"html",
-            Route::Texte => b"texte",
+            Route::Html => b"html2",
+            Route::Texte => b"texte2",
             Route::Sqlite => b"sqlite",
             Route::Chaines => b"chaines",
         }
@@ -194,7 +185,7 @@ impl Route {
 /// Espace non alloué d'un volume, exposé comme un fichier.
 pub fn est_non_alloue(vol: &Volume, id: u32) -> bool {
     let n = vol.node(id);
-    n.status == Status::Virtual && n.name == crate::UNALLOCATED_NAME
+    n.is_raw_area() && n.name == crate::UNALLOCATED_NAME
 }
 
 /// Le début ressemble-t-il à du texte (UTF-8 ou Windows-1252 sans
@@ -431,37 +422,52 @@ fn codage(head: &[u8]) -> (Codage, usize) {
     }
 }
 
-/// Décode `b` : UTF-8, sinon Windows-1252 (la page de code des textes
-/// d'Europe occidentale sous Windows). `reste` reçoit une fin de caractère
-/// UTF-8 coupée, à reprendre avec la suite.
+/// Décode `b` séquence par séquence : UTF-8 là où il est valide, Windows-1252
+/// (la page de code des textes d'Europe occidentale sous Windows) pour les
+/// octets qui ne le sont pas. Un octet étranger au milieu d'un texte (journal où
+/// plusieurs programmes écrivent, texte abîmé) ne change ainsi que lui-même,
+/// comme dans `chaines`. `reste` reçoit une fin de caractère UTF-8 coupée, à
+/// reprendre avec la suite.
 fn huit_bits(b: &[u8], reste: &mut Vec<u8>, dernier: bool) -> String {
-    match std::str::from_utf8(b) {
-        Ok(s) => s.to_string(),
+    let mut out = String::with_capacity(b.len());
+    let mut morceaux = b.utf8_chunks().peekable();
+    while let Some(m) = morceaux.next() {
+        out.push_str(m.valid());
+        let faux = m.invalid();
         // Caractère coupé en fin de tampon : la suite le complétera.
-        Err(e) if e.error_len().is_none() && !dernier => {
-            let (ok, fin) = b.split_at(e.valid_up_to());
-            reste.extend_from_slice(fin);
-            String::from_utf8_lossy(ok).into_owned()
+        let coupe = !dernier && morceaux.peek().is_none() && std::str::from_utf8(faux).is_err_and(|e| e.error_len().is_none());
+        if coupe {
+            reste.extend_from_slice(faux);
+        } else if !faux.is_empty() {
+            out.push_str(&crate::office::cp1252(faux));
         }
-        Err(_) => crate::office::cp1252(b),
     }
+    out
 }
 
-fn seize_bits(b: &[u8], be: bool, reste: &mut Vec<u8>) -> String {
-    let n = b.len() / 2 * 2;
-    reste.extend_from_slice(&b[n..]);
-    let units: Vec<u16> = b[..n].chunks_exact(2).map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
+/// Décode de l'UTF-16. `reste` reçoit un octet seul en fin de tampon, ou la
+/// première moitié d'un caractère de deux unités, à reprendre avec la suite.
+fn seize_bits(b: &[u8], be: bool, reste: &mut Vec<u8>, dernier: bool) -> String {
+    let unite = |c: &[u8]| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) };
+    let mut n = b.len() / 2 * 2;
+    if !dernier && n >= 2 && (0xD800..0xDC00).contains(&unite(&b[n - 2..n])) {
+        n -= 2;
+    }
+    if !dernier {
+        reste.extend_from_slice(&b[n..]);
+    }
+    let units: Vec<u16> = b[..n].chunks_exact(2).map(unite).collect();
     String::from_utf16_lossy(&units)
 }
 
-/// Texte d'octets en mémoire : marque d'ordre, UTF-16, UTF-8, sinon Windows-1252.
+/// Texte d'octets en mémoire : marque d'ordre, UTF-16, UTF-8, et Windows-1252 pour ce qui n'en est pas.
 pub fn decoder(b: &[u8]) -> String {
     let (c, bom) = codage(&b[..b.len().min(4096)]);
     let mut reste = Vec::new();
     match c {
         Codage::Huit => huit_bits(&b[bom..], &mut reste, true),
-        Codage::Utf16le => seize_bits(&b[bom..], false, &mut reste),
-        Codage::Utf16be => seize_bits(&b[bom..], true, &mut reste),
+        Codage::Utf16le => seize_bits(&b[bom..], false, &mut reste, true),
+        Codage::Utf16be => seize_bits(&b[bom..], true, &mut reste, true),
     }
 }
 
@@ -506,8 +512,8 @@ fn texte_au_fil(vol: &Volume, id: u32, cancel: &AtomicBool, sortie: &mut dyn FnM
         let dernier = pos >= len;
         texte.push_str(&match c {
             Codage::Huit => huit_bits(&bloc, &mut reste, dernier),
-            Codage::Utf16le => seize_bits(&bloc, false, &mut reste),
-            Codage::Utf16be => seize_bits(&bloc, true, &mut reste),
+            Codage::Utf16le => seize_bits(&bloc, false, &mut reste, dernier),
+            Codage::Utf16be => seize_bits(&bloc, true, &mut reste, dernier),
         });
         if dernier {
             break;
@@ -787,6 +793,39 @@ mod tests {
         assert_eq!(decoder(&utf16), "Bonjour été");
         let sans_bom: Vec<u8> = "Bonjour tout le monde".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         assert_eq!(decoder(&sans_bom), "Bonjour tout le monde");
+    }
+
+    /// Point 8 de la revue du 27 décembre : un octet qui n'est pas de l'UTF-8 ne
+    /// change plus que lui-même. Avant, toute la tranche (jusqu'à 16 Mio) passait
+    /// en Windows-1252, et « été » n'y était plus trouvé.
+    #[test]
+    fn un_octet_etranger_ne_change_que_lui_meme() {
+        let mut b = "élève, forêt, ".as_bytes().to_vec();
+        b.push(0xE9);
+        b.extend_from_slice(" — reçu à Noël, 5 €, 🙂".as_bytes());
+        assert_eq!(decoder(&b), "élève, forêt, é — reçu à Noël, 5 €, 🙂");
+        // Séquence commencée et jamais finie, au milieu puis à la toute fin.
+        assert_eq!(decoder(b"a\xE2\x82 \xC3\xA9t\xC3"), "aâ‚ étÃ");
+        // Un caractère coupé entre deux tranches, où que tombe la coupe.
+        for texte in ["été 🙂 €", "\u{1F600}"] {
+            for coupe in 0..=texte.len() {
+                let mut reste = Vec::new();
+                let mut lu = huit_bits(&texte.as_bytes()[..coupe], &mut reste, false);
+                let mut suite = std::mem::take(&mut reste);
+                suite.extend_from_slice(&texte.as_bytes()[coupe..]);
+                lu.push_str(&huit_bits(&suite, &mut reste, true));
+                assert_eq!((lu.as_str(), reste.len()), (texte, 0), "{coupe}");
+            }
+            let seize: Vec<u8> = texte.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+            for coupe in 0..=seize.len() {
+                let mut reste = Vec::new();
+                let mut lu = seize_bits(&seize[..coupe], true, &mut reste, false);
+                let mut suite = std::mem::take(&mut reste);
+                suite.extend_from_slice(&seize[coupe..]);
+                lu.push_str(&seize_bits(&suite, true, &mut reste, true));
+                assert_eq!((lu.as_str(), reste.len()), (texte, 0), "{coupe}");
+            }
+        }
     }
 
     #[test]

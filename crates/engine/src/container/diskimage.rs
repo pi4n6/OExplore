@@ -254,7 +254,7 @@ fn sibling(vol: &Arc<Volume>, id: u32, name: &str) -> anyhow::Result<Source> {
         })
     };
     let k = find(true).or_else(|| find(false)).ok_or_else(|| trm!(anyhow::anyhow!("fichier « {base} » absent : le descripteur désigne un extent qui doit être rangé dans le même dossier", "file “{base}” missing: the descriptor designates an extent that must be stored in the same folder")))?;
-    Ok(Arc::new(NodeSource { volume: vol.clone(), id: k }))
+    Ok(Arc::new(NodeSource { volume: vol.reduced(&[k]), id: 1 }))
 }
 
 /// Vrai pour une note de volume qui signale une lecture manquée ou un volume fermé, pas un simple renseignement.
@@ -285,14 +285,17 @@ fn is_trouble(note: &str) -> bool {
 
 /// Inventorie l'image disque `id` du volume `vol`.
 pub fn listing(vol: &Arc<Volume>, id: u32, format: Format, cancel: &AtomicBool) -> Result<Listing, String> {
+    // L'image ouverte garde sa source tant qu'on lit ses fichiers : elle ne
+    // retient que le ou les fichiers qui la portent, pas tout leur volume.
     // Un disque brut découpé est lu bout à bout ; son trou éventuel est signalé comme une anomalie.
     let mut series_notes = Vec::new();
     let host: Source = match (format, raw_series(vol, id)) {
         (Format::RawDisk, Some((ids, warnings))) => {
             series_notes = warnings;
-            Arc::new(Series::new(vol.clone(), &ids))
+            let seuls = vol.reduced(&ids);
+            Arc::new(Series::new(seuls, &(1..=ids.len() as u32).collect::<Vec<u32>>()))
         }
-        _ => Arc::new(NodeSource { volume: vol.clone(), id }),
+        _ => Arc::new(NodeSource { volume: vol.reduced(&[id]), id: 1 }),
     };
     let mut notes = Vec::new();
     // Format de disque virtuel pour `vdisk`, mode de lecture de la preuve et nom du type d'objet.

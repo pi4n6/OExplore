@@ -4,9 +4,6 @@
 
 use super::{Category, FileType, Os, TYPES};
 
-pub const CATALOGUE_START: &str = "<!-- catalogue : début (tiré de la table des signatures ; ne pas modifier à la main) -->";
-pub const CATALOGUE_END: &str = "<!-- catalogue : fin -->";
-
 /// Octets d'une signature : les suites d'au moins trois caractères imprimables
 /// entre guillemets, le reste en hexadécimal (`89 "PNG" 0D 0A 1A 0A`).
 fn bytes(b: &[u8]) -> String {
@@ -132,9 +129,18 @@ pub fn catalogue_markdown() -> String {
     // Ce que le carving sait valider, donc retrouver dans l'espace libre (voir `carve::supported`).
     let carved = crate::carve::supported();
     out.push_str(&format!("### Retrouvés par carving ({} formats)\n\n", carved.len()));
-    out.push_str("Chacun a un valideur qui relit sa structure jusqu'à sa fin ; voir `crates/engine/src/carve`.\n\n");
+    out.push_str("Tous les formats que leur contenu distingue, variantes comprises. Chaque format commun a un valideur qui relit sa structure jusqu'à sa fin ; ceux qui n'écrivent nulle part leur longueur sont rendus « fin estimée ». Voir `crates/engine/src/carve`.\n\n");
     for cat in Category::ALL {
         let names: Vec<String> = carved.iter().filter(|t| t.category == cat).map(|t| format!("`{}`", t.name)).collect();
+        if !names.is_empty() {
+            out.push_str(&format!("- {} : {}\n", cat.label(), names.join(", ")));
+        }
+    }
+    let not = crate::carve::unsupported();
+    out.push_str(&format!("\n### Reconnus, mais introuvables par carving ({} formats)\n\n", not.len()));
+    out.push_str("Leur nom ou leur emplacement seul les fait reconnaître : rien ne les distingue dans l'espace libre. Entre parenthèses, le format sous lequel leur contenu ressort.\n\n");
+    for cat in Category::ALL {
+        let names: Vec<String> = not.iter().filter(|(t, _)| t.category == cat).map(|(t, p)| format!("`{}`{}", t.name, p.map_or(String::new(), |p| format!(" ({})", p.name)))).collect();
         if !names.is_empty() {
             out.push_str(&format!("- {} : {}\n", cat.label(), names.join(", ")));
         }

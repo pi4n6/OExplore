@@ -83,8 +83,13 @@ pub fn parse_hashes(text: &str) -> HashSet<String> {
 
 impl HashSets {
     /// Liste où figure l'une des empreintes du fichier ; une liste « à
-    /// signaler » l'emporte sur une liste de fichiers connus.
+    /// signaler » l'emporte sur une liste de fichiers connus. Une empreinte
+    /// incomplète (octets non lus, remplacés par des zéros) n'est pas celle du
+    /// fichier : elle ne se compare à aucune liste.
     pub fn lookup(&self, h: &Hashes) -> Option<(ListKind, &str)> {
+        if !h.complete() {
+            return None;
+        }
         let hit = |l: &&HashList| l.hashes.contains(&h.md5) || l.hashes.contains(&h.sha1) || l.hashes.contains(&h.sha256);
         self.lists.iter().filter(|l| l.kind == ListKind::Flagged).find(hit).or_else(|| self.lists.iter().find(hit)).map(|l| (l.kind, l.name.as_str()))
     }
@@ -92,6 +97,15 @@ impl HashSets {
     pub fn is_empty(&self) -> bool {
         self.lists.is_empty()
     }
+}
+
+/// Ce qui dit que deux fichiers ont le même contenu : leur SHA-256 (un MD5 se
+/// contrefait : deux contenus différents peuvent porter le même), ou le MD5
+/// d'une ancienne affaire qui n'a que lui. `None` : empreinte incomplète, qui ne
+/// prouve rien (deux fichiers illisibles de même taille auraient la même).
+pub fn cle_de_contenu(h: &Hashes) -> Option<&str> {
+    let cle = if h.sha256.is_empty() { &h.md5 } else { &h.sha256 };
+    (h.complete() && !cle.is_empty()).then_some(cle.as_str())
 }
 
 // ------------------------------------------------- ancien dossier d'examen
@@ -157,5 +171,19 @@ mod tests {
         };
         let f = Hashes { md5: "1d6ebb5a789abd108ff578263e1f40f3".into(), ..Default::default() };
         assert_eq!(sets.lookup(&f), Some((ListKind::Flagged, "Recherchés")));
+        // Point 15 de la revue du 27 décembre : une empreinte incomplète ne se compare à rien.
+        assert_eq!(sets.lookup(&Hashes { missing: 512, ..f }), None);
+    }
+
+    /// Même point : deux fichiers sont des doublons par leur SHA-256, pas par un
+    /// MD5 qui se contrefait, et jamais sur des empreintes incomplètes.
+    #[test]
+    fn contenu_identique_au_sha256() {
+        let h = |md5: &str, sha256: &str, missing| Hashes { md5: md5.into(), sha1: String::new(), sha256: sha256.into(), missing };
+        assert_ne!(cle_de_contenu(&h("m", "a", 0)), cle_de_contenu(&h("m", "b", 0)));
+        assert_eq!(cle_de_contenu(&h("m", "a", 0)), Some("a"));
+        assert_eq!(cle_de_contenu(&h("m", "", 0)), Some("m"), "ancienne affaire, MD5 seul");
+        assert_eq!(cle_de_contenu(&h("m", "a", 1)), None);
+        assert_eq!(cle_de_contenu(&h("", "", 0)), None);
     }
 }

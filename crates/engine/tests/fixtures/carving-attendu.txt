@@ -1,0 +1,285 @@
+# Ce que le carving doit rendre pour chaque fichier de `carving.tar.gz` (voir
+# `carving_formats.rs`) : fichier, fin du nom donné, fiabilité, écart entre la
+# longueur rendue et la vraie, type identifié. Écarts attendus :
+# - film.rm : ffmpeg écrit, dans l'en-tête des données, dix octets de trop ;
+# - luks.img : rien ne marque la fin d'un volume chiffré, il va jusqu'au bout de
+#   la zone (24 octets du dernier secteur, puis 128 secteurs vides) ;
+# - nu.m2v : le dernier octet du flux est un zéro, comme la zone qui le suit ;
+# - vcd.mpg : idem, vingt zéros de bourrage à la fin du dernier secteur.
+$I1	.recycle	probable	0	Corbeille : fichier $I
+$I2	.recycle	probable	0	Corbeille : fichier $I
+001.part.met	.met	probable	0	eMule : téléchargement en cours (.part.met)
+A.class	.class	probable	0	Classe Java
+INFO2	_INFO2	probable	0	Corbeille Windows XP (INFO2)
+Manifest.mbdb	.mbdb	probable	0	Inventaire de sauvegarde iOS (Manifest.mbdb)
+RecentFileCache.bcf	.bcf	probable	0	Cache de compatibilité (RecentFileCache.bcf)
+StoredSearches.met	.met	probable	0	eMule : recherches enregistrées (StoredSearches.met)
+a.7z	.7z	probable	0	7-Zip
+a.Ex01	.ex01	estimée	0	Image disque EnCase (E01, Ex01)
+a.L01	.l01	probable	0	Image logique EnCase (L01, Lx01)
+a.Z	.z	estimée	0	compress (.Z)
+a.a	.a	probable	0	Archive ar (paquet Debian)
+a.aar	.aar	probable	0	Apple Archive (AAR)
+a.ace	.ace	probable	0	ACE
+a.ad1	.ad1	estimée	0	Image FTK (AD1)
+a.afd	.afd	probable	0	Image AFF (ancien format)
+a.age	.age	estimée	0	Fichier age
+a.amr	.amr	probable	0	AMR
+a.ape	.ape	probable	0	Monkey's Audio (APE)
+a.arj	.arj	probable	0	ARJ
+a.art	.art	estimée	0	Image ART Android
+a.bz2	.bz2	probable	0	bzip2
+a.cab	.cab	probable	0	Cabinet
+a.chm	.chm	probable	0	Aide HTML compilée (CHM)
+a.cramfs	.img	fiable	0	Système de fichiers cramfs
+a.dav	.dav	probable	0	Vidéosurveillance Dahua (DAV)
+a.deb	.deb	probable	0	Archive ar (paquet Debian)
+a.dex	.dex	fiable	0	Dalvik (DEX)
+a.dtb	.dtb	probable	0	Arborescence de périphériques (DTB)
+a.dwg	.dwg	probable	0	Dessin AutoCAD (DWG)
+a.emlx	.emlx	probable	0	Message Apple Mail (EMLX)
+a.enc	.enc	estimée	0	OpenSSL (chiffré)
+a.erofs	.img	probable	0	Volume EROFS
+a.hdd	.hdd	probable	0	Disque virtuel Parallels (HDD)
+a.hlp	.hlp	probable	0	Aide Windows (HLP)
+a.im4p	.im4p	probable	0	Micrologiciel Apple (IMG4, IM4P)
+a.iso	.iso	probable	0	Image ISO 9660
+a.jceks	.jceks	probable	0	Magasin de clés Java (JKS, JCEKS)
+a.jks	.jks	probable	0	Magasin de clés Java (JKS, JCEKS)
+a.jsonlz4	.jsonlz4	probable	0	LZ4 Mozilla (jsonlz4)
+a.kdb	.kdb	estimée	0	KeePass 1 (KDB)
+a.kdbx	.kdbx	probable	0	KeePass (KDBX)
+a.lime	.lime	probable	0	Mémoire vive LiME
+a.lz	.lz	probable	0	lzip
+a.lz4	.lz4	probable	0	LZ4
+a.lzfse	.lzfse	probable	0	LZFSE (Apple)
+a.lzh	.lzh	probable	0	LHA (LZH)
+a.lzma	.lzma	probable	0	LZMA
+a.mbox	.mbox	estimée	0	Boîte mbox
+a.mobi	.mobi	probable	0	Livre Mobipocket (MOBI, AZW)
+a.odex	.odex	probable	0	Dalvik optimisé (ODEX)
+a.p12	.pfx	probable	0	Magasin de clés PKCS#12 (PFX)
+a.p7s	.p7b	probable	0	Signature PKCS#7 (catalogue, Authenticode)
+a.pcap	.pcap	probable	0	Capture réseau (PCAP)
+a.pcapng	.pcapng	probable	0	Capture réseau (PCAPNG)
+a.psafe3	.psafe3	probable	0	Password Safe (PSAFE3)
+a.qcow2	.qcow2	probable	0	Disque virtuel QCOW
+a.qcp	.qcp	probable	0	Voix Qualcomm (QCP)
+a.raf	.raf	probable	0	Fujifilm RAW (RAF)
+a.rar	.rar	probable	0	RAR
+a.realm	.realm	probable	0	Base Realm
+a.riff	.bin	probable	0	Conteneur RIFF
+a.rmi	.rmi	probable	0	MIDI (RIFF)
+a.sd	.sd	estimée	0	Shareaza : téléchargement en cours (.sd)
+a.sfs	.squashfs	probable	0	Système de fichiers SquashFS
+a.shm	.shm	probable	0	Index WAL SQLite (-shm)
+a.silk	.silk	probable	0	Audio SILK
+a.simg	.simg	probable	0	Image clairsemée Android (sparse)
+a.sparseimage	.sparseimage	probable	0	Image disque Apple clairsemée (sparseimage)
+a.sqlite	.sqlite	probable	0	SQLite
+a.sz	.sz	probable	0	Snappy (flux encadré)
+a.tar	.tar	probable	0	TAR
+a.tgz	.gz	fiable	0	gzip
+a.tracev3	.tracev3	probable	0	Journal unifié Apple (tracev3)
+a.tx_	.bin	probable	0	Compression MS-DOS (SZDD)
+a.ubifs	.ubi	probable	0	Système de fichiers UBIFS
+a.udf	.udf	probable	0	Image UDF
+a.url	.url	estimée	0	Texte
+a.vdex	.vdex	probable	0	Dalvik vérifié (VDEX)
+a.vdi	.vdi	probable	0	Disque virtuel VDI
+a.vhd	.vhd	probable	0	Disque virtuel VHD
+a.vhdx	.vhdx	probable	0	Disque virtuel VHDX
+a.vmdk	.vmdk	probable	0	Disque virtuel VMDK
+a.vmss	.vmsn	estimée	0	État de machine virtuelle VMware
+a.wal	.wal	fiable	0	Journal WAL SQLite (-wal)
+a.wasm	.wasm	probable	0	WebAssembly
+a.wim	.wim	probable	0	Image Windows (WIM, ESD)
+a.wpd	.wpd	estimée	0	WordPerfect
+a.xar	.xar	probable	0	Archive XAR (paquet macOS)
+a.xz	.xz	probable	0	XZ
+a.zip	.zip	fiable	0	ZIP
+a.zst	.zst	probable	0	Zstandard
+a2.crx	.crx	fiable	0	Extension Chrome (CRX)
+a3.crx	.crx	fiable	0	Extension Chrome (CRX)
+abx.xml	.xml	probable	0	XML binaire Android (ABX)
+adpcm.wav	.wav	probable	0	WAV
+apercu.eps	.eps	probable	0	PostScript encapsulé (EPS binaire)
+apm.img	.img	probable	0	Carte de partitions Apple (APM)
+ascii.ppm	.ppm	probable	0	Netpbm (PBM, PGM, PPM)
+attente.ani	.ani	probable	0	Curseur animé Windows
+b.E01	.e01	probable	0	Image disque EnCase (E01, Ex01)
+b.amr	.amr	probable	0	AMR
+b.dwg	.dwg	probable	0	Dessin AutoCAD (DWG)
+b.lz4	.lz4	probable	0	LZ4
+b.lzfse	.lzfse	probable	0	LZFSE (Apple)
+b.silk	.silk	probable	0	Audio SILK
+b.zst	.zst	probable	0	Zstandard
+b64.enc	.enc	probable	0	OpenSSL (chiffré)
+big.tif	.tif	probable	0	BigTIFF
+biome	.segb	probable	0	Flux Biome (SEGB)
+bitlocker.img	.img	probable	0	Volume BitLocker
+blob.dpapi	.dpapi	probable	0	Objet chiffré DPAPI (Windows)
+blocs.bz2	.bz2	probable	0	bzip2
+blocs.xz	.xz	probable	0	XZ
+boot0.img	.img	probable	0	Image d'amorçage Android (boot.img)
+boot1.img	.img	probable	0	Image d'amorçage Android (boot.img)
+boot2.img	.img	probable	0	Image d'amorçage Android (boot.img)
+boot3.img	.img	probable	0	Image d'amorçage Android (boot.img)
+boot4.img	.img	probable	0	Image d'amorçage Android (boot.img)
+btree.bdb	.bdb	probable	0	Base Berkeley DB
+btrfs.img	.img	probable	0	Volume Btrfs
+c.qcow2	.qcow2	probable	0	Disque virtuel QCOW
+cache.bmc.bin	.bmc	probable	0	Cache bitmap RDP
+cancelled.met	.met	probable	0	eMule : téléchargements annulés (cancelled.met)
+cdxa.dat	.bin	probable	0	Vidéo CD (RIFF CDXA)
+cert.der	.cer	probable	0	Certificat X.509 (DER)
+cert.pem	.crt	probable	0	Certificat X.509 (PEM)
+cle.asc	.asc	probable	0	Clé ou signature PGP (armure ASCII)
+cle.gpg	.gpg	probable	0	Clé OpenPGP binaire (trousseau)
+cle.pem	.key	probable	0	Clé privée (PEM)
+clients.met	.met	probable	0	eMule : crédits des clients (clients.met)
+curseur.xcur	.xcur	probable	0	Curseur X11 (Xcursor)
+downloads.dat	_downloads.dat	estimée	0	LimeWire / FrostWire : téléchargements (downloads.dat)
+dsc1	.dsc	probable	0	Cache de chaînes du journal unifié (dsc)
+dsc2	.dsc	probable	0	Cache de chaînes du journal unifié (dsc)
+dtbo.img	.img	probable	0	Arborescence de périphériques Android (dtbo)
+dxt5.dds	.dds	probable	0	DirectDraw Surface (DDS)
+dyld	.dyld	probable	0	Cache partagé dyld (Apple)
+emfriends.met	.met	probable	0	eMule : amis (emfriends.met)
+enc.dmg	.dmg	probable	0	Image disque Apple chiffrée
+exfat.img	.img	probable	0	Volume exFAT
+ext4.img	.img	probable	0	Volume ext2/3/4
+f2fs.img	.img	probable	0	Volume F2FS
+fat.img	.img	probable	0	Volume FAT
+film.3gp	.3gp	probable	0	3GP
+film.avi	.avi	probable	0	AVI
+film.dv	.dv	probable	0	Vidéo DV
+film.flv	.flv	probable	0	Flash Video
+film.m2ts	.m2ts	probable	0	MPEG-TS
+film.mkv	.mkv	probable	0	Matroska / WebM
+film.mov	.mov	probable	0	QuickTime
+film.mp4	.mp4	probable	0	MP4
+film.mpg	.mpg	probable	0	MPEG
+film.mxf	.mxf	probable	0	MXF
+film.ogv	.ogv	fiable	0	Vidéo Ogg (Theora)
+film.rm	.rm	probable	10	RealMedia
+film.swf	.swf	probable	0	Animation Flash (SWF)
+film.ts	.ts	probable	0	MPEG-TS
+film.vob	.mpg	probable	0	MPEG
+film.webm	.webm	probable	0	Matroska / WebM
+film.wmv	.wmv	probable	0	Windows Media
+fixe.vhd	.vhd	probable	0	Disque virtuel VHD
+fleche.cur	.cur	probable	0	Curseur Windows
+fragments.mp4	.mp4	probable	0	MP4
+gpt.img	.img	probable	0	Disque partitionné (GPT)
+hash.bdb	.bdb	probable	0	Base Berkeley DB
+hfs.img	.img	probable	0	Volume HFS+
+hiber	.sys	estimée	0	Fichier d'hibernation Windows
+id.pub	.pub	probable	0	Clé publique SSH
+image.avif	.avif	probable	0	HEIF / AVIF
+image.bmp	.bmp	probable	0	BMP
+image.dds	.dds	probable	0	DirectDraw Surface (DDS)
+image.djvu	.djvu	probable	0	DjVu
+image.emf	.emf	probable	0	Métafichier amélioré (EMF)
+image.eps	.eps	probable	0	PostScript
+image.gif	.gif	probable	0	GIF
+image.icns	.icns	probable	0	Icônes Apple (ICNS)
+image.j2k	.j2k	probable	0	JPEG 2000
+image.jp2	.jp2	probable	0	JPEG 2000
+image.jpg	.jpg	probable	0	JPEG
+image.jxl	.jxl	probable	0	JPEG XL
+image.jxr	.jxr	probable	0	JPEG XR (HD Photo)
+image.pam	.pam	probable	0	Netpbm (PBM, PGM, PPM)
+image.pbm	.pbm	probable	0	Netpbm (PBM, PGM, PPM)
+image.pgm	.pgm	probable	0	Netpbm (PBM, PGM, PPM)
+image.png	.png	fiable	0	PNG
+image.ppm	.ppm	probable	0	Netpbm (PBM, PGM, PPM)
+image.ps	.ps	probable	0	PostScript
+image.psb	.psb	probable	0	Photoshop
+image.psd	.psd	probable	0	Photoshop
+image.qoi	.qoi	probable	0	QOI
+image.svg	.svg	probable	0	SVG
+image.tiff	.tif	probable	0	TIFF
+image.webp	.webp	probable	0	WebP
+image.xcf	.xcf	estimée	0	Image GIMP (XCF)
+is.cab	.cab	estimée	0	Cabinet InstallShield
+journal2	.journal	probable	0	Journal d'annulation SQLite (-journal)
+known.met	.met	probable	0	eMule : fichiers connus (known.met)
+known2_64.met	.met	probable	0	eMule : empreintes AICH (known2_64.met)
+luks.img	.luks	estimée	65592	Volume LUKS
+macho	.macho	probable	0	Exécutable Mach-O
+masterkey	.masterkey	probable	0	Clé maîtresse DPAPI (Windows)
+mbr.img	.img	probable	0	Disque partitionné (MBR)
+md.img	.img	probable	0	Membre de grappe RAID Linux (md)
+memory.dmp	.dmp	probable	0	Vidage mémoire Windows (complet ou noyau)
+msg.asc	.pgp	probable	0	Message PGP
+multi.ico	.ico	probable	0	Icône
+ne.exe	.exe	probable	0	Exécutable MS-DOS ou Windows 16 bits (MZ)
+newc.cpio	.cpio	probable	0	Archive cpio
+nodes.dat	_nodes.dat	probable	0	Kademlia : contacts (nodes.dat)
+none.exr	.exr	probable	0	OpenEXR
+note.txt	.txt	estimée	0	Texte
+ntfs.img	.img	probable	0	Volume NTFS
+nu.h264	.h264	estimée	0	Flux vidéo H.264 brut
+nu.h265	.h265	estimée	0	Flux vidéo H.265 brut
+nu.ivf	.ivf	probable	0	Vidéo IVF
+nu.m2v	.m2v	estimée	-1	MPEG
+nu.m4v	.m4v	estimée	0	Flux vidéo MPEG-4 Part 2 brut
+nu.mp3	.mp3	probable	0	MP3
+nu.wim	.wim	probable	0	Image Windows (WIM, ESD)
+nue.ab	.ab	probable	0	Sauvegarde Android (adb backup)
+odc.cpio	.cpio	probable	0	Archive cpio
+pax.tar	.tar	probable	0	TAR
+payload.bin	.img	probable	0	Mise à jour Android (payload.bin)
+places.sqlite	.sqlite	probable	0	Historique et favoris Firefox
+plan.wmf	.wmf	probable	0	Métafichier Windows (WMF)
+preferences.dat	_preferences.dat	probable	0	eMule : identifiant de l'utilisateur (preferences.dat)
+pubring.kbx	.kbx	probable	0	Trousseau GnuPG (keybox)
+qmgr0.dat	.bin	estimée	0	File d'attente BITS
+refs.img	.img	probable	0	Volume ReFS
+resources.arsc	.arsc	probable	0	Ressources Android (resources.arsc)
+rle.exr	.exr	probable	0	OpenEXR
+rle.psd	.psd	probable	0	Photoshop
+sauvegarde.ab	.ab	probable	0	Sauvegarde Android (adb backup)
+server.met	.met	probable	0	eMule : serveurs (server.met)
+snss	.snss	probable	0	Session Chromium (onglets)
+son.aac	.aac	probable	0	AAC
+son.aiff	.aif	probable	0	AIFF
+son.au	.au	probable	0	Audio Sun (AU)
+son.caf	.caf	probable	0	Core Audio (CAF)
+son.flac	.flac	fiable	0	FLAC
+son.m4a	.m4a	probable	0	M4A
+son.mid	.mid	probable	0	MIDI
+son.mp3	.mp3	probable	0	MP3
+son.ogg	.ogg	fiable	0	Ogg
+son.opus	.opus	fiable	0	Ogg
+son.spx	.spx	fiable	0	Ogg
+son.wav	.wav	probable	0	WAV
+son.wma	.wma	probable	0	Windows Media
+son.wv	.wv	probable	0	WavPack
+super.img	.img	probable	0	Partition dynamique Android (super.img)
+swap.img	.swap	probable	0	Espace d'échange Linux (swap)
+sym.gpg	.gpg	probable	0	Message OpenPGP binaire
+thumbcache_96.db	.db	probable	0	Cache de miniatures Windows
+torrents.state	_torrents.state	probable	0	État Deluge (torrents.state)
+torrents0.state	_torrents.state	probable	0	État Deluge (torrents.state)
+universel	.bin	probable	0	Exécutable Mach-O universel
+usnjrnl	_UsnJrnl	probable	0	Journal des modifications ($UsnJrnl)
+uuidtext	.uuidtext	probable	0	Chaînes du journal unifié (uuidtext)
+v7.tar	.tar	probable	0	TAR (ancien format)
+vbmeta.img	.img	probable	0	Métadonnées de vérification Android (vbmeta)
+vcd.mpg	.mpg	probable	-20	MPEG
+vendor3.img	.img	probable	0	Image d'amorçage Android (boot.img)
+vendor4.img	.img	probable	0	Image d'amorçage Android (boot.img)
+vmlinuz-x	.bzimage	probable	0	Noyau Linux (bzImage)
+vss	.img	probable	0	Cliché instantané de volume (VSS)
+wtmp	_wtmp	probable	0	Journal de connexions (utmp, wtmp, btmp)
+x.emulecollection	.emulecollection	probable	0	Collection eMule (.emulecollection)
+xfs.img	.img	probable	0	Volume XFS
+z.cab	.cab	probable	0	Cabinet
+z.ods	.ods	fiable	0	OpenDocument
+z.odt	.odt	fiable	0	OpenDocument
+z.pdf	.pdf	probable	0	PDF
+z.xls	.xls	probable	0	Excel 97-2003
+z.xlsx	.xlsx	fiable	0	Excel (XLSX)
+zip16.exr	.exr	probable	0	OpenEXR

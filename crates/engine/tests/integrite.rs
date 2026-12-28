@@ -135,14 +135,12 @@ fn chaine_plus_courte_que_la_taille() {
     let vol = scan_fat(fat32());
     let id = find(&vol, "BIG.TXT").unwrap();
     assert_eq!((vol.node(id).size, vol.data_len(id)), (1500, 512));
-    assert_eq!(vol.known_missing(id), 988);
     assert_eq!(vol.completeness(id).missing, 988);
     assert_eq!(hash_of(&vol, id).missing, 988);
     let out = dir("chaine").join("BIG.TXT");
     assert_eq!(hash::export_node(&vol, id, &out).unwrap().missing, 988);
     // Fichier intact à côté : rien ne manque.
     let ok = find(&vol, "HELLO.TXT").unwrap();
-    assert_eq!(vol.known_missing(ok), 0);
     assert!(vol.completeness(ok).is_complete());
     assert!(hash_of(&vol, ok).complete());
 }
@@ -159,7 +157,6 @@ fn ext2_indirection_perdue() {
     let vol = ev.volumes.iter().find(|v| find(v, "f").is_some()).expect("volume ext2");
     let id = find(vol, "f").unwrap();
     // 12 blocs directs lisibles, 188 perdus avec le bloc d'indirection.
-    assert_eq!(vol.known_missing(id), 188 * 1024);
     assert_eq!(vol.completeness(id).missing, 188 * 1024);
     let h = hash_of(vol, id);
     assert_eq!(h.missing, 188 * 1024);
@@ -191,6 +188,34 @@ fn vmdk_extent_incomplet() {
     assert_eq!(o.source.missing(0, o.source.len()), 512 * 1024);
     assert_eq!(o.source.missing(0, 512 * 1024), 0);
     assert_eq!(o.source.missing(1024 * 1024, 512 * 1024), 0);
+}
+
+/// VMDK d'instantané (`monolithicSparse`, celui que fait VMware) : son
+/// descripteur, rangé dans le fichier, nomme son disque parent. Il s'ouvrait
+/// seul, et ce que le parent porte se lisait comme des zéros, sans rien dire.
+#[test]
+fn vmdk_d_instantane_refuse_sans_son_parent() {
+    let p = fixture("clair.vmdk", "vmdk-instantane");
+    let base = std::fs::read(&p).unwrap();
+    let le64 = |o: usize| u64::from_le_bytes(base[o..o + 8].try_into().unwrap()) as usize;
+    let (at, len) = (le64(28) * 512, le64(36) * 512);
+    let text = String::from_utf8_lossy(&base[at..at + len]).trim_end_matches('\0').to_string();
+    assert!(text.contains("parentCID=ffffffff"), "{text}");
+    let open = |text: &str| {
+        let mut data = base.clone();
+        data[at..at + len].fill(0);
+        data[at..at + text.len()].copy_from_slice(text.as_bytes());
+        std::fs::write(&p, data).unwrap();
+        oexplore_engine::source::open_image(&p).map(|o| o.source.len()).map_err(|e| e.to_string())
+    };
+    assert!(open(&text).is_ok(), "disque sans parent");
+    // L'enfant tel qu'il est écrit : identifiant et nom du parent.
+    let child = text.replace("parentCID=ffffffff", "parentCID=ca338da0\nparentFileNameHint=\"disque de base.vmdk\"");
+    let e = open(&child).expect_err("instantané ouvert seul");
+    assert!(e.contains("instantané") && e.contains("disque de base.vmdk"), "{e}");
+    // L'identifiant seul suffit, et l'absence de base de données du disque ne le cache pas.
+    let bare = text.replace("parentCID=ffffffff", "parentCID=ca338da0").replace("ddb.", "#");
+    assert!(open(&bare).is_err_and(|e| e.contains("instantané")));
 }
 
 /// Revue de la passe 62, point 3 : un E01 dont les derniers segments
@@ -428,18 +453,26 @@ fn disques_virtuels_coupes() {
 #[test]
 fn e01_bloc_abime_lu_en_zeros_comptes() {
     let p = fixture("ntfs.E01", "e01-abime");
-    let r = ewf::EwfReader::open(&p).unwrap();
-    let chunk = r.chunk_size();
-    // Un bloc compressé du premier segment, assez long pour être abîmé en son milieu.
-    let (index, at, size) = (1..r.chunk_count())
-        .find_map(|i| {
-            let (offset, size, compressed, segment) = r.debug_chunk(i).ok()?;
-            (compressed && segment == 0 && size > 256).then_some((i as u64, offset, size))
-        })
-        .expect("bloc compressé");
-    let len = r.total_size();
-    drop(r);
     let mut data = std::fs::read(&p).unwrap();
+    let le32 = |d: &[u8], o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+    let le64 = |d: &[u8], o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+    // Sections : descripteur de 76 octets, dont le nom et la position de la suivante.
+    let find = |kind: &[u8]| {
+        let mut pos = 13usize;
+        while !(data[pos..].starts_with(kind) && data[pos + kind.len()] == 0) {
+            pos = le64(&data, pos + 16) as usize;
+        }
+        pos + 76
+    };
+    let (volume, table) = (find(b"volume"), find(b"table"));
+    let chunk = le32(&data, volume + 8) as u64 * le32(&data, volume + 12) as u64;
+    let len = le64(&data, volume + 16) * le32(&data, volume + 12) as u64;
+    // Un bloc compressé (bit fort de son décalage), assez long pour être abîmé en son milieu.
+    let base = le64(&data, table + 8);
+    let entry = |i: usize| le32(&data, table + 24 + 4 * i);
+    let place = |i: usize| base + (entry(i) & 0x7FFF_FFFF) as u64;
+    let i = (1..le32(&data, table) as usize - 1).find(|&i| entry(i) >> 31 == 1 && place(i + 1) - place(i) > 256).expect("bloc compressé");
+    let (index, at, size) = (i as u64, place(i), place(i + 1) - place(i));
     let mid = (at + size / 2) as usize;
     for b in &mut data[mid..mid + 32] {
         *b ^= 0xA5;
@@ -460,4 +493,52 @@ fn e01_bloc_abime_lu_en_zeros_comptes() {
     let n = oexplore_engine::source::read_full(ev.source.as_ref(), index * chunk, &mut buf).unwrap();
     assert!(buf[..n].iter().all(|&b| b == 0));
     assert!(ev.volumes.iter().any(|v| v.fs == FsKind::Ntfs && v.catalog.nodes.len() > 10));
+}
+
+/// Point 13 de la revue du 27 décembre : la table d'allocation d'un volume NTFS,
+/// effacée, remplacée par des zéros à l'acquisition ou perdue avec son
+/// enregistrement, ne fait plus passer tout le volume pour de l'espace libre.
+#[test]
+fn bitmap_ntfs_perdue_refaite_d_apres_les_fichiers() {
+    use oexplore_engine::catalog::{DataLoc, Run};
+    let p = fixture("ntfs.img", "bitmap");
+    let sain = std::fs::read(&p).unwrap();
+    let lire = |data: &[u8]| {
+        std::fs::write(&p, data).unwrap();
+        oexplore_engine::open_evidence(&p, &|_, _, _| {}).unwrap()
+    };
+    let libres = |v: &Volume| {
+        let mut out: Vec<(u64, u64)> = v.free_runs.iter().map(|r: &Run| (r.offset, r.offset + r.len)).collect();
+        out.sort_unstable();
+        out
+    };
+    let ev = lire(&sain);
+    let v = &ev.volumes[0];
+    let attendu = libres(v);
+    assert!(!attendu.is_empty() && !v.notes.iter().any(|n| n.contains("$Bitmap")), "{:?}", v.notes);
+    let id = find(v, "$Bitmap").unwrap();
+    let DataLoc::Runs(table) = &v.node(id).data else { panic!("$Bitmap non résident") };
+    let table = table.iter().find(|r| !r.sparse).copied().unwrap();
+
+    // Ses clusters remplacés par des zéros : mêmes zones libres qu'avant.
+    let mut d = sain.clone();
+    d[table.offset as usize..(table.offset + table.len) as usize].fill(0);
+    let ev = lire(&d);
+    let v = &ev.volumes[0];
+    assert_eq!(libres(v), attendu);
+    assert!(v.notes.iter().any(|n| n.contains("$Bitmap illisible ou effacée pour tout le volume")), "{:?}", v.notes);
+
+    // Son enregistrement perdu : seuls ses propres clusters s'y ajoutent.
+    let boot = &sain[..512];
+    let cluster = u16::from_le_bytes([boot[11], boot[12]]) as usize * boot[13] as usize;
+    let mft = u64::from_le_bytes(boot[0x30..0x38].try_into().unwrap()) as usize * cluster;
+    let mut d = sain;
+    assert_eq!(&d[mft + 6 * 1024..][..4], b"FILE");
+    d[mft + 6 * 1024..mft + 7 * 1024].fill(0);
+    let ev = lire(&d);
+    let v = &ev.volumes[0];
+    assert!(v.notes.iter().any(|n| n.contains("$Bitmap illisible")), "{:?}", v.notes);
+    let somme = |l: &[(u64, u64)]| l.iter().map(|(a, z)| z - a).sum::<u64>();
+    assert_eq!(somme(&libres(v)), somme(&attendu) + table.len);
+    let _ = std::fs::remove_dir_all(p.parent().unwrap());
 }

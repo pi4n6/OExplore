@@ -131,11 +131,6 @@ impl Prepare {
         let termes = map.into_iter().collect();
         Prepare { partie, source, texte, termes, mots: n }
     }
-
-    /// Mémoire occupée, à peu près.
-    pub fn taille(&self) -> usize {
-        self.texte.len() + self.termes.iter().map(|(t, p)| t.len() + 4 * p.len() + 48).sum::<usize>()
-    }
 }
 
 // ------------------------------------------------------------ écriture
@@ -393,7 +388,6 @@ pub struct Segment {
     file: File,
     pub premier: u32,
     pub docs: Vec<DocEntry>,
-    pub termes: u64,
     pub octets: u64,
     textes: (u64, u64),
     listes: (u64, u64),
@@ -472,7 +466,7 @@ impl Segment {
             }
             sommaire.push(e);
         }
-        Ok(Segment { path: path.to_path_buf(), file, premier, docs, termes: v[12], octets, textes, listes, dico, sommaire })
+        Ok(Segment { path: path.to_path_buf(), file, premier, docs, octets, textes, listes, dico, sommaire })
     }
 
     pub fn contient(&self, id: u32) -> bool {
@@ -580,13 +574,8 @@ impl Segment {
 
     /// Tout le dictionnaire parcouru une fois : pour chaque garde, les listes
     /// des mots qu'elle retient. Lu par paquets de blocs ; `cancel` l'arrête
-    /// (erreur `Interrupted`).
-    pub fn filtrer(&self, gardes: &[Garde<'_>], cancel: &AtomicBool) -> io::Result<Vec<Vec<Entree>>> {
-        self.filtrer_par(None, gardes, cancel, PAQUET)
-    }
-
-    /// `filtrer`, où un mot que `avant` refuse est écarté sans passer par les
-    /// gardes : `avant` doit accepter tout mot qu'une garde accepte.
+    /// (erreur `Interrupted`). Un mot que `avant` refuse est écarté sans passer
+    /// par les gardes : `avant` doit accepter tout mot qu'une garde accepte.
     pub fn filtrer_si(&self, avant: Option<Garde<'_>>, gardes: &[Garde<'_>], cancel: &AtomicBool) -> io::Result<Vec<Vec<Entree>>> {
         self.filtrer_par(avant, gardes, cancel, PAQUET)
     }
@@ -731,7 +720,7 @@ mod tests {
         // Tout le dictionnaire parcouru : plusieurs gardes d'un coup.
         let non = AtomicBool::new(false);
         let (dedans, fin): (Garde<'_>, Garde<'_>) = (&|t| t.windows(2).any(|w| w == b"15"), &|t| t.ends_with(b"ment"));
-        let v = s.filtrer(&[dedans, fin], &non).unwrap();
+        let v = s.filtrer_si(None, &[dedans, fin], &non).unwrap();
         // mot015, mot115, mot150 à mot159 ; virement.
         assert_eq!(v[0].len(), 12);
         assert_eq!(v[1].len(), 1);
@@ -741,7 +730,7 @@ mod tests {
         assert_eq!((w[0].len(), w[1].len()), (12, 1));
         assert_eq!(w[0].iter().map(|e| e.pos).collect::<Vec<_>>(), v[0].iter().map(|e| e.pos).collect::<Vec<_>>());
         assert!(s.sommaire.len() > 2);
-        assert!(s.filtrer(&[dedans], &AtomicBool::new(true)).is_err());
+        assert!(s.filtrer_si(None, &[dedans], &AtomicBool::new(true)).is_err());
         // Relu depuis le disque : même chose.
         let s2 = Segment::open(&s.path).unwrap();
         assert_eq!(s2.docs, s.docs);

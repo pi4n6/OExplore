@@ -219,6 +219,28 @@ fn volume(img: Vec<u8>, free: Vec<Run>, known: Vec<Node>) -> Arc<Volume> {
     })
 }
 
+/// Un espace libre d'apparence aléatoire n'est pas pris pour un conteneur
+/// VeraCrypt, qui est un fichier ; un fichier au même contenu, si.
+#[test]
+fn zone_brute_jamais_conteneur() {
+    use oexplore_engine::catalog::F_RAW_AREA;
+    let img = Rng(7).bytes(512 << 10);
+    let noeud = |nom: &str, flags: u32| {
+        let mut n = Node::dir(ROOT, nom, Status::Virtual);
+        (n.is_dir, n.size, n.flags) = (false, 512 << 10, flags);
+        n.data = DataLoc::Runs(vec![Run { offset: 0, len: 512 << 10, sparse: false }].into());
+        n
+    };
+    let vol = volume(img, vec![], vec![noeud("$Non alloué", F_RAW_AREA), noeud("coffre", 0)]);
+    let mesure = |nom: &str| {
+        let id = (1..vol.catalog.nodes.len() as u32).find(|&i| vol.node(i).name == nom).unwrap();
+        oexplore_engine::entropy::analyze_node(&vol, id, &oexplore_engine::sig::identify_in(&vol, id).0).unwrap()
+    };
+    let (zone, fichier) = (mesure("$Non alloué"), mesure("coffre"));
+    assert!(!zone.container && fichier.container);
+    assert!(zone.verdict.is_encrypted(), "son apparence aléatoire est toujours dite");
+}
+
 fn carve(vol: &Volume) -> Carved {
     carve::run(vol, &CarveOptions::default(), &AtomicBool::new(false), &|_, _| {}).unwrap()
 }
@@ -341,9 +363,9 @@ fn espace_libre_et_fichiers_connus() {
     assert_eq!((out.report.known, out.report.whole_volume), (1, false));
     assert_eq!(out.report.scanned, cut + len - at[4]);
 
-    // Volume chiffré : refus. Annulation : rien n'est rendu.
+    // Volume chiffré : refus. Arrêté avant d'avoir commencé : rien à rendre.
     let mut locked = carve::graft(&vol, Vec::new());
-    locked.encryption = Some(Encryption { kind: EncKind::BitLocker, certain: true, summary: String::new(), details: Vec::new(), unlocked: None });
+    locked.encryption = Some(Encryption::new(EncKind::BitLocker, true, ""));
     assert!(matches!(carve::run(&locked, &CarveOptions::default(), &AtomicBool::new(false), &|_, _| {}), Err(CarveError::Encrypted)));
     assert!(matches!(carve::run(&vol, &CarveOptions::default(), &AtomicBool::new(true), &|_, _| {}), Err(CarveError::Cancelled)));
     // Support à zéro : signalé comme tel.
@@ -813,5 +835,93 @@ fn formats_ajoutes_robustesse() {
                 assert!(d as u64 >= size || unchecked, "{name} : fiable alors que le fichier a été coupé ou sa fin remplacée (écart à {d})");
             }
         }
+    }
+}
+
+/// Volume LUKS (`luks-efface.img`) : verrouillé, son contenu chiffré n'a rien à
+/// donner ; déverrouillé, son espace non alloué se fouille comme un autre. Le
+/// carving y restait refusé, contre ce que dit le manuel.
+#[test]
+fn volume_luks_deverrouille() {
+    use std::io::Read;
+    let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/luks-efface.img.gz");
+    let mut data = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(src).unwrap()).read_to_end(&mut data).unwrap();
+    let path = std::env::temp_dir().join(format!("oexplore-carve-luks-{}.img", std::process::id()));
+    std::fs::write(&path, data).unwrap();
+    let no = AtomicBool::new(false);
+    let ev = oexplore_engine::open_evidence(&path, &|_, _, _| {}).unwrap();
+    assert!(matches!(carve::run(&ev.volumes[0], &CarveOptions::default(), &no, &|_, _| {}), Err(CarveError::Encrypted)));
+    let ev = ev.unlock(0, "phrase secrète", &no, &|_, _| {}).unwrap();
+    let vol = &ev.volumes[0];
+    let out = carve(vol);
+    let png: Vec<_> = out.nodes.iter().filter(|n| n.name.ends_with(".png")).collect();
+    assert_eq!(png.len(), 1, "{:?}", summary(&out));
+    assert_eq!((png[0].size, carve::reliability(png[0])), (2420, Some(Reliability::Verified)));
+    let grafted = carve::graft(vol, out.nodes.clone());
+    let id = grafted.catalog.nodes.iter().position(|n| n.status == Status::Carved && n.name.ends_with(".png")).unwrap() as u32;
+    // sha256 du fichier d'origine, relevé avant le chiffrement du volume.
+    let h = oexplore_engine::hash::hash_node(&grafted, id, &no, &|_, _| {}).unwrap().unwrap();
+    assert_eq!(h.sha256, "906cb04fe62aceae0d633866a0e7f8bd52d32b4e35ca4f266ba7947d38cc80c9");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Point 11 de la revue du 27 décembre : un carving arrêté en route, à la
+/// demande ou par une erreur de lecture, rend ce qu'il avait déjà retrouvé, et
+/// son bilan dit jusqu'où il est allé. Avant, tout était perdu.
+#[test]
+fn carving_arrete_en_route_garde_ce_qui_est_retrouve() {
+    let (image, _) = png();
+    let len = 40usize << 20;
+    let mut img = vec![0u8; len];
+    for at in [4096usize, 9 << 20, 39 << 20] {
+        img[at..at + image.len()].copy_from_slice(&image);
+    }
+    let vol = volume(img.clone(), Vec::new(), Vec::new());
+    assert_eq!(carve(&vol).nodes.len(), 3);
+    /// Support qui cesse de répondre à l'octet donné ; ou fait paniquer le lecteur.
+    struct Panne(Vec<u8>, u64, bool);
+    impl ImageSource for Panne {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if offset + buf.len() as u64 > self.1 {
+                assert!(!self.2, "structure falsifiée");
+                return Err(std::io::Error::other("support débranché"));
+            }
+            buf.copy_from_slice(&self.0[offset as usize..offset as usize + buf.len()]);
+            Ok(buf.len())
+        }
+    }
+    // Sur un seul fil comme sur plusieurs, sans qu'aucun reste en attente.
+    for fils in [1, 2, 6] {
+        oexplore_engine::limits::set_threads(fils);
+        // À la demande, une fois 12 Mio dépassés.
+        let cancel = AtomicBool::new(false);
+        let out = carve::run(&vol, &CarveOptions::default(), &cancel, &|done, _| {
+            if done >= 12 << 20 {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        assert_eq!((out.nodes.len(), out.report.verified), (2, 2));
+        let arret = out.report.stopped.clone().expect("arrêt dit");
+        assert!(arret.cause.is_none() && arret.total == len as u64);
+        assert!(out.report.scanned >= 12 << 20 && out.report.scanned < 39 << 20, "{}", out.report.scanned);
+        assert!(out.report.summary().contains("ARRÊTÉ à la demande") && out.report.summary().contains("INCOMPLET"), "{}", out.report.summary());
+
+        // Par une erreur de lecture.
+        let mut vol = carve::graft(&vol, Vec::new());
+        vol.source = Arc::new(Panne(img.clone(), 24 << 20, false));
+        let out = carve::run(&vol, &CarveOptions::default(), &AtomicBool::new(false), &|_, _| {}).unwrap();
+        assert_eq!(out.nodes.len(), 2);
+        assert!(out.report.summary().contains("support débranché"), "{}", out.report.summary());
+
+        // Une panique dans un autre fil n'arrête rien ; dans le parcours, elle remonte.
+        vol.source = Arc::new(Panne(img.clone(), 24 << 20, true));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| carve::run(&vol, &CarveOptions::default(), &AtomicBool::new(false), &|_, _| {}).is_ok()));
+        assert!(r.is_err());
+        oexplore_engine::limits::set_threads(0);
     }
 }

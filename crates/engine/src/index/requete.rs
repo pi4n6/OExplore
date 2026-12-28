@@ -25,7 +25,7 @@
 
 use std::ops::Range;
 
-use super::mots::{forme, formes, mots, origine, seul, MAX_WORD};
+use super::mots::{formes, mots, origine, seul, MAX_WORD};
 
 /// Où le texte cherché doit se trouver dans un mot de l'index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -409,8 +409,9 @@ pub fn lire(texte: &str) -> Result<Requete, String> {
 }
 
 impl Requete {
-    /// En clair, pour le journal et les en-têtes.
-    pub fn decrire(&self) -> String {
+    /// Relue en clair, pour les essais.
+    #[cfg(test)]
+    fn decrire(&self) -> String {
         let a = |a: &Atome| match a {
             Atome::Mot(m) => m.decrire(),
             Atome::Expression(v) if v.iter().all(|m| m.place == Place::Exact) => {
@@ -536,11 +537,6 @@ pub fn extraits(texte: &str, marques: &[Range<usize>], max: usize, contexte: usi
             Extrait { texte: texte_ext, marques, avant: debut > 0, apres: fin < texte.len() }
         })
         .collect()
-}
-
-/// Forme indexée d'un mot isolé (pour comparer un mot saisi à l'index).
-pub fn mot(texte: &str) -> String {
-    forme(texte)
 }
 
 #[cfg(test)]

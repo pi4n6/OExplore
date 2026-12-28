@@ -156,7 +156,9 @@ struct Entry {
 /// Décode les entrées d'un dossier. Retourne aussi `true` si la marque de fin a été vue.
 fn parse_dir(bytes: &[u8], fat32: bool, out: &mut Vec<Entry>) -> bool {
     // Les fragments de nom long précèdent l'entrée courte, du dernier au premier.
-    let mut lfn: Vec<String> = Vec::new();
+    // Ils ne sont décodés qu'une fois assemblés : un caractère de deux unités
+    // UTF-16 (emoji, idéogramme rare) peut être à cheval sur deux fragments.
+    let mut lfn: Vec<Vec<u16>> = Vec::new();
     let mut lfn_sum = 0u8;
     for e in bytes.chunks_exact(32) {
         if e[0] == 0 {
@@ -171,12 +173,17 @@ fn parse_dir(bytes: &[u8], fat32: bool, out: &mut Vec<Entry>) -> bool {
                     units.push(u16::from_le_bytes([c[0], c[1]]));
                 }
             }
+            // Début d'un autre nom : les fragments d'avant sont ceux d'une entrée disparue.
+            if e[13] != lfn_sum || (!deleted && e[0] & 0x40 != 0) {
+                lfn.clear();
+            }
             let end = units.iter().position(|&u| u == 0 || u == 0xFFFF).unwrap_or(units.len());
-            lfn.insert(0, String::from_utf16_lossy(&units[..end]));
+            units.truncate(end);
+            lfn.insert(0, units);
             lfn_sum = e[13];
             continue;
         }
-        let mut long = std::mem::take(&mut lfn).concat();
+        let mut long = String::from_utf16_lossy(&std::mem::take(&mut lfn).concat());
         // Somme de contrôle du nom court : écarte un nom long resté d'une autre
         // entrée. Invérifiable pour une entrée effacée (premier octet perdu).
         let sum = e[0..11].iter().fold(0u8, |s, &c| s.rotate_right(1).wrapping_add(c));
@@ -433,4 +440,65 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
     notes.extend(truncated_note);
     cat.finish();
     Ok(FsScan { catalog: cat, label, cluster_size: fat.cluster as u32, free_runs, notes, external: None, encryption: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Entrées de dossier d'un nom long : ses fragments, du dernier au premier, puis l'entrée courte.
+    fn entrees(nom: &str, court: &[u8; 11]) -> Vec<u8> {
+        let somme = court.iter().fold(0u8, |s, &c| s.rotate_right(1).wrapping_add(c));
+        let mut units: Vec<u16> = nom.encode_utf16().collect();
+        if !units.len().is_multiple_of(13) {
+            units.push(0);
+            units.resize(units.len().next_multiple_of(13), 0xFFFF);
+        }
+        let n = units.len() / 13;
+        let mut out = Vec::new();
+        for i in (0..n).rev() {
+            let mut e = [0u8; 32];
+            e[0] = (i + 1) as u8 | if i + 1 == n { 0x40 } else { 0 };
+            (e[11], e[13]) = (0x0F, somme);
+            let places = (1..11).step_by(2).chain((14..26).step_by(2)).chain((28..32).step_by(2));
+            for (at, u) in places.zip(&units[i * 13..i * 13 + 13]) {
+                e[at..at + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            out.extend_from_slice(&e);
+        }
+        let mut e = [0u8; 32];
+        e[..11].copy_from_slice(court);
+        e[11] = 0x20;
+        out.extend_from_slice(&e);
+        out
+    }
+
+    fn noms(b: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        parse_dir(b, true, &mut out);
+        out.into_iter().map(|e| e.name).collect()
+    }
+
+    /// Point 14 de la revue du 27 décembre : un caractère de deux unités UTF-16 à
+    /// cheval sur deux fragments du nom long se lit entier.
+    #[test]
+    fn nom_long_a_cheval_sur_deux_fragments() {
+        for nom in ["douze lettre🙂 et la suite.txt", "treize lettres🙂.txt", "𠀀𠀁𠀂𠀃𠀄𠀅𠀆𠀇𠀈𠀉.txt", "court.txt", "treize_lettre"] {
+            assert_eq!(noms(&entrees(nom, b"DOUZEL~1TXT")), [nom]);
+        }
+    }
+
+    /// Fragments d'une entrée disparue, restés devant un autre nom long : ils ne s'y ajoutent pas.
+    #[test]
+    fn fragments_orphelins_ecartes() {
+        let mut b = entrees("un ancien nom assez long.doc", b"UNANCI~1DOC");
+        b.truncate(b.len() - 32);
+        b.extend(entrees("un autre nom, long aussi.txt", b"UNAUTR~1TXT"));
+        assert_eq!(noms(&b), ["un autre nom, long aussi.txt"]);
+        // Même somme de contrôle : la marque de premier fragment les sépare.
+        let mut b = entrees("un ancien nom assez long.doc", b"UNAUTR~1TXT");
+        b.truncate(b.len() - 32);
+        b.extend(entrees("un autre nom, long aussi.txt", b"UNAUTR~1TXT"));
+        assert_eq!(noms(&b), ["un autre nom, long aussi.txt"]);
+    }
 }

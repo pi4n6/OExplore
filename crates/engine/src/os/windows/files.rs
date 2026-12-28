@@ -84,6 +84,28 @@ pub(super) fn shellbags(ctx: &Ctx, w: &Win) -> Vec<Section> {
     vec![s]
 }
 
+/// Attributs Windows (`FILE_ATTRIBUTE_…`) en clair ; ceux d'un fichier ordinaire
+/// (« normal », « à archiver ») sont tus.
+fn attributes(a: u32) -> String {
+    [
+        (0x10, tr!("dossier", "folder")),
+        (0x01, tr!("lecture seule", "read-only")),
+        (0x02, tr!("caché", "hidden")),
+        (0x04, tr!("système", "system")),
+        (0x100, tr!("temporaire", "temporary")),
+        (0x200, tr!("creux", "sparse")),
+        (0x400, tr!("point d'analyse", "reparse point")),
+        (0x800, tr!("compressé", "compressed")),
+        (0x1000, tr!("hors ligne", "offline")),
+        (0x4000, tr!("chiffré (EFS)", "encrypted (EFS)")),
+    ]
+    .iter()
+    .filter(|(bit, _)| a & bit != 0)
+    .map(|(_, name)| *name)
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 // --------------------------------------------------------------- raccourcis
 
 fn lnk_row(ctx: &Ctx, k: Key, user: &str, l: &lnk::Link) -> Row {
@@ -106,6 +128,7 @@ fn lnk_row(ctx: &Ctx, k: Key, user: &str, l: &lnk::Link) -> Row {
         when(l.modified),
         when(l.accessed),
         if l.size > 0 { l.size.to_string() } else { String::new() },
+        attributes(l.attributes),
         vol,
         l.network_share.clone(),
         l.machine.clone(),
@@ -118,7 +141,7 @@ fn lnk_row(ctx: &Ctx, k: Key, user: &str, l: &lnk::Link) -> Row {
     .mark(if ctx.is_deleted(k) { Mark::Deleted } else if suspicious_path(&l.target) || l.drive_type == tr!("amovible", "removable") { Mark::Notable } else { Mark::None })
 }
 
-fn lnk_columns() -> [&'static str; 14] {
+fn lnk_columns() -> [&'static str; 15] {
 
     [
     tr!("Raccourci modifié (UTC)", "Shortcut modified (UTC)"),
@@ -129,6 +152,7 @@ fn lnk_columns() -> [&'static str; 14] {
     tr!("Cible modifiée (UTC)", "Target modified (UTC)"),
     tr!("Cible accédée (UTC)", "Target accessed (UTC)"),
     tr!("Taille de la cible", "Target size"),
+    tr!("Attributs de la cible", "Target attributes"),
     tr!("Volume (type, n° de série, nom)", "Volume (type, serial no., name)"),
     tr!("Partage réseau", "Network share"),
     tr!("Machine d'origine", "Original machine"),
@@ -582,7 +606,7 @@ pub(super) fn logfile_on(ctx: &Ctx, v: u16, suffix: &str) -> Vec<Section> {
     let parents = crate::fs::usn::parent_paths(&vol);
     let mut t = Table::new(
         tr!("Opérations sur les noms de fichiers", "Operations on file names"),
-        &["LSN", "Transaction", tr!("Opération", "Operation"), tr!("Signification", "Meaning"), tr!("Fichier ($FILE_NAME)", "File ($FILE_NAME)"), tr!("Dossier", "Folder"), tr!("Réf. MFT", "MFT ref."), tr!("Créé (UTC)", "Created (UTC)"), tr!("Modifié (UTC)", "Modified (UTC)"), tr!("MFT modifiée (UTC)", "MFT modified (UTC)"), tr!("Nom actuel dans la MFT", "Current name in the MFT")],
+        &["LSN", "Transaction", tr!("Opération", "Operation"), tr!("Signification", "Meaning"), tr!("Fichier ($FILE_NAME)", "File ($FILE_NAME)"), tr!("Dossier", "Folder"), tr!("Réf. MFT", "MFT ref."), tr!("Créé (UTC)", "Created (UTC)"), tr!("Modifié (UTC)", "Modified (UTC)"), tr!("MFT modifiée (UTC)", "MFT modified (UTC)"), tr!("Accédé (UTC)", "Accessed (UTC)"), tr!("Taille", "Size"), tr!("Nom actuel dans la MFT", "Current name in the MFT")],
     )
     .bulk();
     for op in &ops {
@@ -602,6 +626,8 @@ pub(super) fn logfile_on(ctx: &Ctx, v: u16, suffix: &str) -> Vec<Section> {
                 when(f.and_then(|f| f.created)),
                 when(f.and_then(|f| f.modified)),
                 when(f.and_then(|f| f.mft_modified)),
+                when(f.and_then(|f| f.accessed)),
+                f.filter(|f| f.size > 0).map(|f| f.size.to_string()).unwrap_or_default(),
                 current,
             ])
             .from(Some(k))
@@ -673,4 +699,17 @@ pub(super) fn usn_on(ctx: &Ctx, v: u16, suffix: &str) -> Vec<Section> {
     s.table(t);
     let _ = clip;
     vec![s]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attributes;
+
+    /// Attributs de la cible d'un raccourci : seuls ceux qui apprennent quelque chose.
+    #[test]
+    fn attributs_en_clair() {
+        assert_eq!(attributes(0x20), "");
+        assert_eq!(attributes(0x26), "caché, système");
+        assert_eq!(attributes(0x4011), "dossier, lecture seule, chiffré (EFS)");
+    }
 }

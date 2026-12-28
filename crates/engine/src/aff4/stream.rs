@@ -35,6 +35,10 @@ pub trait Stream: Send + Sync {
     fn missing(&self, offset: u64, len: u64) -> u64 {
         crate::source::past_end(self.len(), offset, len)
     }
+    /// Voir `ImageSource::decode_unit`.
+    fn decode_unit(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub type StreamRef = Arc<dyn Stream>;
@@ -176,6 +180,9 @@ pub struct ByteRange {
 }
 
 impl Stream for ByteRange {
+    fn decode_unit(&self) -> Option<u64> {
+        self.inner.decode_unit()
+    }
     fn len(&self) -> u64 {
         self.len
     }
@@ -492,6 +499,9 @@ impl ImageStream {
 }
 
 impl Stream for ImageStream {
+    fn decode_unit(&self) -> Option<u64> {
+        (self.codec != Codec::Stored || self.xts.is_some()).then_some(self.chunk_size)
+    }
     fn len(&self) -> u64 {
         self.size
     }
@@ -662,6 +672,9 @@ impl MapStream {
 }
 
 impl Stream for MapStream {
+    fn decode_unit(&self) -> Option<u64> {
+        self.targets.iter().flatten().filter_map(|t| t.decode_unit()).max()
+    }
     fn len(&self) -> u64 {
         self.size
     }

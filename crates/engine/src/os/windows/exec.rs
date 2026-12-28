@@ -21,7 +21,7 @@ pub(super) fn prefetch_of(ctx: &Ctx, list: Vec<Key>) -> Vec<Section> {
     );
     let mut files = Table::new(
         tr!("Programmes exécutés", "Programs executed"),
-        &[tr!("Dernière exécution (UTC)", "Last run (UTC)"), tr!("Exécutable", "Executable"), tr!("Exécutions", "Runs"), tr!("Exécutions précédentes (UTC)", "Previous runs (UTC)"), tr!("Chemin", "Path"), tr!("Volumes (n° de série)", "Volumes (serial no.)"), tr!("Fichiers ouverts hors de \\Windows", "Files opened outside \\Windows"), tr!("Fichier Prefetch", "Prefetch file"), "Version"],
+        &[tr!("Dernière exécution (UTC)", "Last run (UTC)"), tr!("Exécutable", "Executable"), tr!("Exécutions", "Runs"), tr!("Exécutions précédentes (UTC)", "Previous runs (UTC)"), tr!("Chemin", "Path"), tr!("Volumes (n° de série, création UTC)", "Volumes (serial no., creation UTC)"), tr!("Fichiers ouverts hors de \\Windows", "Files opened outside \\Windows"), tr!("Fichier Prefetch", "Prefetch file"), tr!("Empreinte du chemin", "Path hash"), "Version"],
     );
     let mut runs = Table::new(tr!("Exécutions datées", "Dated runs"), &["Date (UTC)", tr!("Exécutable", "Executable"), tr!("Rang (1 : la plus récente)", "Rank (1: the most recent)"), tr!("Chemin", "Path")]);
     let mut bad = 0;
@@ -60,9 +60,10 @@ pub(super) fn prefetch_of(ctx: &Ctx, list: Vec<Key>) -> Vec<Section> {
                 pf.run_count.to_string(),
                 pf.runs.iter().skip(1).map(|&t| when(Some(t))).collect::<Vec<_>>().join(tr!(" ; ", "; ")),
                 path.clone(),
-                pf.volumes.iter().map(|v| format!("{} ({:08X})", v.device, v.serial)).collect::<Vec<_>>().join(tr!(" ; ", "; ")),
+                pf.volumes.iter().map(|v| format!("{} ({:08X}{})", v.device, v.serial, v.created.map(|t| format!(", {}", when(Some(t)))).unwrap_or_default())).collect::<Vec<_>>().join(tr!(" ; ", "; ")),
                 clip(&format!("{} : {}", outside.len(), outside.join(tr!(" ; ", "; "))), 2000),
                 ctx.node(k).name.clone(),
+                path_hash(&ctx.node(k).name, pf.hash),
                 format!("{}{}", pf.version, if pf.compressed { tr!(", compressé", ", compressed") } else { "" }),
             ])
             .at(last)
@@ -82,6 +83,16 @@ pub(super) fn prefetch_of(ctx: &Ctx, list: Vec<Key>) -> Vec<Section> {
     s.table(files);
     s.table(runs);
     vec![s]
+}
+
+/// Empreinte du chemin du programme, que Windows écrit dans le fichier et dans
+/// son nom (« CMD.EXE-4A81B364.pf ») : un nom qui en porte une autre a été changé.
+fn path_hash(name: &str, hash: u32) -> String {
+    let named = name.rsplit_once('.').and_then(|(stem, _)| stem.rsplit_once('-')).and_then(|(_, h)| u32::from_str_radix(h, 16).ok());
+    match named {
+        Some(h) if h != hash => trf!("{hash:08X} (nom du fichier : {h:08X})", "{hash:08X} (file name: {h:08X})"),
+        _ => format!("{hash:08X}"),
+    }
 }
 
 /// Dossiers connus qui préfixent les noms de UserAssist.
@@ -610,6 +621,14 @@ mod tests {
     fn dossiers_connus() {
         assert_eq!(expand_known("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe"), "C:\\Windows\\System32\\cmd.exe");
         assert_eq!(expand_known("Microsoft.Windows.Explorer"), "Microsoft.Windows.Explorer");
+    }
+
+    /// L'empreinte du chemin est montrée, et l'écart avec le nom du fichier dit.
+    #[test]
+    fn empreinte_du_chemin() {
+        assert_eq!(path_hash("CMD.EXE-4A81B364.pf", 0x4A81_B364), "4A81B364");
+        assert_eq!(path_hash("CMD.EXE-4A81B364.pf", 0x0BD3_0981), "0BD30981 (nom du fichier : 4A81B364)");
+        assert_eq!(path_hash("copie.pf", 0x0BD3_0981), "0BD30981");
     }
 
     #[test]

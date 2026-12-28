@@ -7,6 +7,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use oexplore_engine::geometry::Chs;
 use oexplore_engine::{open_evidence, open_logical, Evidence};
@@ -208,4 +209,73 @@ fn secteur_ntfs_piege_sur_une_partition() {
     assert_eq!(row(&v.params, "Secteurs par cluster"), Some("valeur 0xC1 incohérente"));
     assert_eq!(row(&v.params, "Taille de cluster"), None);
     assert!(v.notes.iter().any(|n| n.contains("Analyse NTFS impossible")), "{:?}", v.notes);
+}
+
+/// Une image PNG de 1 × 1 pixel, entière (sommes de contrôle justes).
+const PNG: [u8; 67] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0, 0x3A, 0x7E, 0x9B, 0x55, 0, 0, 0, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60,
+    0, 0, 0, 2, 0, 1, 0x48, 0xAF, 0xA4, 0x71, 0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// Point 7 de la revue du 27 décembre : ce qui se trouve après la fin d'un
+/// système de fichiers, dans sa partition, après la fin d'un ISO ou dans les
+/// derniers secteurs hors de tout cluster, est montré comme un volume de plus,
+/// après les autres, et le carving le fouille.
+#[test]
+fn espace_apres_le_systeme_de_fichiers() {
+    use oexplore_engine::carve;
+    let png = |ev: &Evidence, v: usize| {
+        let out = carve::run(&ev.volumes[v], &carve::CarveOptions::default(), &AtomicBool::new(false), &|_, _| {}).unwrap();
+        out.nodes.iter().filter(|n| n.name.ends_with(".png")).count()
+    };
+    let ecrire = |test: &str, data: &[u8]| {
+        let p = fixture("fat.img", test).with_file_name("apres.dd");
+        std::fs::write(&p, data).unwrap();
+        p
+    };
+    let lire = |name: &str, test: &str| std::fs::read(fixture(name, test)).unwrap();
+
+    // Partition plus grande que son système de fichiers : 64 Kio de reste.
+    let fat = lire("fat.img", "apres-fat");
+    let (debut, reste) = (2048 * 512usize, 128 * 512usize);
+    let mut d = vec![0u8; debut];
+    d.extend_from_slice(&fat);
+    d.resize(debut + fat.len() + reste, 0);
+    d[446 + 4] = 0x0C;
+    d[454..458].copy_from_slice(&2048u32.to_le_bytes());
+    d[458..462].copy_from_slice(&(((fat.len() + reste) / 512) as u32).to_le_bytes());
+    d[510..512].copy_from_slice(&[0x55, 0xAA]);
+    let n = |ev: &Evidence| ev.volumes.len();
+    let vide = open(&ecrire("apres-fat", &d));
+    let sans = n(&vide);
+    d[debut + fat.len() + 8192..][..PNG.len()].copy_from_slice(&PNG);
+    let ev = open(&ecrire("apres-fat", &d));
+    assert_eq!(n(&ev), sans + 1, "un reste nul ne se montre pas, un reste écrit si");
+    let v = ev.volumes.last().unwrap();
+    assert!(v.offset as usize <= debut + fat.len() && v.offset + v.len == d.len() as u64, "{} {}", v.offset, v.len);
+    assert_eq!(v.part_type, "espace après le système de fichiers de la partition 1");
+    assert!(v.title().contains("espace après le système de fichiers"), "{}", v.title());
+    assert_eq!(png(&ev, sans), 1);
+
+    // NTFS sans table de partitions : sa copie de secours n'est pas un reste.
+    let mut d = lire("ntfs.img", "apres-ntfs");
+    assert_eq!(n(&open(&ecrire("apres-ntfs", &d))), 1);
+    d.extend_from_slice(&[0; 512]);
+    d.extend_from_slice(&PNG);
+    d.resize(d.len().next_multiple_of(512), 0);
+    let ev = open(&ecrire("apres-ntfs", &d));
+    assert_eq!((n(&ev), png(&ev, 1)), (2, 1));
+
+    // Données ajoutées à la fin d'une image ISO.
+    let mut d = lire("joliet.iso", "apres-iso");
+    let sans = n(&open(&ecrire("apres-iso", &d)));
+    let iso = d.len();
+    d.resize(iso + 4096, 0);
+    d[iso + 2048..][..PNG.len()].copy_from_slice(&PNG);
+    let ev = open(&ecrire("apres-iso", &d));
+    assert_eq!((sans, n(&ev), png(&ev, sans)), (1, 2, 1));
+
+    for test in ["apres-fat", "apres-ntfs", "apres-iso"] {
+        let _ = std::fs::remove_dir_all(fixture("fat.img", test).parent().unwrap());
+    }
 }

@@ -19,6 +19,7 @@ use super::Reliability::{self, Consistent, Partial, Verified};
 use crate::catalog::{le16, le32, le64};
 use crate::sig::FileType;
 
+#[derive(Clone, Copy)]
 pub(super) struct Found {
     pub len: u64,
     pub level: Reliability,
@@ -33,37 +34,248 @@ pub(super) type Carver = fn(&mut Reader) -> Option<Found>;
 /// retenu pour un en-tête est celui dont la signature est la plus longue
 /// (`carve::run`), et le valideur affine l'extension d'après la structure.
 pub(super) fn carver_for(t: &FileType) -> Option<Carver> {
-    use super::{medias, systeme};
+    use super::{archives, artefacts, bases, cles, disques, estime, flux, images, medias, systeme};
+    use crate::p2p::noms as p2p;
     Some(match t.name {
+        // ---------------------------------------------------------- images
         "JPEG" => jpeg,
         "PNG" => png,
         "GIF" => gif,
         "BMP" => bmp,
-        "PDF" => pdf,
-        "ZIP" => zip,
-        "gzip" => gzip,
-        "SQLite" => sqlite,
-        "WebP" | "AVI" | "WAV" | "Voix Qualcomm (QCP)" | "MIDI (RIFF)" | "Vidéo CD (RIFF CDXA)" | "Curseur animé Windows" => riff,
+        "WebP" | "AVI" | "WAV" | "Voix Qualcomm (QCP)" | "MIDI (RIFF)" | "Vidéo CD (RIFF CDXA)" | "Curseur animé Windows" | "Conteneur RIFF" => riff,
         "HEIF / AVIF" | "Canon RAW 3 (CR3)" | "M4A" | "3GP" | "QuickTime" | "MP4" => bmff,
         "TIFF" | "Canon RAW 2 (CR2)" | "Olympus RAW (ORF)" | "Panasonic RAW (RW2)" => medias::tiff,
+        "BigTIFF" => images::bigtiff,
+        "JPEG 2000" => images::jpeg2000,
+        "JPEG XL" => images::jpegxl,
+        "JPEG XR (HD Photo)" => images::jpegxr,
+        "Fujifilm RAW (RAF)" => images::raf,
+        "Canon RAW (CRW)" | "Image GIMP (XCF)" => estime::entier,
+        "Photoshop" => images::psd,
+        "Icône" | "Curseur Windows" => images::icone,
+        "Icônes Apple (ICNS)" => images::icns,
+        "Curseur X11 (Xcursor)" => images::xcursor,
+        "OpenEXR" => images::openexr,
+        "DirectDraw Surface (DDS)" => images::dds,
+        "QOI" => images::qoi,
+        "Métafichier Windows (WMF)" => images::wmf,
+        "Métafichier amélioré (EMF)" => images::emf,
+        "Netpbm (PBM, PGM, PPM)" => images::netpbm,
+        // --------------------------------------------------- sons et vidéos
         "Ogg" => medias::ogg,
         "MP3" => medias::mp3,
         "Flash Video" => medias::flv,
         "Matroska / WebM" => medias::matroska,
-        "7-Zip" => medias::sevenz,
+        "Animation Flash (SWF)" => flux::swf,
+        "Windows Media" => flux::asf,
+        "RealMedia" => flux::realmedia,
+        "MPEG" => flux::mpeg,
+        "MXF" => flux::mxf,
+        "Vidéo DV" => flux::dv,
+        "Vidéo IVF" => flux::ivf,
+        "MPEG-TS" => flux::mpegts,
+        "Vidéosurveillance Dahua (DAV)" => flux::dahua,
+        "Vidéosurveillance Hikvision" => flux::hikvision,
+        "Flux vidéo H.265 brut" => flux::h265,
+        "Flux vidéo H.264 brut" => flux::h264,
+        "Flux vidéo MPEG-4 Part 2 brut" => flux::mpeg4,
+        "AAC" => flux::adts,
+        "FLAC" => flux::flac,
+        "MIDI" => flux::midi,
+        "AMR" => flux::amr,
+        "Audio SILK" => flux::silk,
+        "AIFF" => flux::aiff,
+        "Core Audio (CAF)" => flux::caf,
+        "Audio Sun (AU)" => flux::au,
+        "Monkey's Audio (APE)" => flux::ape,
+        "WavPack" => flux::wavpack,
+        // ------------------------------------------------------- documents
+        "PDF" => pdf,
+        "PostScript" => artefacts::postscript,
+        "PostScript encapsulé (EPS binaire)" => artefacts::eps,
+        "Office 97-2003 (OLE)" => systeme::ole,
+        "RTF" => artefacts::rtf,
+        "OneNote" => artefacts::onenote,
+        "WordPerfect" => artefacts::wordperfect,
+        "Aide HTML compilée (CHM)" => artefacts::chm,
+        "Aide Windows (HLP)" => artefacts::hlp,
+        "Livre Mobipocket (MOBI, AZW)" => artefacts::mobi,
+        "DjVu" => artefacts::djvu,
+        "Dessin AutoCAD (DWG)" => artefacts::dwg,
+        // --------------------------------------------- courriels, navigation
+        "Outlook PST" | "Outlook OST" | "Outlook (PST/OST)" => artefacts::pst,
+        "Outlook Express (DBX)" | "Lotus Notes (NSF)" => estime::entier,
+        "Saisie semi-automatique Outlook (NK2)" => artefacts::nk2,
+        "Index IE (index.dat)" => artefacts::index_dat,
+        "Cookies WebKit (binarycookies)" => artefacts::binarycookies,
+        "Session Chromium (onglets)" => artefacts::snss,
+        // ----------------------------------------------------- pair à pair
+        p2p::BENCODE => artefacts::bencode,
+        p2p::MET | p2p::COLLECTION => artefacts::emule,
+        p2p::PREFERENCES => |r| if r.limit() < 61 { None } else { found_ext(61, Consistent, "dat") },
+        p2p::KAD_NOEUDS => cles::kad,
+        p2p::SHAREAZA_SD => estime::entier,
+        p2p::LIMEWIRE => cles::java_object,
+        p2p::DELUGE_ETAT => cles::pickle,
+        // --------------------------------------------------------- systèmes
         "Journal d'événements (EVTX)" => systeme::evtx,
         "Fragment de journal EVTX" => systeme::evtx_chunk,
         "Journal d'événements ancien (EVT)" => systeme::evt,
         "Ruche de registre" => systeme::hive,
         "Raccourci Windows" => systeme::lnk,
         "Prefetch" => systeme::prefetch,
-        "Minividage Windows (minidump)" => systeme::minidump,
-        "Office 97-2003 (OLE)" => systeme::ole,
+        "Liste de raccourcis personnalisée (Jump List)" => artefacts::custom_destinations,
+        "Corbeille : fichier $I" => artefacts::recycle_i,
+        "Corbeille Windows XP (INFO2)" => artefacts::info2,
+        "Cache de miniatures Windows" => artefacts::thumbcache,
+        "File d'attente BITS" => estime::entier,
+        "Cache de compatibilité (RecentFileCache.bcf)" => artefacts::recent_file_cache,
+        "Table MFT (NTFS)" => artefacts::mft,
+        "Journal $LogFile (NTFS)" => artefacts::logfile,
+        "Index de dossier NTFS ($I30)" => artefacts::i30,
+        "Journal des modifications ($UsnJrnl)" => artefacts::usnjrnl,
+        "Cache bitmap RDP" => artefacts::rdp_cache,
+        "Journal OneDrive (ODL)" => artefacts::odl,
+        "Journal systemd (journald)" => artefacts::journald,
+        "Journal de connexions (utmp, wtmp, btmp)" => artefacts::utmp,
+        "Liste de propriétés binaire (bplist)" => systeme::bplist,
+        "Réglages de dossier Finder (.DS_Store)" => artefacts::ds_store,
+        "Journal FSEvents" => artefacts::fsevents,
+        "Journal unifié Apple (tracev3)" => artefacts::tracev3,
+        "Chaînes du journal unifié (uuidtext)" => artefacts::uuidtext,
+        "Cache de chaînes du journal unifié (dsc)" => artefacts::dsc,
+        "Journal ASL (macOS ancien)" => artefacts::asl,
+        "Index Spotlight (store.db)" => artefacts::spotlight,
+        "Flux Biome (SEGB)" => artefacts::segb,
+        "Inventaire de sauvegarde iOS (Manifest.mbdb)" => artefacts::mbdb,
+        "Ressources Android (resources.arsc)" | "XML compilé Android (AXML)" => artefacts::chunked,
+        "XML binaire Android (ABX)" => artefacts::abx,
+        // --------------------------------------------------------- archives
+        "ZIP" => zip,
+        "gzip" => gzip,
+        "7-Zip" => medias::sevenz,
+        "Sauvegarde Android (adb backup)" => archives::adb,
+        "Extension Chrome (CRX)" => archives::crx,
+        "RAR" => archives::rar,
+        "bzip2" => archives::bzip2,
+        "XZ" => archives::xz,
+        "Zstandard" => archives::zstd,
+        "LZ4" => archives::lz4,
+        "LZ4 Mozilla (jsonlz4)" => archives::mozlz4,
+        "lzip" => archives::lzip,
+        "compress (.Z)" => archives::compress,
+        "LZMA" => archives::lzma,
+        "LZFSE (Apple)" => archives::lzfse,
+        "Snappy (flux encadré)" => archives::snappy,
+        "LHA (LZH)" => archives::lha,
+        "ARJ" => archives::arj,
+        "ACE" => archives::ace,
+        "Cabinet" => archives::cab,
+        "Cabinet InstallShield" => estime::entier,
+        "Compression MS-DOS (SZDD)" => archives::szdd,
+        "Image Windows (WIM, ESD)" => archives::wim,
+        "TAR" | "TAR (ancien format)" => archives::tar,
+        "Archive ar (paquet Debian)" => archives::ar,
+        "Paquet RPM" => archives::rpm,
+        "Archive cpio" => archives::cpio,
+        "Archive XAR (paquet macOS)" => archives::xar,
+        "Apple Archive (AAR)" => archives::aar,
+        // ----------------------------------------------------- exécutables
         "Exécutable Windows (PE)" => systeme::pe,
+        "Exécutable MS-DOS ou Windows 16 bits (MZ)" => bases::mz,
         "Exécutable ELF" => systeme::elf,
         "Exécutable Mach-O" => systeme::macho,
         "Exécutable Mach-O universel" => systeme::macho_fat,
-        "Liste de propriétés binaire (bplist)" => systeme::bplist,
+        "Classe Java" => bases::java_class,
+        "Dalvik (DEX)" => bases::dex,
+        "Dalvik optimisé (ODEX)" => bases::odex,
+        "Dalvik vérifié (VDEX)" => bases::vdex,
+        "Image ART Android" => bases::art,
+        "Cache partagé dyld (Apple)" => bases::dyld,
+        "Micrologiciel Apple (IMG4, IM4P)" => cles::asn1,
+        "Noyau Linux (bzImage)" => bases::bzimage,
+        "WebAssembly" => bases::wasm,
+        // -------------------------------------------------- bases, journaux
+        "SQLite" => sqlite,
+        "Journal WAL SQLite (-wal)" => bases::wal,
+        "Journal d'annulation SQLite (-journal)" => bases::journal,
+        "Index WAL SQLite (-shm)" => bases::shm,
+        "Base ESE" => bases::ese,
+        "Base Access (MDB, ACCDB)" => bases::access,
+        "Base Berkeley DB" => bases::berkeley,
+        "Base Realm" => bases::realm,
+        "Capture réseau (PCAP)" => bases::pcap,
+        "Capture réseau (PCAPNG)" => bases::pcapng,
+        // --------------------------------------- disques, volumes, mémoire
+        "Image disque EnCase (E01, Ex01)" | "Image logique EnCase (L01, Lx01)" => disques::ewf,
+        "Image FTK (AD1)" => estime::entier,
+        "Image AFF (ancien format)" => disques::aff,
+        "Disque virtuel VHD" => disques::vhd,
+        "Disque virtuel VHDX" => disques::vhdx,
+        "Disque virtuel VMDK" => disques::vmdk,
+        "Disque virtuel QCOW" => disques::qcow,
+        "Disque virtuel VDI" => disques::vdi,
+        "Disque virtuel Parallels (HDD)" => disques::parallels,
+        // Reconnue à son pied : le début s'en déduit (voir `run`).
+        "Image disque Apple (DMG)" => |_| None,
+        "Image disque Apple clairsemée (sparseimage)" => disques::sparseimage,
+        "Cliché instantané de volume (VSS)" => disques::vss,
+        "Disque partitionné (GPT)" => disques::gpt,
+        "Carte de partitions Apple (APM)" => disques::apm,
+        "Disque partitionné (MBR)" => disques::mbr,
+        "Volume physique LVM" => disques::lvm,
+        "Membre de grappe RAID Linux (md)" => disques::md,
+        "Volume NTFS" => disques::ntfs,
+        "Volume exFAT" => disques::exfat,
+        "Volume ReFS" => disques::refs,
+        "Volume FAT" => disques::fat,
+        "Volume HFS+" => disques::hfsplus,
+        "Conteneur APFS" => disques::apfs,
+        "Volume ext2/3/4" => disques::ext,
+        "Volume XFS" => disques::xfs,
+        "Volume Btrfs" => disques::btrfs,
+        "Volume F2FS" => disques::f2fs,
+        "Volume EROFS" => disques::erofs,
+        "Système de fichiers SquashFS" => disques::squashfs,
+        "Système de fichiers cramfs" => disques::cramfs,
+        "Système de fichiers UBIFS" => disques::ubi,
+        "Espace d'échange Linux (swap)" => disques::swap,
+        "Image ISO 9660" => disques::iso,
+        "Image UDF" => disques::udf,
+        "Image clairsemée Android (sparse)" => disques::sparse,
+        "Image d'amorçage Android (boot.img)" => disques::boot,
+        "Métadonnées de vérification Android (vbmeta)" => disques::vbmeta,
+        "Arborescence de périphériques Android (dtbo)" => disques::dtbo,
+        "Arborescence de périphériques (DTB)" => disques::dtb,
+        "Mise à jour Android (payload.bin)" => disques::payload,
+        "Partition dynamique Android (super.img)" => disques::super_img,
+        "Mémoire vive LiME" => disques::lime,
+        "Vidage mémoire Windows (complet ou noyau)" => disques::pagedump,
+        "Minividage Windows (minidump)" => systeme::minidump,
+        "Fichier d'hibernation Windows" | "État de machine virtuelle VMware" => estime::memoire,
+        // ------------------------------------------------ chiffrement, clés
+        "Volume LUKS" => disques::luks,
+        "Volume BitLocker" => disques::bitlocker,
+        "KeePass (KDBX)" => cles::kdbx,
+        "KeePass 1 (KDB)" => cles::kdb,
+        "Password Safe (PSAFE3)" => cles::psafe3,
+        "Message PGP" | "Clé ou signature PGP (armure ASCII)" | "Clé ou certificat PEM" => cles::armor,
+        "Message OpenPGP binaire" => cles::openpgp_message,
+        "Clé OpenPGP binaire (trousseau)" => cles::openpgp_key,
+        "Fichier age" => cles::age,
+        "OpenSSL (chiffré)" => cles::openssl,
+        "Image disque Apple chiffrée" => disques::encrcdsa,
+        "Trousseau Apple (keychain)" => cles::keychain,
+        "Trousseau GnuPG (keybox)" => cles::keybox,
+        "Magasin de clés Java (JKS, JCEKS)" => cles::java_keystore,
+        "Magasin de clés PKCS#12 (PFX)" | "Signature PKCS#7 (catalogue, Authenticode)" | "Certificat X.509 (DER)" => cles::asn1,
+        "Clé publique SSH" => cles::ssh_pub,
+        "Objet chiffré DPAPI (Windows)" => cles::dpapi,
+        "Clé maîtresse DPAPI (Windows)" => cles::masterkey,
+        // ---------------------------------------------------------- polices
+        "Police TrueType / OpenType" => bases::ttf,
+        "Collection de polices (TTC)" => bases::ttc,
+        "Police web (WOFF)" => bases::woff,
         _ => return None,
     })
 }
@@ -75,6 +287,12 @@ pub(super) fn found(len: u64, level: Reliability) -> Option<Found> {
 /// Comme `found`, avec l'extension que la structure désigne.
 pub(super) fn found_ext(len: u64, level: Reliability, ext: &'static str) -> Option<Found> {
     (len > 0).then_some(Found { len, level, ext: Some(ext) })
+}
+
+/// Position ou taille lue sur 64 bits, ramenée à 256 Tio au plus : au-delà, elle
+/// dépasse de toute façon la zone, et les calculs qui la suivent ne débordent pas.
+pub(super) fn grand(v: u64) -> u64 {
+    v.min(1 << 48)
 }
 
 pub(super) fn be16(b: &[u8], o: usize) -> u16 {
@@ -325,13 +543,18 @@ fn bmp(r: &mut Reader) -> Option<Found> {
         && matches!(dib, 40 | 52 | 56 | 108 | 124)
         && planes == 1
         && matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32)
-        && matches!(comp, 0 | 3 | 6)
+        && matches!(comp, 0..=3 | 6)
         && (1..=65_535).contains(&w)
         && hgt != 0
         && hgt.abs() <= 65_535
         && (14 + dib..=14 + dib + 1040).contains(&off);
     if !sane {
         return None;
+    }
+    if matches!(comp, 1 | 2) {
+        // Compressé (RLE) : la taille des pixels est écrite, et ils finissent par « 00 01 ».
+        let end = off + le32(h, 34) as u64;
+        return if size == end && end <= r.limit() && r.is(end - 2, &[0, 1]) { found(size, Consistent) } else { None };
     }
     let expected = off + (w as u64 * bpp).div_ceil(32) * 4 * hgt.unsigned_abs();
     if size < expected || size > expected + 1024 || size > r.limit() {
@@ -494,6 +717,22 @@ impl ZipKind {
 }
 
 /// Une entrée validée, telle que le répertoire central devra la décrire.
+/// Bloc de signature d'une application Android : sa taille au début et à la
+/// fin, puis sa marque. Rend la position qui le suit, celle du répertoire.
+fn apk_block(r: &mut Reader, pos: u64) -> Option<u64> {
+    let zeros = r.get(pos, 4096)?.iter().take_while(|&&b| b == 0).count() as u64;
+    // La taille, sur 64 bits, ne commence pas par un octet nul sauf si le bloc
+    // est aligné : la fin des zéros se cherche des deux façons.
+    for start in [pos, (pos + zeros).next_multiple_of(4096), pos + zeros] {
+        let Some(size) = r.le64(start).filter(|&n| (24..1 << 26).contains(&n)) else { continue };
+        let end = start + 8 + size;
+        if r.le64(end - 24) == Some(size) && r.is(end - 16, b"APK Sig Block 42") && r.is(end, b"PK\x01\x02") {
+            return Some(end);
+        }
+    }
+    None
+}
+
 struct ZipEntry {
     end: u64,
     name: Vec<u8>,
@@ -617,12 +856,14 @@ fn zip_entry(r: &mut Reader, pos: u64, unverified: &mut u64) -> Option<ZipEntry>
 
 /// Entrées l'une après l'autre, chacune contrôlée par sa somme de contrôle,
 /// puis répertoire central et fin d'archive.
-fn zip(r: &mut Reader) -> Option<Found> {
+pub(super) fn zip(r: &mut Reader) -> Option<Found> {
     let mut pos = 0u64;
     let (mut unverified, mut good) = (0u64, 0u64);
     // (position, date, CRC, tailles, nom) de chaque entrée validée
     let mut entries: Vec<(u64, u32, u32, u64, u64, Vec<u8>)> = Vec::new();
     let (mut dir_start, mut dir_count) = (None::<u64>, 0usize);
+    let mut seen: Vec<bool> = Vec::new();
+    let mut signed = false;
     let mut kind = ZipKind::default();
     while let Some(sig) = r.get(pos, 4).map(|b| le32(b, 0)) {
         match sig {
@@ -639,8 +880,13 @@ fn zip(r: &mut Reader) -> Option<Found> {
                 }
             }
             0x0201_4B50 if dir_count < entries.len() => {
-                // Le répertoire central répète, dans l'ordre, ce que chaque entrée a montré.
-                let (at, stamp, crc, packed, plain, name) = &entries[dir_count];
+                seen.resize(entries.len(), false);
+                // Le répertoire central répète ce que chaque entrée a montré :
+                // dans le même ordre, ou dans celui que choisit l'outil.
+                let Some(place) = r.le32(pos + 42) else { break };
+                let i = if place == u32::MAX { Some(dir_count) } else { entries.binary_search_by_key(&(place as u64), |e| e.0).ok() };
+                let Some(i) = i.filter(|&i| !seen[i]) else { break };
+                let (at, stamp, crc, packed, plain, name) = &entries[i];
                 let Some(h) = r.get(pos, 46) else { break };
                 let (nlen, rest) = (le16(h, 28) as usize, le16(h, 30) as u64 + le16(h, 32) as u64);
                 let same = |field: u32, value: u64| field == 0xFFFF_FFFF || field as u64 == value;
@@ -650,6 +896,7 @@ fn zip(r: &mut Reader) -> Option<Found> {
                 }
                 dir_start.get_or_insert(pos);
                 dir_count += 1;
+                seen[i] = true;
                 pos += 46 + nlen as u64 + rest;
             }
             0x0606_4B50 if dir_start.is_some() => {
@@ -664,7 +911,9 @@ fn zip(r: &mut Reader) -> Option<Found> {
                 // Le répertoire doit décrire exactement les entrées parcourues,
                 // et se trouver là où la fin d'archive l'annonce : l'archive
                 // commence donc bien à notre en-tête.
-                if end > r.limit() || dir_count != entries.len() || (dir_off != 0xFFFF_FFFF && Some(dir_off) != dir_start) {
+                // Seules les entrées sans nom (remplissage des outils d'Android) en sont absentes.
+                let missing = entries.iter().zip(&seen).any(|(e, &s)| !s && !e.5.is_empty());
+                if end > r.limit() || missing || (dir_off != 0xFFFF_FFFF && Some(dir_off) != dir_start) {
                     break;
                 }
                 // Un commentaire final est du texte : autre chose, ce sont des octets étrangers.
@@ -672,9 +921,15 @@ fn zip(r: &mut Reader) -> Option<Found> {
                 if comment > 0 && !r.get(pos + 22, comment as usize).is_some_and(text) {
                     break;
                 }
-                let level = if unverified == 0 { Verified } else { Consistent };
+                let level = if unverified == 0 && !signed { Verified } else { Consistent };
                 return Some(Found { len: end, level, ext: kind.ext() });
             }
+            // Application Android : le bloc de signature (v2 et suivantes) est
+            // rangé entre les entrées et le répertoire, parfois après des zéros.
+            _ if dir_start.is_none() && !signed && !entries.is_empty() => match apk_block(r, pos) {
+                Some(next) => (pos, signed) = (next, true),
+                None => break,
+            },
             _ => break,
         }
     }
@@ -684,7 +939,7 @@ fn zip(r: &mut Reader) -> Option<Found> {
 
 // --------------------------------------------------------------------- gzip
 
-fn gzip(r: &mut Reader) -> Option<Found> {
+pub(super) fn gzip(r: &mut Reader) -> Option<Found> {
     let flags = r.get(0, 10)?[3];
     if flags & 0xE0 != 0 {
         return None;
@@ -735,11 +990,19 @@ fn sqlite(r: &mut Reader) -> Option<Found> {
         && h[21..24] == [64, 32, 32]
         && h[72..92].iter().all(|&b| b == 0)
         && matches!(h[100], 2 | 5 | 10 | 13)
-        // Le nombre de pages n'est fiable que s'il date de la dernière écriture.
-        && pages > 0
-        && be32(h, 24) == be32(h, 92);
+;
+    let dated = pages > 0 && be32(h, 24) == be32(h, 92);
     let len = pages * page;
-    if !sane || len > r.limit() {
+    if !sane {
+        return None;
+    }
+    // Le nombre de pages n'est fiable que s'il date de la dernière écriture ;
+    // les SQLite d'avant 2010 ne l'écrivent pas.
+    if !dated {
+        // Des pages entières : les zéros qui finissent la dernière en sont.
+        return super::estime::depuis(r, page).map(|f| Found { len: f.len.next_multiple_of(page).min(r.limit()), ..f });
+    }
+    if len > r.limit() {
         return None;
     }
     found(len, Consistent)
@@ -769,7 +1032,9 @@ fn riff(r: &mut Reader) -> Option<Found> {
             (b"WAVE" | b"QLCM" | b"CDXA", b"fmt ") => 1,
             (b"WAVE" | b"QLCM" | b"CDXA", b"data") => 2,
             (b"AVI ", b"LIST") | (b"WEBP", b"VP8 " | b"VP8L" | b"VP8X") | (b"RMID", b"data") | (b"ACON", b"anih") => 3,
-            _ => 0,
+            (b"WAVE" | b"QLCM" | b"CDXA" | b"AVI " | b"WEBP" | b"RMID" | b"ACON", _) => 0,
+            // Forme inconnue : seule la suite des blocs est vérifiée.
+            _ => 3,
         };
         pos += 8 + len + (len & 1);
     }

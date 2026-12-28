@@ -641,7 +641,7 @@ struct Ext {
 }
 
 enum XData {
-    Embedded(Vec<u8>),
+    Embedded(Arc<[u8]>),
     Stream(u64, u64),
 }
 
@@ -651,7 +651,7 @@ struct Collected {
     /// (dossier parent, nom, inode, date d'ajout dans le dossier)
     drecs: Vec<(u64, String, u64, u64)>,
     extents: HashMap<u64, Vec<Ext>>,
-    /// Attributs utiles seulement : compression, fourche de ressources, cible de lien.
+    /// Attributs étendus de chaque inode, dans l'ordre de l'arbre.
     xattrs: HashMap<u64, Vec<(String, XData)>>,
 }
 
@@ -709,13 +709,10 @@ fn collect(rec: &mut Collected, k: &[u8], v: &[u8]) {
         TYPE_XATTR => {
             let len = le16(k, 8) as usize;
             let name = String::from_utf8_lossy(slice(k, 10, len).split(|&c| c == 0).next().unwrap_or(&[])).into_owned();
-            if !matches!(name.as_str(), "com.apple.decmpfs" | "com.apple.ResourceFork" | "com.apple.fs.symlink") {
-                return;
-            }
             let (flags, xlen) = (le16(v, 0), le16(v, 2) as usize);
             let data = slice(v, 4, xlen);
             let x = if flags & XATTR_DATA_EMBEDDED != 0 {
-                XData::Embedded(data.to_vec())
+                XData::Embedded(data.into())
             } else if flags & XATTR_DATA_STREAM != 0 {
                 XData::Stream(le64(data, 0), le64(data, 8))
             } else {
@@ -978,36 +975,40 @@ fn build_tree(nx: &Nx, vol: &VolHead, xts: Option<&Xts128>, files: &mut Vec<Cont
     // Lecteur provisoire : l'en-tête d'un fichier compressé peut être dans un flux, chiffré.
     let peek = ApfsData { src: nx.src.clone(), bs, xts: xts.cloned(), files: Vec::new(), cache: super::Decompressed::new() };
     let mut dataless = 0usize;
-    // Fourche de ressources d'un fichier non compressé : un flux à part, comme un flux NTFS.
-    let rsrc_of = |file_id: u64, base: &Node, files: &mut Vec<Content>| -> Option<Node> {
-        // Sur un fichier compressé, la fourche porte les données compressées : elle est déjà lue.
-        let compressed = rec.inodes.get(&file_id).is_some_and(|i| i.bsd_flags & UF_COMPRESSED != 0)
-            && rec.xattrs.get(&file_id).is_some_and(|l| l.iter().any(|(k, _)| k == "com.apple.decmpfs"));
-        if base.is_dir || base.flags & F_SYMLINK != 0 || compressed {
-            return None;
-        }
-        let x = rec.xattrs.get(&file_id)?.iter().find(|(k, _)| k == "com.apple.ResourceFork").map(|(_, x)| x)?;
-        let mut node = base.clone();
-        node.name = format!("{}:rsrc", base.name);
-        node.flags |= F_ADS;
-        node.flags &= !F_NO_DATA;
-        match x {
-            XData::Embedded(b) => {
-                node.size = b.len() as u64;
-                node.data = DataLoc::Inline(b.clone().into());
+    let mut attributes = 0usize;
+    // Attributs étendus d'un élément, et sa fourche de ressources (« :rsrc ») : des
+    // flux à part, comme ceux de NTFS. Ceux qui sont déjà lus autrement ne se
+    // répètent pas : compression et données compressées, cible d'un lien symbolique.
+    let mut attrs_of = |file_id: u64, base: &Node, files: &mut Vec<Content>| -> Vec<Node> {
+        let Some(list) = rec.xattrs.get(&file_id) else { return Vec::new() };
+        let compressed = rec.inodes.get(&file_id).is_some_and(|i| i.bsd_flags & UF_COMPRESSED != 0) && list.iter().any(|(k, _)| k == "com.apple.decmpfs");
+        let mut out = Vec::new();
+        for (name, x) in list {
+            let rsrc = name == "com.apple.ResourceFork";
+            if (compressed && (rsrc || name == "com.apple.decmpfs")) || (base.flags & F_SYMLINK != 0 && name == "com.apple.fs.symlink") {
+                continue;
             }
-            XData::Stream(id, size) => {
-                let exts = rec.extents.get(id).cloned().unwrap_or_default();
-                node.size = *size;
-                node.data = if xts.is_some() {
-                    files.push(Content::Encrypted(exts));
-                    DataLoc::External((files.len() - 1).to_string().into())
-                } else {
-                    DataLoc::Runs(runs_for(&exts, *size, bs).into())
-                };
+            let mut node = super::attribut(base, if rsrc { "rsrc" } else { name });
+            match x {
+                XData::Embedded(b) => {
+                    node.size = b.len() as u64;
+                    node.data = DataLoc::Inline(b.clone());
+                }
+                XData::Stream(id, size) => {
+                    let exts = rec.extents.get(id).cloned().unwrap_or_default();
+                    node.size = *size;
+                    node.data = if xts.is_some() {
+                        files.push(Content::Encrypted(exts));
+                        DataLoc::External((files.len() - 1).to_string().into())
+                    } else {
+                        DataLoc::Runs(runs_for(&exts, *size, bs).into())
+                    };
+                }
             }
+            attributes += usize::from(!rsrc);
+            out.push(node);
         }
-        Some(node)
+        out
     };
     let mut make = |file_id: u64, name: String, files: &mut Vec<Content>| -> Node {
         let ino = rec.inodes.get(&file_id).unwrap_or(&empty);
@@ -1046,7 +1047,7 @@ fn build_tree(nx: &Nx, vol: &VolHead, xts: Option<&Xts128>, files: &mut Vec<Cont
         // Fichier compressé : en-tête decmpfs, contenu dans l'attribut ou la fourche de ressources.
         let decmpfs = if ino.bsd_flags & UF_COMPRESSED != 0 { find("com.apple.decmpfs") } else { None };
         let bytes = |x: &XData| match x {
-            XData::Embedded(b) => Bytes::Inline(b.clone()),
+            XData::Embedded(b) => Bytes::Inline(b.to_vec()),
             XData::Stream(id, size) => Bytes::Stream(stream(*id), *size),
         };
         if let Some(x) = decmpfs {
@@ -1104,11 +1105,11 @@ fn build_tree(nx: &Nx, vol: &VolHead, xts: Option<&Xts128>, files: &mut Vec<Cont
             node.extra_mut().added = stamp(added);
         }
         let is_dir = node.is_dir;
-        let rsrc = rsrc_of(file_id, &node, files);
+        let attrs = attrs_of(file_id, &node, files);
         let id = cat.add(node);
         parents.push(parent);
-        if let Some(r) = rsrc {
-            cat.add(r);
+        for a in attrs {
+            cat.add(a);
             parents.push(parent);
         }
         named.insert(file_id);
@@ -1131,9 +1132,12 @@ fn build_tree(nx: &Nx, vol: &VolHead, xts: Option<&Xts128>, files: &mut Vec<Cont
     for id in &nameless {
         let dir = *lost.get_or_insert_with(|| cat.virtual_dir("$Inodes sans nom"));
         let node = make(*id, format!("inode_{id}"), files);
-        let n = cat.add(node);
-        cat.nodes[n as usize].parent = dir;
-        parents.push(u64::MAX);
+        let attrs = attrs_of(*id, &node, files);
+        for node in std::iter::once(node).chain(attrs) {
+            let n = cat.add(node);
+            cat.nodes[n as usize].parent = dir;
+            parents.push(u64::MAX);
+        }
     }
     // Rattachement : le parent d'une entrée est le dossier qui la contient.
     let mut detached = 0usize;
@@ -1159,6 +1163,9 @@ fn build_tree(nx: &Nx, vol: &VolHead, xts: Option<&Xts128>, files: &mut Vec<Cont
     }
     if detached > 0 {
         notes.push(trf!("{detached} élément(s) dont le dossier parent est introuvable, rangés sous « $Sans dossier parent ».", "{detached} item(s) whose parent folder cannot be found, placed under “$Sans dossier parent”."));
+    }
+    if attributes > 0 {
+        notes.push(super::note_attributs(attributes));
     }
     if undecoded > 0 {
         notes.push(trf!("{undecoded} entrée(s) de dossier sans inode lisible.", "{undecoded} folder entry(ies) without a readable inode."));
@@ -1348,10 +1355,10 @@ fn scan_volume(nx: &Nx, vol: &VolHead, xts: Option<Xts128>, progress: &dyn Fn(u6
         notes.push(tr!("Fichiers compressés par le système (decmpfs) : décompressés à la lecture.", "Files compressed by the system (decmpfs): decompressed when read.").into());
     }
     cat.finish();
-    let external: Option<Box<dyn ExternalData>> = if files.is_empty() {
+    let external: Option<Arc<dyn ExternalData>> = if files.is_empty() {
         None
     } else {
-        Some(Box::new(ApfsData { src: nx.src.clone(), bs: nx.bs, xts, files, cache: super::Decompressed::new() }))
+        Some(Arc::new(ApfsData { src: nx.src.clone(), bs: nx.bs, xts, files, cache: super::Decompressed::new() }))
     };
     Ok(FsScan { catalog: cat, label: vol.name.clone(), cluster_size: nx.bs as u32, free_runs: Vec::new(), notes, external, encryption: None })
 }

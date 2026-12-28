@@ -37,20 +37,6 @@ pub struct Query {
     pub utf16: bool,
 }
 
-impl Query {
-    pub fn describe(&self) -> String {
-        match self.mode {
-            Mode::Text if self.text.trim().lines().count() > 1 => {
-                let terms: Vec<&str> = self.text.lines().map(str::trim).filter(|t| !t.is_empty()).collect();
-                trf!("{} mots-clés ({})", "{} keywords ({})", terms.len(), terms.iter().take(5).map(|t| trf!("« {t} »", "“{t}”")).collect::<Vec<_>>().join(", "))
-            }
-            Mode::Text => trf!("« {} »", "“{}”", self.text.trim()),
-            Mode::Bytes => trf!("octets {}", "bytes {}", self.text.trim()),
-            Mode::Regex => format!("regex {}", self.text),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub offset: u64,
@@ -229,6 +215,5 @@ mod tests {
         assert!(re.is_match("BÊTA".as_bytes()));
         assert!(re.is_match(&[b'b', 0, 0xEA, 0, b't', 0, b'a', 0]));
         assert!(re.is_match(b"c.d") && !re.is_match(b"cxd"));
-        assert!(q.describe().starts_with("3 mots-clés"));
     }
 }

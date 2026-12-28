@@ -4,7 +4,8 @@
 //! direct, sont une source comme une autre : voir `device`.
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,6 +39,14 @@ pub trait ImageSource: Send + Sync {
     /// la fin du support ; une couche qui en sait plus le dit.
     fn missing(&self, offset: u64, len: u64) -> u64 {
         past_end(self.len(), offset, len)
+    }
+    /// Taille des morceaux que cette source décode d'un coup (décompression,
+    /// sommes de contrôle, déchiffrement), si plusieurs fils peuvent en décoder
+    /// en même temps et y gagner. `None`, par défaut : les données sont lues
+    /// telles quelles, ou un seul fil à la fois peut lire ; mieux vaut alors une
+    /// lecture à la fois, dans l'ordre (un disque mécanique n'a qu'un bras).
+    fn decode_unit(&self) -> Option<u64> {
+        None
     }
 }
 
@@ -310,6 +319,29 @@ pub(crate) fn segment_ext(rank: u32, numeric: bool) -> Option<String> {
     }
 }
 
+/// Conteneur d'image ou de fichiers qu'OExplore reconnaît sans savoir le lire :
+/// son nom, et ce qu'il faut en faire. Seules des signatures longues comptent :
+/// une vraie image brute ne doit jamais être refusée.
+fn unreadable_container(path: &Path) -> Option<(&'static str, &'static str)> {
+    let mut head = [0u8; 16];
+    let n = read_full(&RawSource::single(path).ok()?, 0, &mut head).ok()?;
+    let h = &head[..n];
+    let ftk = tr!("L'ouvrir dans FTK Imager, en exporter les fichiers, puis lire le dossier obtenu en mode logique.", "Open it in FTK Imager, export its files, then read the resulting folder in logical mode.");
+    if h.starts_with(b"LVF\x09\x0D\x0A\xFF\x00") || h.starts_with(b"LEF2\x0D\x0A\x81\x00") {
+        Some((tr!("« image logique EnCase » (L01, Lx01)", "“EnCase logical image” (L01, Lx01)"), ftk))
+    } else if h.starts_with(b"ADSEGMENTEDFILE\x00") {
+        Some((tr!("« image FTK » (AD1)", "“FTK image” (AD1)"), ftk))
+    } else if h.starts_with(b"AFF10\r\n\x00") {
+        Some((tr!("AFF, l'ancien format (avant AFF4)", "AFF, the old format (before AFF4)"), tr!("La convertir en image brute avec affconvert (AFFLIB), ou en E01.", "Convert it to a raw image with affconvert (AFFLIB), or to E01.")))
+    } else if h.starts_with(b"WithoutFreeSpace") || h.starts_with(b"WithouFreSpacExt") {
+        Some((tr!("« disque virtuel Parallels » (HDD)", "“Parallels virtual disk” (HDD)"), tr!("Le convertir : qemu-img convert -f parallels -O raw.", "Convert it: qemu-img convert -f parallels -O raw.")))
+    } else if h.starts_with(b"encrcdsa") {
+        Some((tr!("« image disque Apple chiffrée »", "“encrypted Apple disk image”"), tr!("La déchiffrer sur un Mac avec son mot de passe : hdiutil convert -format UDTO.", "Decrypt it on a Mac with its password: hdiutil convert -format UDTO.")))
+    } else {
+        None
+    }
+}
+
 /// Segments d'une image brute découpée : leurs noms, dans l'ordre, et ce qu'il faut signaler.
 pub(crate) struct SegmentSeries {
     pub names: Vec<String>,
@@ -387,12 +419,8 @@ pub fn evidence_files(path: &Path, format: ImageFormat) -> Vec<PathBuf> {
             }
             _ => Vec::new(),
         },
-        // `.E01`, `.E02`… `.EAA` (ou `.L01`, `.Ex01`…) : même première lettre, même longueur.
-        ImageFormat::Ewf => {
-            let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
-            let first = ext.chars().next().map(|c| c.to_ascii_uppercase());
-            siblings(&|e, _| e.len() == ext.len() && e.len() >= 3 && e.chars().next().map(|c| c.to_ascii_uppercase()) == first && e.chars().skip(1).all(|c| c.is_ascii_alphanumeric()))
-        }
+        // `.E01`, `.E02`… `.EAA`… `.FAA`, ou `.Ex01`…
+        ImageFormat::Ewf => crate::e01::series(path),
         ImageFormat::Vmdk => crate::vdisk::related_files(path),
         // Conteneur AFF4 réparti : ses autres volumes sont cherchés dans le même
         // dossier (`aff4::Container::discover`). Tous les `.aff4` et `.af4` du
@@ -420,6 +448,13 @@ pub fn evidence_files(path: &Path, format: ImageFormat) -> Vec<PathBuf> {
 }
 
 impl RawSource {
+    /// Ce fichier seul, sans chercher d'autres segments.
+    fn single(path: &Path) -> io::Result<RawSource> {
+        let f = File::open(path)?;
+        let len = f.metadata()?.len();
+        Ok(RawSource { segs: vec![(0, len, f)], len })
+    }
+
     pub fn open(path: &Path) -> Result<(Self, Vec<PathBuf>)> {
         let o = RawSource::open_series(path)?;
         Ok((o.source, o.paths))
@@ -442,6 +477,24 @@ impl RawSource {
             let l = f.metadata()?.len();
             segs.push((pos, l, f));
             pos += l;
+        }
+        // Un outil de découpe donne la même taille à tous les segments, sauf au
+        // dernier. Un autre écart décale tout ce qui suit : partitions et fichiers
+        // se liraient de travers, sans un mot.
+        if let Some((&(_, size, _), rest)) = segs.split_first() {
+            let odd: Vec<String> = rest
+                .iter()
+                .enumerate()
+                .filter(|&(i, s)| s.1 != size && (i + 1 < rest.len() || s.1 > size))
+                .map(|(i, s)| trf!("{} ({} octets)", "{} ({} bytes)", paths[i + 1].file_name().unwrap_or_default().to_string_lossy(), s.1))
+                .collect();
+            if !odd.is_empty() {
+                warnings.push(trf!(
+                    "Segments de tailles différentes : le premier fait {size} octets, mais {}{}. Segment tronqué, manquant ou venu d'une autre image ? Ce qui suit serait décalé : à vérifier avant de se fier au contenu.", "Segments of different sizes: the first is {size} bytes, but {}{}. Truncated or missing segment, or one from another image? What follows would be shifted: to be checked before trusting the content.",
+                    odd.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                    if odd.len() > 5 { trf!(" et {} autre(s)", " and {} other(s)", odd.len() - 5) } else { String::new() }
+                ));
+            }
         }
         Ok(RawOpened { source: RawSource { segs, len: pos }, paths, warnings })
     }
@@ -466,23 +519,23 @@ impl ImageSource for RawSource {
 // ---------------------------------------------------------------------- E01
 
 pub struct EwfSource {
-    inner: ewf::EwfReader,
+    inner: crate::e01::Reader,
     /// Secteurs que l'outil d'acquisition n'a pas pu lire : l'image porte à
     /// leur place un remplissage, signalé à chaque lecture qui le rend.
     replaced: Replaced,
     /// Taille d'un bloc de l'E01 (unité de compression), et d'un secteur.
     chunk: u64,
     sector: u64,
-    /// Blocs (rangs) que la bibliothèque n'a pas pu décoder (bloc compressé
-    /// abîmé, segment illisible) : lus comme des zéros, comptés comme
-    /// octets de remplacement, et listés comme secteurs illisibles.
+    /// Blocs (rangs) qui n'ont pas pu être rendus (somme de contrôle fausse,
+    /// bloc compressé abîmé, segment illisible) : lus comme des zéros, comptés
+    /// comme octets de remplacement, et listés comme secteurs illisibles.
     broken: std::sync::Mutex<std::collections::BTreeSet<u64>>,
-    /// Octets couverts par les blocs des segments trouvés : la taille de
-    /// l'image, sauf si des segments manquent à la fin de la série. Au-delà,
-    /// rien n'existe à lire : des zéros, comptés comme manquants, sus d'avance
+    /// Octets de l'image que les segments trouvés ne contiennent pas (segments
+    /// manquants ou coupés), dans l'ordre ; vide pour une série entière. Rien
+    /// n'existe à lire là : des zéros, comptés comme manquants, sus d'avance
     /// (`missing`) et sans erreur de lecture (ce ne sont pas des secteurs
     /// illisibles, l'avertissement de l'ouverture le dit).
-    present: u64,
+    absent: Vec<Range<u64>>,
 }
 
 impl EwfSource {
@@ -527,6 +580,9 @@ impl EwfSource {
 }
 
 impl ImageSource for EwfSource {
+    fn decode_unit(&self) -> Option<u64> {
+        Some(self.chunk)
+    }
     fn len(&self) -> u64 {
         self.inner.total_size()
     }
@@ -534,15 +590,17 @@ impl ImageSource for EwfSource {
         if offset >= self.len() || buf.is_empty() {
             return Ok(0);
         }
-        // Fin de l'image absente de la série (segments manquants) : des zéros, comptés.
-        if offset >= self.present {
-            let n = buf.len().min((self.len() - offset) as usize);
+        let hole = self.absent.iter().find(|h| h.end > offset);
+        // Partie de l'image absente de la série (segments manquants) : des zéros, comptés.
+        if let Some(h) = hole.filter(|h| h.start <= offset) {
+            let n = (buf.len() as u64).min(h.end - offset) as usize;
             buf[..n].fill(0);
             note_filled(n as u64);
             return Ok(n);
         }
         // Une lecture qui y entre s'arrête à sa limite : l'appelant boucle (`read_full`).
-        let present = (self.present - offset).min(buf.len() as u64) as usize;
+        let limit = hole.map_or(self.len(), |h| h.start);
+        let present = (limit - offset).min(buf.len() as u64) as usize;
         let buf = &mut buf[..present];
         match self.inner.read_at(buf, offset) {
             Ok(n) => {
@@ -554,7 +612,7 @@ impl ImageSource for EwfSource {
     }
     fn missing(&self, offset: u64, len: u64) -> u64 {
         let n = inside(self.len(), offset, len);
-        let absent = offset.saturating_add(n).saturating_sub(offset.max(self.present));
+        let absent: u64 = self.absent.iter().map(|h| offset.saturating_add(n).min(h.end).saturating_sub(offset.max(h.start))).sum();
         self.replaced.overlap(offset, n) + self.broken_overlap(offset, n) + absent + past_end(self.len(), offset, len)
     }
     /// Secteurs des blocs abîmés rencontrés jusqu'ici.
@@ -574,76 +632,45 @@ impl ImageSource for EwfSource {
     }
 }
 
-/// Octets de l'image couverts par les blocs que les tables des segments
-/// trouvés décrivent. La bibliothèque `ewf` ouvre sans erreur une série dont
-/// les derniers segments manquent (un `.E04` absent après `.E03`) : la taille
-/// annoncée par la section « volume » reste celle de l'image entière, et sa
-/// fin se lirait comme des blocs illisibles, sans que rien ne l'ait dit à
-/// l'ouverture. Ici, l'écart est constaté, dit (avertissement, et ligne des
-/// propriétés), et la fin absente comptée comme manquante.
-fn ewf_present(r: &ewf::EwfReader, path: &Path, meta: &mut Vec<(String, String)>, warnings: &mut Vec<String>) -> u64 {
+/// Octets de l'image que les segments trouvés ne contiennent pas, d'après les
+/// blocs qui manquent (`chunks`). Une série dont un segment manque garde la
+/// taille annoncée par la section « volume », et ce qu'il portait se lirait
+/// comme des blocs illisibles, sans que rien ne l'ait dit à l'ouverture. Ici,
+/// l'écart est constaté, dit (avertissement, et ligne des propriétés), et la
+/// partie absente comptée comme manquante. `why` : ce qui manque, s'il est connu.
+fn ewf_absent(r: &crate::e01::Reader, path: &Path, chunks: Vec<Range<u64>>, why: &str, meta: &mut Vec<(String, String)>, warnings: &mut Vec<String>) -> Vec<Range<u64>> {
     let (len, chunk) = (r.total_size(), r.chunk_size());
-    if chunk == 0 {
-        return len;
-    }
-    let (expected, found) = (len.div_ceil(chunk), r.chunk_count() as u64);
-    if found >= expected {
-        return len;
-    }
-    let present = found.saturating_mul(chunk).min(len);
+    let Some(first) = chunks.first() else { return Vec::new() };
+    let from = first.start.saturating_mul(chunk);
+    let expected = len.div_ceil(chunk);
+    let found = expected - chunks.iter().map(|c| c.end - c.start).sum::<u64>();
+    let absent: Vec<Range<u64>> = chunks.into_iter().map(|c| c.start.saturating_mul(chunk).min(len)..c.end.saturating_mul(chunk).min(len)).collect();
+    let size: u64 = absent.iter().map(|a| a.end - a.start).sum();
     let segments = evidence_files(path, ImageFormat::Ewf);
     let last = segments.last().and_then(|p| p.file_name()).map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     meta.push((
         tr!("Blocs présents", "Chunks present").into(),
         trf!(
-            "{found} sur {expected} : {} absents en fin d'image", "{found} of {expected}: {} missing at the end of the image",
-            fmt_size(len - present)
+            "{found} sur {expected} : {} absents à partir de l'octet {from}", "{found} of {expected}: {} missing from byte {from}",
+            fmt_size(size)
         ),
     ));
+    let why = if why.is_empty() { tr!("un ou plusieurs segments manquent sans doute à la fin de la série", "one or more segments are probably missing at the end of the series") } else { why };
     warnings.push(trf!(
-        "Image E01 incomplète : sa taille ({} octets) demande {expected} bloc(s) de {}, les {} segment(s) trouvé(s) (jusqu'à {last}) n'en contiennent que {found}. Un ou plusieurs segments manquent sans doute à la fin de la série. Les {} octets de la fin de l'image (à partir de l'octet {present}) sont absents : ils se lisent comme des zéros et sont comptés comme manquants dans les empreintes et la colonne Intégrité.",
-        "Incomplete E01 image: its size ({} bytes) requires {expected} chunk(s) of {}, the {} segment(s) found (up to {last}) hold only {found}. One or more segments are probably missing at the end of the series. The {} bytes at the end of the image (from byte {present}) are absent: they read as zeros and are counted as missing in the hashes and the Integrity column.",
+        "Image E01 incomplète : sa taille ({} octets) demande {expected} bloc(s) de {}, les {} segment(s) trouvé(s) (jusqu'à {last}) n'en contiennent que {found}. Cause : {why}. {size} octets, à partir de l'octet {from} de l'image, sont absents : ils se lisent comme des zéros et sont comptés comme manquants dans les empreintes et la colonne Intégrité.",
+        "Incomplete E01 image: its size ({} bytes) requires {expected} chunk(s) of {}, the {} segment(s) found (up to {last}) hold only {found}. Cause: {why}. {size} bytes, from byte {from} of the image, are absent: they read as zeros and are counted as missing in the hashes and the Integrity column.",
         len,
         fmt_size(chunk),
-        segments.len().max(1),
-        len - present
+        segments.len().max(1)
     ));
-    present
+    absent
 }
 
-/// Taille de secteur déclarée par une image E01 (section « volume » ou
-/// « disk » du premier segment), que la bibliothèque `ewf` ne donne pas :
-/// les erreurs d'acquisition sont comptées dans cette unité. Contrôlée par la
-/// taille des blocs (`chunk_size` = secteurs par bloc × taille de secteur).
-/// `None` : format EWF2 (Ex01), ou section introuvable.
-/// Taille de secteur de l'E01, si sa section « volume » est cohérente avec la
-/// taille des blocs que le lecteur a retenue.
-fn ewf_sector(v: &crate::geometry::EwfVolume, chunk_size: u64) -> Option<u64> {
-    let (spc, bps) = (v.sectors_per_chunk as u64, v.bytes_per_sector as u64);
-    (bps.is_power_of_two() && (512..=4096).contains(&bps) && spc.checked_mul(bps) == Some(chunk_size)).then_some(bps)
-}
-
-/// Section « volume » (ou « disk ») du premier segment d'un E01 : taille de
-/// secteur, géométrie, type de support, compression. Les E01 de seconde
-/// génération (Ex01) ne sont pas lus ici.
-fn ewf_volume(path: &Path) -> Option<crate::geometry::EwfVolume> {
-    let mut f = File::open(path).ok()?;
-    let mut pos = 13u64; // en-tête du fichier : signature (8), puis 5 octets
-    for _ in 0..64 {
-        let mut d = [0u8; 76 + 94];
-        f.seek(SeekFrom::Start(pos)).ok()?;
-        f.read_exact(&mut d).ok()?;
-        let kind = d[..16].split(|&b| b == 0).next().unwrap_or_default();
-        if kind == b"volume" || kind == b"disk" {
-            return crate::geometry::EwfVolume::parse(&d[76..]);
-        }
-        let next = u64::from_le_bytes(d[16..24].try_into().ok()?);
-        if next <= pos {
-            return None;
-        }
-        pos = next;
-    }
-    None
+/// Taille de secteur de l'E01 (section « volume »), si elle est plausible : les
+/// erreurs d'acquisition sont comptées dans cette unité.
+fn ewf_sector(v: &crate::geometry::EwfVolume) -> Option<u64> {
+    let bps = v.bytes_per_sector as u64;
+    (bps.is_power_of_two() && (512..=4096).contains(&bps)).then_some(bps)
 }
 
 // ------------------------------------------------------------- sous-source
@@ -698,6 +725,9 @@ pub struct Cancellable {
 }
 
 impl ImageSource for Cancellable {
+    fn decode_unit(&self) -> Option<u64> {
+        self.inner.decode_unit()
+    }
     fn len(&self) -> u64 {
         self.inner.len()
     }
@@ -715,41 +745,6 @@ impl ImageSource for Cancellable {
     }
     fn bad_sectors(&self) -> Vec<u64> {
         self.inner.bad_sectors()
-    }
-}
-
-/// Adaptateur `Read + Seek` pour les bibliothèques qui attendent un flux.
-pub struct SourceCursor {
-    src: Source,
-    pos: u64,
-}
-
-impl SourceCursor {
-    pub fn new(src: Source) -> Self {
-        SourceCursor { src, pos: 0 }
-    }
-}
-
-impl Read for SourceCursor {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.src.read_at(self.pos, buf)?;
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl Seek for SourceCursor {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        let new = match to {
-            SeekFrom::Start(o) => o as i128,
-            SeekFrom::End(d) => self.src.len() as i128 + d as i128,
-            SeekFrom::Current(d) => self.pos as i128 + d as i128,
-        };
-        if new < 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, tr!("position négative", "negative position")));
-        }
-        self.pos = new as u64;
-        Ok(self.pos)
     }
 }
 
@@ -859,38 +854,37 @@ pub fn open_image_with(path: &Path, secrets: &[String]) -> Result<Opened> {
     let mut meta = Vec::new();
     let mut stored_hashes = Vec::new();
 
-    if head.starts_with(b"EVF\x09\x0d\x0a\xff\x00") || head.starts_with(b"EVF2\r\n\x81\x00") {
-        let r = ewf::EwfReader::open(path).map_err(|e| trm!(anyhow::anyhow!("image E01 illisible : {e}", "unreadable E01 image: {e}")))?;
-        let m = r.metadata();
-        for (k, v) in [
-            (tr!("Numéro de dossier", "Case number"), &m.case_number),
-            (tr!("Numéro de scellé", "Evidence number"), &m.evidence_number),
-            ("Description", &m.description),
-            (tr!("Examinateur", "Examiner"), &m.examiner),
-            ("Notes", &m.notes),
-            (tr!("Logiciel d'acquisition", "Acquisition software"), &m.acquiry_software),
-            (tr!("Système d'acquisition", "Acquisition system"), &m.os_version),
-            (tr!("Date d'acquisition", "Acquisition date"), &m.acquiry_date),
+    if head == crate::e01::SIGNATURE || head == crate::e01::SIGNATURE_EX01 {
+        let image = crate::e01::open(path).map_err(|e| trm!(anyhow::anyhow!("image E01 illisible : {e:#}", "unreadable E01 image: {e:#}")))?;
+        for (k, code) in [
+            (tr!("Numéro de dossier", "Case number"), "c"),
+            (tr!("Numéro de scellé", "Evidence number"), "n"),
+            ("Description", "a"),
+            (tr!("Examinateur", "Examiner"), "e"),
+            ("Notes", "t"),
+            (tr!("Logiciel d'acquisition", "Acquisition software"), "av"),
+            (tr!("Système d'acquisition", "Acquisition system"), "ov"),
+            (tr!("Modèle du support", "Medium model"), "md"),
+            (tr!("Numéro de série du support", "Medium serial number"), "sn"),
+            (tr!("Date d'acquisition", "Acquisition date"), "m"),
         ] {
-            if let Some(v) = v.as_ref().filter(|v| !v.is_empty()) {
-                meta.push((k.to_string(), v.clone()));
+            if let Some(v) = image.fields.get(code) {
+                meta.push((k.to_string(), if code == "m" { crate::e01::header_date(v) } else { v.clone() }));
             }
         }
-        let h = r.stored_hashes();
-        if let Some(md5) = h.md5 {
+        if let Some(md5) = image.md5 {
             meta.push((tr!("MD5 stocké", "Stored MD5").into(), hex(&md5)));
             stored_hashes.push(StoredHash::new("MD5", &hex(&md5)));
         }
-        if let Some(sha1) = h.sha1 {
+        if let Some(sha1) = image.sha1 {
             meta.push((tr!("SHA-1 stocké", "Stored SHA-1").into(), hex(&sha1)));
             stored_hashes.push(StoredHash::new("SHA1", &hex(&sha1)));
         }
         // Secteurs que l'outil d'acquisition n'a pas pu lire (section error2).
         // Une entrée de 0 secteur ne désigne rien : écartée, et comptée à part.
-        let all_errors: Vec<(u64, u64)> = r.acquisition_errors().iter().map(|e| (e.first_sector as u64, e.sector_count as u64)).collect();
-        let empty = all_errors.iter().filter(|e| e.1 == 0).count();
-        let acquisition_errors: Vec<(u64, u64)> = all_errors.into_iter().filter(|e| e.1 > 0).collect();
-        let mut warnings = Vec::new();
+        let empty = image.errors.iter().filter(|e| e.1 == 0).count();
+        let acquisition_errors: Vec<(u64, u64)> = image.errors.into_iter().filter(|e| e.1 > 0).collect();
+        let mut warnings = image.warnings;
         if empty > 0 {
             warnings.push(trf!("Liste des erreurs d'acquisition de l'E01 : {empty} entrée(s) de 0 secteur, sans objet, écartée(s) (section error2 abîmée ?).", "E01 acquisition error list: {empty} entry(ies) of 0 sectors, meaningless, set aside (damaged error2 section?)."));
         }
@@ -907,19 +901,18 @@ pub fn open_image_with(path: &Path, secrets: &[String]) -> Result<Opened> {
         // Remplissage de l'image aux secteurs non lus : compté dans l'empreinte de
         // chaque fichier qui en contient. Sans taille de secteur lisible, 512 octets
         // (cas de loin le plus courant), et l'examinateur en est averti.
-        let volume = ewf_volume(path);
-        let bps = volume.as_ref().and_then(|v| ewf_sector(v, r.chunk_size())).unwrap_or_else(|| {
+        let bps = ewf_sector(&image.volume).unwrap_or_else(|| {
             if !acquisition_errors.is_empty() {
                 warnings.push(tr!("Taille de secteur de l'image E01 illisible : les secteurs non lus à l'acquisition sont situés en supposant 512 octets.", "Unreadable sector size of the E01 image: sectors not read at acquisition are located assuming 512 bytes.").into());
             }
             512
         });
         let replaced = Replaced::new(acquisition_errors.iter().map(|&(s, n)| (s.saturating_mul(bps), n.saturating_mul(bps))).collect());
-        let chunk = r.chunk_size().max(bps);
+        let chunk = image.reader.chunk_size().max(bps);
         let broken = std::sync::Mutex::new(std::collections::BTreeSet::new());
-        let present = ewf_present(&r, path, &mut meta, &mut warnings);
+        let absent = ewf_absent(&image.reader, path, image.missing, &image.why_missing, &mut meta, &mut warnings);
         return Ok(Opened {
-            source: Arc::new(EwfSource { inner: r, replaced, chunk, sector: bps, broken, present }),
+            source: Arc::new(EwfSource { inner: image.reader, replaced, chunk, sector: bps, broken, absent }),
             format: ImageFormat::Ewf,
             meta,
             stored_hashes,
@@ -927,7 +920,7 @@ pub fn open_image_with(path: &Path, secrets: &[String]) -> Result<Opened> {
             warnings,
             verifier: None,
             extra_volumes: Vec::new(),
-            disk: volume.map(|v| v.disk()).unwrap_or_default(),
+            disk: image.volume.disk(),
         });
     }
 
@@ -964,6 +957,9 @@ pub fn open_image_with(path: &Path, secrets: &[String]) -> Result<Opened> {
         trm!(bail!("{} n'est pas un conteneur AFF4 : ni archive ZIP, ni dossier", "{} is not an AFF4 container: neither ZIP archive nor folder", path.display()));
     }
 
+    if let Some((what, advice)) = unreadable_container(path) {
+        trm!(bail!("{} est au format {what}, qu'OExplore ne lit pas. L'ouvrir comme une image brute ne montrerait que l'enveloppe du format, pas son contenu. {advice}", "{} is in the {what} format, which OExplore does not read. Opening it as a raw image would only show the envelope of the format, not its content. {advice}", path.display()));
+    }
     let raw = RawSource::open_series(path)?;
     if raw.paths.len() > 1 {
         meta.push(("Segments".into(), trf!("{} ({} à {})", "{} ({} to {})", raw.paths.len(), raw.paths[0].display(), raw.paths[raw.paths.len() - 1].display())));
@@ -1010,15 +1006,15 @@ mod tests {
         flate2::read::GzDecoder::new(File::open(gz).unwrap()).read_to_end(&mut data).unwrap();
         let path = std::env::temp_dir().join(format!("oexplore-bps-{}.E01", std::process::id()));
         std::fs::write(&path, data).unwrap();
-        let r = ewf::EwfReader::open(&path).unwrap();
-        let v = ewf_volume(&path).expect("section « volume » lue");
-        assert_eq!(ewf_sector(&v, r.chunk_size()), Some(512));
-        assert_eq!(ewf_sector(&v, r.chunk_size() * 2), None, "taille de bloc incohérente : refusée");
+        let mut v = crate::e01::open(&path).unwrap().volume;
+        assert_eq!(ewf_sector(&v), Some(512));
         // Ce que la section dit du disque : secteur, type de support, compression ; pas de géométrie (zéros).
         let disk = v.disk();
         assert_eq!(disk.sector.as_ref().map(|s| s.0), Some(512));
         assert_eq!(disk.chs, None);
         assert!(disk.params.iter().any(|p| p == &("Type de support".to_string(), "disque fixe".to_string())));
+        v.bytes_per_sector = 513;
+        assert_eq!(ewf_sector(&v), None, "taille de secteur impossible : refusée");
         let _ = std::fs::remove_file(&path);
     }
 }

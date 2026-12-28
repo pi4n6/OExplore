@@ -2,7 +2,7 @@
 //! lire en direct sous le système de fichiers.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use eframe::egui::{self, RichText};
 use oexplore_engine::device::{self, DeviceInfo};
@@ -32,7 +32,13 @@ impl DeviceDialog {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(device::list());
+            // D'abord ce que dit le système, aussitôt ; puis la table de partitions
+            // de chaque disque, dont la lecture peut être lente (disque qui flanche).
+            let list = device::list();
+            let _ = tx.send(list.clone());
+            ctx.request_repaint();
+            let _ = tx.send(device::with_tables(list));
+            drop(tx);
             ctx.request_repaint();
         });
         self.pending = Some(rx);
@@ -44,9 +50,12 @@ impl DeviceDialog {
         if !self.open {
             return None;
         }
-        if let Some(list) = self.pending.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.list = Some(list);
-            self.pending = None;
+        while let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(list) => self.list = Some(list),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.pending = None,
+            }
         }
         let (mut open, mut refresh) = (true, false);
         let mut picked = None;
@@ -72,10 +81,19 @@ impl DeviceDialog {
                         for dev in list {
                             ui.horizontal(|ui| {
                                 // Les partitions sont en retrait sous leur disque.
-                                if !dev.whole {
+                                if dev.disk.is_some() {
                                     ui.add_space(24.0);
                                 }
-                                if ui.add_enabled(!dev.denied, egui::Button::new(tr!("Ouvrir", "Open"))).clicked() {
+                                // Partition que le système ne présente pas : elle se lit avec son disque.
+                                let (label, aide) = match dev.table_only {
+                                    Some(_) => (
+                                        tr!("Ouvrir le disque", "Open the disk"),
+                                        tr!("Ce système ne présente pas cette partition (sans lettre de lecteur, ou d'un type qu'il ne connaît pas). OExplore la lit en ouvrant le disque entier, avec toutes les autres.", "This system does not present this partition (no drive letter, or of a type it does not know). OExplore reads it by opening the whole disk, with all the others."),
+                                    ),
+                                    None if dev.whole => (tr!("Ouvrir", "Open"), tr!("Le disque entier : toutes ses partitions et l'espace non partitionné", "The whole disk: all its partitions and the unpartitioned space")),
+                                    None => (tr!("Ouvrir", "Open"), tr!("Cette partition ou ce volume seulement", "This partition or volume only")),
+                                };
+                                if ui.add_enabled(!dev.denied, egui::Button::new(label)).on_hover_text(aide).clicked() {
                                     picked = Some(dev.path.clone());
                                 }
                                 let title = RichText::new(dev.title());
@@ -86,6 +104,12 @@ impl DeviceDialog {
                             });
                         }
                     });
+                    if self.pending.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak(tr!("Lecture des tables de partitions…", "Reading the partition tables…"));
+                        });
+                    }
                 }
             }
             ui.separator();

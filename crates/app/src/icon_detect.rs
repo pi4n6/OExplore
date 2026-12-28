@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 /// un scan à marges blanches, qui cochent les mêmes critères, d'être pris pour
 /// une icône.
 pub const DEFAULT_MAX_SIDE: u32 = 800;
+/// La même limite en mode affiné, par défaut ; réglable dans l'onglet.
+pub const DEFAULT_REFINED_MAX_SIDE: u32 = 1000;
 
 /// « Pas de limite » : aucun côté ne dépasse cette valeur.
 pub const NO_LIMIT: u32 = u32::MAX;
@@ -185,9 +187,9 @@ impl Criterion {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum IconMode {
     /// Le score global comparé au seuil.
-    #[default]
     Threshold,
     /// Les critères cochés, chacun suffisant.
+    #[default]
     Refined,
 }
 
@@ -204,10 +206,11 @@ pub struct IconCriteria {
 }
 
 impl Default for IconCriteria {
-    /// Les deux signaux qu'une photo ne produit jamais. Les autres, pris
-    /// seuls, se retrouvent dans une capture d'écran ou un dessin animé.
+    /// La transparence, qu'une photo ne produit jamais, et le tour d'une seule
+    /// couleur des logos sur fond uni. Les autres, pris seuls, se retrouvent
+    /// dans une capture d'écran ou un dessin animé.
     fn default() -> Self {
-        Self { alpha: true, transparency: true, frame: false, margin: false, palette: false, flatness: false }
+        Self { alpha: true, transparency: true, frame: true, margin: false, palette: false, flatness: false }
     }
 }
 
@@ -265,11 +268,22 @@ impl Default for IconSettings {
             threshold: DEFAULT_THRESHOLD,
             criteria: IconCriteria::default(),
             max_side: DEFAULT_MAX_SIDE,
-            refined_max_side: DEFAULT_MAX_SIDE,
+            refined_max_side: DEFAULT_REFINED_MAX_SIDE,
             refined_unlimited: false,
         }
     }
 }
+
+/// Réglages par défaut jusqu'au 26 décembre 2026. Ils étaient écrits tels quels
+/// dans le fichier de réglages : les y retrouver, c'est n'avoir rien choisi.
+const ANCIEN_DEFAUT: IconSettings = IconSettings {
+    mode: IconMode::Threshold,
+    threshold: DEFAULT_THRESHOLD,
+    criteria: IconCriteria { alpha: true, transparency: true, frame: false, margin: false, palette: false, flatness: false },
+    max_side: DEFAULT_MAX_SIDE,
+    refined_max_side: DEFAULT_MAX_SIDE,
+    refined_unlimited: false,
+};
 
 /// Bornes du seuil de détection (curseur de l'onglet).
 pub const THRESHOLD_RANGE: std::ops::RangeInclusive<f32> = 0.15..=0.85;
@@ -285,6 +299,16 @@ impl IconSettings {
         self.max_side = DEFAULT_MAX_SIDE;
         self.refined_max_side = self.refined_max_side.clamp(*MAX_SIDE_RANGE.start(), *MAX_SIDE_RANGE.end());
         self
+    }
+
+    /// À la lecture du fichier de réglages : les anciens réglages par défaut
+    /// passent à ceux d'aujourd'hui ; des réglages choisis restent.
+    pub fn migrer(self) -> IconSettings {
+        if self == ANCIEN_DEFAUT {
+            IconSettings::default()
+        } else {
+            self
+        }
     }
 
     /// La règle de classement que les réglages désignent.
@@ -699,7 +723,7 @@ mod tests {
     fn canal_de_transparence() {
         // Une photo de bruit : seule la transparence peut la faire classer.
         let mut image = noisy(64);
-        let refined = IconRule::Refined { criteria: IconCriteria { alpha: true, transparency: false, ..IconCriteria::default() }, max_side: NO_LIMIT };
+        let refined = IconRule::Refined { criteria: IconCriteria { alpha: true, transparency: false, frame: false, ..IconCriteria::default() }, max_side: NO_LIMIT };
 
         let opaque = analyse(&DynamicImage::ImageRgba8(image.clone()));
         assert!(opaque.has_alpha);
@@ -730,7 +754,7 @@ mod tests {
         }
         let report = analyse(&DynamicImage::ImageRgba8(image));
         let only = |criterion: Criterion| {
-            let mut criteria = IconCriteria { alpha: false, transparency: false, ..IconCriteria::default() };
+            let mut criteria = IconCriteria { alpha: false, transparency: false, frame: false, ..IconCriteria::default() };
             *criteria.get_mut(criterion) = true;
             IconRule::Refined { criteria, max_side: DEFAULT_MAX_SIDE }
         };
@@ -738,13 +762,30 @@ mod tests {
         assert!(only(Criterion::Alpha).is_icon(&report, 64));
 
         // Rien de coché : rien n'est classé, même une image minuscule.
-        let none = IconRule::Refined { criteria: IconCriteria { alpha: false, transparency: false, ..IconCriteria::default() }, max_side: NO_LIMIT };
-        assert_eq!(IconCriteria::default().count(), 2);
+        let none = IconRule::Refined { criteria: IconCriteria { alpha: false, transparency: false, frame: false, ..IconCriteria::default() }, max_side: NO_LIMIT };
+        assert_eq!(IconCriteria::default().count(), 3);
         assert!(!none.is_icon(&report, 64));
         let tiny = analyse(&DynamicImage::ImageRgba8(RgbaImage::new(4, 4)));
         assert!(tiny.tiny);
         assert!(!none.is_icon(&tiny, 4));
         assert!(only(Criterion::Flatness).is_icon(&tiny, 4));
+    }
+
+    /// Par défaut : affiné, canal de transparence, pourtour transparent et tour
+    /// d'une seule couleur, jusqu'à 1000 px. Les anciens réglages par défaut y
+    /// passent ; un seul réglage choisi, et rien ne change.
+    #[test]
+    fn reglages_par_defaut() {
+        let d = IconSettings::default();
+        assert_eq!((d.mode, d.refined_max_side, d.refined_unlimited), (IconMode::Refined, 1000, false));
+        let coches: Vec<Criterion> = Criterion::ALL.into_iter().filter(|c| d.criteria.get(*c)).collect();
+        assert_eq!(coches, [Criterion::Alpha, Criterion::Transparency, Criterion::Frame]);
+        assert!(matches!(d.rule(), IconRule::Refined { max_side: 1000, .. }));
+        assert_eq!(ANCIEN_DEFAUT.migrer(), d);
+        assert_eq!(d.migrer(), d);
+        for choisi in [IconSettings { threshold: 0.6, ..ANCIEN_DEFAUT }, IconSettings { mode: IconMode::Refined, ..ANCIEN_DEFAUT }, IconSettings { mode: IconMode::Threshold, ..d }] {
+            assert_eq!(choisi.migrer(), choisi);
+        }
     }
 
     #[test]

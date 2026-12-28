@@ -146,7 +146,7 @@ fn table_coherente() {
         assert!(by_name(n).is_some(), "type « {n} » absent de la table");
     }
     // Les dossiers de cache et les fichiers retrouvés à leur seul nom ne sont pas des types de fichiers.
-    for s in crate::browser::Store::ALL.into_iter().filter(|s| s.is_file_type()) {
+    for s in crate::browser::Store::ALL.into_iter().filter(|s| !matches!(s, crate::browser::Store::ChromiumCache | crate::browser::Store::FirefoxCache | crate::browser::Store::NamedFile)) {
         assert!(by_name(s.type_name()).is_some(), "élément de navigation « {} » absent de la table", s.type_name());
     }
 }
@@ -611,6 +611,10 @@ fn peu_de_faux_positifs_sur_du_bruit() {
     assert!(!identify(&[0xFFu8; 4096], "").by_content);
 }
 
+/// Marques qui entourent le catalogue dans `SIGNATURES.md`.
+const CATALOGUE_START: &str = "<!-- catalogue : début (tiré de la table des signatures ; ne pas modifier à la main) -->";
+const CATALOGUE_END: &str = "<!-- catalogue : fin -->";
+
 #[test]
 fn concordance_avec_la_liste_signatures_md() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../SIGNATURES.md");
@@ -759,4 +763,57 @@ fn type_d_apres_l_extension_sans_variante_de_contenu() {
     assert_eq!((favoris.type_name(), favoris.by_content, favoris.mismatch), ("Favoris exportés (HTML Netscape)", true, false));
     let texte = ident_file(b"Liste des courses : pain, lait.\n", "notes.txt");
     assert_eq!((texte.type_name(), texte.by_content), ("Texte", true));
+}
+
+/// Point 16 de la revue du 27 décembre : une archive 7-Zip chiffrée se reconnaît
+/// à la méthode écrite dans son en-tête final, que la liste de ses fichiers soit
+/// chiffrée ou non ; les autres ne sont pas signalées.
+#[test]
+fn archive_7zip_chiffree() {
+    let lire = |nom: &str| std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(nom)).unwrap();
+    let ident = |d: &[u8]| ident_file(d, "archive.7z");
+    // Écrites par py7zr (en-tête en LZMA2) puis par 7-Zip (en LZMA).
+    for nom in ["chiffre-contenu.7z", "chiffre-liste.7z", "chiffre-7zip.7z"] {
+        let i = ident(&lire(nom));
+        assert!(i.type_name() == "7-Zip" && i.encrypted_hint && !i.mismatch, "{nom}");
+    }
+    let clair = lire("clair-7zip.7z");
+    assert!(!ident(&clair).encrypted_hint);
+    // Abîmée ou coupée n'importe où : jamais de panique, et rien d'inventé sur l'archive en clair.
+    let chiffre = lire("chiffre-7zip.7z");
+    for n in 0..clair.len() {
+        ident(&chiffre[..n.min(chiffre.len())]);
+        assert!(!ident(&clair[..n]).encrypted_hint);
+        let mut d = clair.clone();
+        d[n] ^= 0xFF;
+        ident(&d);
+        let mut d = chiffre.clone();
+        d[n] ^= 0x55;
+        ident(&d);
+    }
+}
+
+/// Revue du 27 décembre : un lien symbolique ne contient que le chemin de sa
+/// cible ; il était dit « gzip à l'extension incohérente » (toutes les pages de
+/// manuel de /etc/alternatives sous Debian).
+#[test]
+fn lien_symbolique_sans_type() {
+    use crate::catalog::{Catalog, DataLoc, Node, Status, F_SYMLINK, ROOT};
+    use crate::volume::FsKind;
+    use std::sync::Arc;
+    let mut catalog = Catalog::new();
+    let target: Arc<[u8]> = b"/usr/share/postgresql/16/man/man7/ALTER_COLLATION.7.gz".to_vec().into();
+    for flags in [0, F_SYMLINK] {
+        let mut n = Node::dir(ROOT, "ALTER_COLLATION.7.gz", Status::Allocated);
+        (n.is_dir, n.size, n.flags, n.data) = (false, target.len() as u64, flags, DataLoc::Inline(target.clone()));
+        catalog.add(n);
+    }
+    catalog.finish();
+    let vol = crate::catalog::Volume {
+        index: 0, offset: 0, len: 0, part_type: String::new(), part_name: String::new(), fs: FsKind::Ext4, label: String::new(), cluster_size: 4096,
+        source: Arc::new(Mem(Vec::new())), catalog, free_runs: Vec::new().into(), notes: Vec::new(), external: None, encryption: None, container: None, unlock: None, params: Vec::new(),
+    };
+    assert!(identify_in(&vol, 1).0.mismatch, "un vrai fichier .gz qui ne contient qu'un chemin l'est bien");
+    let link = identify_in(&vol, 2).0;
+    assert!(link.ftype.is_none() && !link.mismatch && !link.by_content);
 }

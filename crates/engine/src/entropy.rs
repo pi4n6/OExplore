@@ -40,7 +40,7 @@ impl Verdict {
     pub fn label(self) -> &'static str {
         match self {
             Verdict::TooSmall => tr!("trop petit", "too small"),
-            Verdict::Low => "faible",
+            Verdict::Low => tr!("faible", "low"),
             Verdict::High => tr!("élevée", "high"),
             Verdict::HighExpected => tr!("élevée (format compressé)", "high (compressed format)"),
             Verdict::EncryptedSignature => tr!("chiffré (structure reconnue)", "encrypted (structure recognized)"),
@@ -181,7 +181,8 @@ pub fn analyze_node(vol: &Volume, id: u32, ident: &Ident) -> io::Result<EntropyR
         }
         _ => false,
     };
-    let container = crate::crypto::container_like(&N(vol, id), hist.random_like(), ident.by_content);
+    // Une zone brute n'est pas un fichier, encore moins un conteneur VeraCrypt.
+    let container = !vol.node(id).is_raw_area() && crate::crypto::container_like(&N(vol, id), hist.random_like(), ident.by_content);
     let mut verdict = classify(&hist, ident, hint);
     // Conteneur en formatage rapide : peu d'entropie d'ensemble, mais la structure le désigne.
     if container && !verdict.is_encrypted() {

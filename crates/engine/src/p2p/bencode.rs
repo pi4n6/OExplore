@@ -74,14 +74,6 @@ impl B {
     pub fn get_bytes(&self, k: &str) -> Option<&[u8]> {
         self.get(k)?.bytes()
     }
-    /// Nombre de valeurs, celle-ci comprise.
-    pub fn compte(&self) -> usize {
-        1 + match &self.v {
-            V::List(l) => l.iter().map(B::compte).sum(),
-            V::Dict(d) => d.iter().map(|(_, v)| v.compte()).sum(),
-            _ => 0,
-        }
-    }
 }
 
 struct Lecteur<'a> {
@@ -333,7 +325,6 @@ mod tests {
         let info = v.get("info").unwrap();
         assert_eq!(&d[info.span.clone()], b"d6:lengthi12e4:name5:a.txte");
         assert_eq!(info.get_int("length"), Some(12));
-        assert_eq!(v.compte(), 5);
     }
 
     #[test]

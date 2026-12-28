@@ -74,13 +74,20 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   dependances:
-    name: Dépendances (cargo-deny)
+    # Un système à la fois : réunis, leurs graphes montrent des dépendances
+    # qu'aucun n'a (voir outils/dependances.sh).
+    name: Dépendances (cargo-deny, ${{ matrix.systeme }})
+    strategy:
+      fail-fast: false
+      matrix:
+        systeme: [x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc, x86_64-apple-darwin, aarch64-apple-darwin]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans licenses sources
+          arguments: --all-features --target ${{ matrix.systeme }}
 
   # Relectures des dépendances (cargo vet) : chaque dépendance doit être
   # couverte par un audit importé (Mozilla, Google, Bytecode Alliance…), par

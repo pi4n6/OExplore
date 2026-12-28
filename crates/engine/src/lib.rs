@@ -26,6 +26,7 @@
 pub mod langue;
 pub mod aff4;
 pub mod browser;
+mod avance;
 pub mod carve;
 pub mod catalog;
 pub mod cipher;
@@ -33,6 +34,8 @@ pub mod container;
 pub mod crypto;
 pub mod csv;
 pub mod device;
+mod e01;
+pub mod ecriture;
 pub mod entropy;
 pub mod export;
 pub mod format_dates;
@@ -42,6 +45,7 @@ pub mod garde;
 pub mod geometry;
 pub mod hash;
 pub mod index;
+mod ldm;
 pub mod limits;
 pub mod logical;
 pub mod luks;
@@ -64,7 +68,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 
-use catalog::{Catalog, ContainerInfo, DataLoc, FsScan, Node, Status, Volume, F_HIDDEN, ROOT};
+use catalog::{Catalog, ContainerInfo, DataLoc, FsScan, Node, Status, Volume, F_HIDDEN, F_RAW_AREA, ROOT};
 use source::{Cancellable, ImageFormat, Source, StoredHash, SubSource, Verify};
 use volume::{FsKind, Scheme};
 
@@ -255,14 +259,6 @@ fn params_unreadable() -> &'static str {
 /// Étape en cours, pour l'affichage : (libellé, fait, total).
 pub type Progress<'a> = &'a (dyn Fn(&str, u64, u64) + Sync);
 
-/// Lit un dossier du poste sous le système de fichiers : ouvre le volume qui
-/// le porte, comme le ferait `open_evidence`, puis retrouve le dossier dans ce
-/// qui a été lu. Tout le volume est analysé (c'est ce qui révèle les fichiers
-/// effacés) ; `focus` indique où se trouve le dossier demandé.
-pub fn open_folder(folder: &Path, progress: Progress) -> Result<Evidence> {
-    open_folder_with(folder, progress, &Arc::new(AtomicBool::new(false)))
-}
-
 fn open_folder_with(folder: &Path, progress: Progress, cancel: &Arc<AtomicBool>) -> Result<Evidence> {
     progress(tr!("Recherche du volume qui porte le dossier", "Searching for the volume holding the folder"), 0, 0);
     let place = device::locate(folder)?;
@@ -323,6 +319,7 @@ fn finish_volume(vol: &mut Volume) {
     if !vol.free_runs.is_empty() {
         let mut node = Node::dir(ROOT, UNALLOCATED_NAME, Status::Virtual);
         node.is_dir = false;
+        node.flags = F_RAW_AREA;
         node.size = catalog::runs_len(&vol.free_runs);
         node.data = DataLoc::Runs(vol.free_runs.clone());
         vol.catalog.add(node);
@@ -410,7 +407,15 @@ fn evidence_from_opened(path: &Path, mut opened: source::Opened, secrets: &[Stri
     });
 
     let mut volumes = Vec::new();
-    for (index, p) in parts.into_iter().enumerate() {
+    // Étendues des partitions sur le disque : ce que l'une ne couvre pas peut être montré par une autre.
+    let extents: Vec<(u64, u64)> = parts.iter().map(|p| (p.offset, p.offset.saturating_add(p.len))).collect();
+    // Espaces laissés par un système de fichiers plus petit que sa partition :
+    // ajoutés après tous les volumes, dont les rangs (affaires enregistrées) ne changent pas.
+    let mut parts = std::collections::VecDeque::from(parts);
+    let mut rank = 0usize;
+    while let Some(p) = parts.pop_front() {
+        let index = rank;
+        rank += 1;
         if cancel.load(Ordering::Relaxed) {
             trm!(bail!("ouverture annulée par l'utilisateur", "opening canceled by the user"));
         }
@@ -450,6 +455,18 @@ fn evidence_from_opened(path: &Path, mut opened: source::Opened, secrets: &[Stri
                     vsrc.len(),
                     catalog::fmt_size(declared - vsrc.len())
                 ));
+            }
+        }
+        if let Some(own) = extents.get(index) {
+            let others: Vec<(u64, u64)> = extents.iter().enumerate().filter(|&(i, e)| i != index && e != own).map(|(_, e)| *e).collect();
+            let found = shielded(tr!("Recherche d'un espace après le système de fichiers : structure incohérente, lecture abandonnée.", "Search for a space after the file system: inconsistent structure, reading abandoned."), &mut early, Vec::new(), || {
+                volume::uncovered(fs_kind, vsrc.as_ref(), index + 1, p.offset, &others)
+            });
+            for zone in found {
+                // La même zone, vue par une partition et par le support entier : une fois suffit.
+                if !parts.iter().any(|q| q.offset == zone.offset && q.len == zone.len) {
+                    parts.push_back(zone);
+                }
             }
         }
         // « image entière » ne convient pas à un périphérique sans table de partitions.

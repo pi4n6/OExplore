@@ -297,10 +297,6 @@ impl Volume {
         self.by_urn.get(urn).or_else(|| self.by_norm.get(&percent_decode(urn))).copied()
     }
 
-    pub fn find_name(&self, name: &str) -> Option<usize> {
-        self.by_name.get(name).copied()
-    }
-
     /// Fichier de la source, pour un volume porté par un fichier.
     pub fn file_len(&self) -> Option<u64> {
         match &self.backing {

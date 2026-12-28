@@ -793,7 +793,7 @@ impl BrowserView {
             out.push_str(&line.iter().map(|f| csv(f)).collect::<Vec<_>>().join(";"));
             out.push_str("\r\n");
         }
-        match std::fs::write(&path, &out) {
+        match oexplore_engine::ecriture::ecrire(&path, out.as_bytes()) {
             Ok(()) => bus.send(Msg::Notice(trf!(
                 "Éléments de navigation web exportés : {} ligne(s) vers {} ({}), SHA-256 {}.", "Web browsing artifacts exported: {} row(s) to {} ({}), SHA-256 {}.",
                 self.rows.len(),

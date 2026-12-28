@@ -77,7 +77,7 @@ fn export(att: &Attachment, mail: &Mail, origin: &str, bus: &Bus) {
     if !crate::garde::allow(bus, &path) {
         return;
     }
-    match std::fs::write(&path, data.as_slice()) {
+    match oexplore_engine::ecriture::ecrire(&path, data.as_slice()) {
         Ok(()) => {
             let sha256 = oexplore_engine::hash::sha256_hex(data);
             bus.send(Msg::Notice(trf!(

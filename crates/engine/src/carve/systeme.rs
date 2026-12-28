@@ -100,9 +100,13 @@ pub(super) fn evt(r: &mut Reader) -> Option<Found> {
     if start < 0x30 || end < 0x30 || (start > end && end + 0x28 > max) {
         return None;
     }
-    let eof = r.get(end, 20)?;
-    if le32(eof, 0) != 0x28 || le32(eof, 4) != 0x1111_1111 || le32(eof, 8) != 0x2222_2222 || le32(eof, 12) != 0x3333_3333 || le32(eof, 16) != 0x4444_4444 {
-        return None;
+    const EOF: &[u8] = b"\x28\0\0\0\x11\x11\x11\x11\x22\x22\x22\x22\x33\x33\x33\x33\x44\x44\x44\x44";
+    if !r.is(end, EOF) {
+        // Journal resté ouvert (arrêt brutal, copie à chaud) : l'en-tête date ;
+        // l'enregistrement de fin est ailleurs, et le fichier fait sa taille entière.
+        let dirty = le32(&h, 36) & 1 != 0;
+        let seen = max <= r.limit() && (0x30..max).step_by(4).any(|p| r.is(p, EOF));
+        return if dirty && seen && max.is_multiple_of(4096) { found_ext(max, Consistent, "evt") } else { None };
     }
     let len = if start <= end { end + 0x28 } else { max };
     if len > r.limit() {
@@ -222,10 +226,19 @@ pub(super) fn lnk(r: &mut Reader) -> Option<Found> {
 // --------------------------------------------------------------- Prefetch
 
 /// Prefetch non compressé (Windows XP à 8.1) : la taille du fichier est dans
-/// son en-tête. Les Prefetch compressés de Windows 10 et 11 (« MAM ») ne
-/// disent pas la longueur de leurs données compressées : ils ne sont pas
-/// retrouvés (la fin ne pourrait être que devinée).
+/// son en-tête. Compressé (« MAM », Windows 10 et 11) : le flux est
+/// décompressé, et doit donner un Prefetch de la taille annoncée ; sa fin est
+/// là où la lecture s'arrête.
 pub(super) fn prefetch(r: &mut Reader) -> Option<Found> {
+    if r.is(0, b"MAM\x04") {
+        let plain = r.le32(4)? as usize;
+        if !(0x98..=16 << 20).contains(&plain) {
+            return None;
+        }
+        let packed = r.vec(8, (r.limit() - 8).min(plain as u64 + 4096))?;
+        let (out, n) = crate::fs::wof::xpress_huffman_longueur(&packed, plain)?;
+        return if out.get(4..8) != Some(b"SCCA") { None } else { found_ext(8 + n as u64, Consistent, "pf") };
+    }
     let h = r.get(0, 0x6C)?.to_vec();
     if &h[4..8] != b"SCCA" || !matches!(le32(&h, 0), 17 | 23 | 26 | 30 | 31) {
         return None;

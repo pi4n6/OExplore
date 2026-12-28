@@ -621,13 +621,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
-name = "bzip2-rs"
-version = "0.1.2"
+name = "bzip2"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "beeb59e7e4c811ab37cc73680c798c7a5da77fc9989c62b09138e31ee740f735"
+checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
 dependencies = [
- "crc32fast",
- "tinyvec",
+ "libbz2-rs-sys",
 ]
 
 [[package]]
@@ -1369,24 +1368,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ewf"
-version = "0.4.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d28735206fd9d022cc1fba6a686f9c8a64f2561f4e5ae8b7f08da3528bf7594d"
-dependencies = [
- "adler2",
- "flate2",
- "glob",
- "log",
- "lru",
- "md-5",
- "rayon",
- "safe-read",
- "sha-1",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1646,12 +1627,6 @@ dependencies = [
  "smallvec",
  "vello_common",
 ]
-
-[[package]]
-name = "glob"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "glow"
@@ -2286,6 +2261,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libbz2-rs-sys"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d7ec35daa100c021d93d843dffb47767f7a042751403fccb254424fb4ba9252"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2384,15 +2365,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "lru"
-version = "0.18.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
-dependencies = [
- "hashbrown 0.17.1",
-]
 
 [[package]]
 name = "lz4_flex"
@@ -2895,7 +2867,7 @@ dependencies = [
 
 [[package]]
 name = "oexplore"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2927,15 +2899,14 @@ dependencies = [
 
 [[package]]
 name = "oexplore-engine"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
  "argon2",
  "blake2",
- "bzip2-rs",
+ "bzip2",
  "cmpfs",
- "ewf",
  "flate2",
  "hmac",
  "lz4_flex",
@@ -2950,12 +2921,13 @@ dependencies = [
  "sevenz-rust2",
  "sha1",
  "sha2 0.10.9",
+ "simd-adler32",
  "snap",
 ]
 
 [[package]]
 name = "oexplore-images-cles"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "heic-decoder",
@@ -3635,12 +3607,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "safe-read"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "736a7e46a222ed0f1f8724f0aa0d6a2e86d676cda2b35bcdd4d4e31f7b508f65"
-
-[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3730,6 +3696,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7e6633e9d494e3b8e69b6e806cd76fb19e5d60b7aedcf35ac051e78c4f0c27c"
 dependencies = [
  "aes 0.9.4",
+ "bzip2",
  "cbc",
  "crc32fast",
  "flate2",
@@ -3739,17 +3706,6 @@ dependencies = [
  "ppmd-rust",
  "sha2 0.11.1",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "sha-1"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5058ada175748e33390e40e872bd0fe59a19f265d0158daa551c5a88a76009c"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
 ]
 
 [[package]]
@@ -4088,12 +4044,6 @@ dependencies = [
  "displaydoc",
  "zerovec",
 ]
-
-[[package]]
-name = "tinyvec"
-version = "1.13.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"

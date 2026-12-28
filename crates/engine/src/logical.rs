@@ -14,6 +14,11 @@
 //! relevées pendant le parcours, avant toute lecture du contenu.
 //! Les liens symboliques ne sont pas suivis et les autres volumes montés sous
 //! le dossier ne sont pas parcourus : ils sont signalés dans les notes.
+//!
+//! Les fichiers restés en ligne (OneDrive, iCloud, Dropbox…) sont listés avec
+//! leur taille et leurs dates, et marqués `F_ONLINE`, mais ni ouverts ni lus :
+//! le système irait chercher leur contenu sur Internet et l'écrirait sur le
+//! support examiné. De même, un dossier resté en ligne n'est pas parcouru.
 
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -23,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 
-use crate::catalog::{Catalog, DataLoc, ExternalData, Node, Stamp, Status, Volume, F_SYMLINK, ROOT};
+use crate::catalog::{Catalog, DataLoc, ExternalData, Node, Stamp, Status, Volume, F_ONLINE, F_SYMLINK, ROOT};
 #[cfg(windows)]
 use crate::catalog::F_ADS;
 use crate::source::{ImageFormat, ImageSource, Source};
@@ -55,7 +60,85 @@ struct Files {
 /// Fichiers gardés ouverts, au plus (un par fil de traitement, et l'affichage).
 const OPEN_FILES: usize = 16;
 
+/// Attributs Windows d'un contenu resté en ligne : `RECALL_ON_DATA_ACCESS`
+/// (le lire le télécharge ; posé sur tout fichier OneDrive « en ligne
+/// seulement »), `RECALL_ON_OPEN` (l'ouvrir suffit), `OFFLINE` (archivage).
+/// Pour un dossier, seuls les deux premiers disent que sa liste est à rapatrier.
+#[cfg(any(windows, test))]
+fn recalled_on_access(attributes: u32) -> bool {
+    const OFFLINE: u32 = 0x0000_1000;
+    const RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    const DIRECTORY: u32 = 0x0000_0010;
+    attributes & (RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0 || attributes & (OFFLINE | DIRECTORY) == OFFLINE
+}
+
+/// Drapeau de macOS d'un fichier ou d'un dossier « sans données »
+/// (`SF_DATALESS`) : iCloud, ou un autre service de fichiers en ligne.
+#[cfg(any(target_os = "macos", test))]
+fn dataless(flags: u32) -> bool {
+    flags & 0x4000_0000 != 0
+}
+
+/// Le contenu de l'élément est-il resté en ligne ? Linux ne le dit pas.
+fn online_only(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        recalled_on_access(meta.file_attributes())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        dataless(meta.st_flags())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Ce que le système dit d'un élément du dossier, sans le suivre ni en faire
+/// venir le contenu. Sous Windows, un élément à rappeler dès l'ouverture ne se
+/// voit que dans la liste du dossier : ses attributs y sont lus d'abord, et il
+/// n'est pas ouvert, même pour des dates plus sûres.
+fn entry_metadata(entry: &fs::DirEntry) -> io::Result<Metadata> {
+    if cfg!(windows) {
+        let listed = entry.metadata()?;
+        if online_only(&listed) {
+            return Ok(listed);
+        }
+    }
+    fs::symlink_metadata(entry.path())
+}
+
+/// Ouvre un fichier du dossier examiné, s'il est sur le support : il a pu être
+/// remis en ligne depuis le parcours.
 fn open_read_only(path: &Path) -> io::Result<File> {
+    let online = || io::Error::other(tr!("contenu en ligne, non lu : le lire le téléchargerait sur le support examiné", "content online, not read: reading it would download it onto the examined medium"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Ouvert sans rappeler le contenu ; ses attributs sont relus avant toute lecture.
+        const FILE_FLAG_OPEN_NO_RECALL: u32 = 0x0010_0000;
+        let file = fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_NO_RECALL).open(path)?;
+        if online_only(&file.metadata()?) {
+            return Err(online());
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        if cfg!(target_os = "macos") && online_only(&fs::metadata(path)?) {
+            return Err(online());
+        }
+        open_local(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn open_local(path: &Path) -> io::Result<File> {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "arm", target_arch = "riscv64")))]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -339,10 +422,19 @@ fn windows_volume(root: &Path) -> Vec<(String, String)> {
 }
 
 pub fn open_logical(folder: &Path, progress: Progress) -> Result<Evidence> {
+    browse(folder, progress, &|_, meta| online_only(meta))
+}
+
+/// Parcourt le dossier. `online` dit si le contenu d'un élément est resté en
+/// ligne (les essais en décident eux-mêmes).
+fn browse(folder: &Path, progress: Progress, online: &dyn Fn(&Path, &Metadata) -> bool) -> Result<Evidence> {
     let root = fs::canonicalize(folder).with_context(|| trf!("dossier {} inaccessible", "folder {} inaccessible", folder.display()))?;
     let root_meta = fs::metadata(&root).with_context(|| trf!("dossier {} inaccessible", "folder {} inaccessible", root.display()))?;
     if !root_meta.is_dir() {
         trm!(bail!("{} n'est pas un dossier", "{} is not a folder", root.display()));
+    }
+    if online(&root, &root_meta) {
+        trm!(bail!("le contenu de {} est resté en ligne : le parcourir le téléchargerait sur le support examiné", "the content of {} is online only: browsing it would download it onto the examined medium", root.display()));
     }
     progress(tr!("Parcours du dossier", "Browsing the folder"), 0, 0);
     let devs = same_volume_set(&root, device_of(&root_meta));
@@ -356,6 +448,8 @@ pub fn open_logical(folder: &Path, progress: Progress) -> Result<Evidence> {
     #[allow(unused_mut)]
     let mut ads_count = 0u64;
     let mut other_volumes: Vec<PathBuf> = Vec::new();
+    // Restés en ligne : nombre de fichiers, leur taille, et les dossiers non parcourus.
+    let (mut online_files, mut online_bytes, mut online_dirs) = (0u64, 0u64, Vec::<PathBuf>::new());
     let mut stack: Vec<(PathBuf, u32)> = vec![(root.clone(), ROOT)];
 
     while let Some((dir, parent)) = stack.pop() {
@@ -372,7 +466,7 @@ pub fn open_logical(folder: &Path, progress: Progress) -> Result<Evidence> {
                 continue;
             };
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+            let Ok(meta) = entry_metadata(&entry) else {
                 denied.push(path);
                 continue;
             };
@@ -383,6 +477,10 @@ pub fn open_logical(folder: &Path, progress: Progress) -> Result<Evidence> {
             node.flags = attr_flags(&name, &meta);
             set_times(&mut node, &meta);
             node.fs_ref = inode_of(&meta);
+            let is_online = online(&path, &meta);
+            if is_online {
+                node.flags |= F_ONLINE;
+            }
             if kind.is_symlink() {
                 // Pas suivi : son contenu est la cible, telle qu'elle est écrite.
                 node.flags |= F_SYMLINK;
@@ -391,6 +489,11 @@ pub fn open_logical(folder: &Path, progress: Progress) -> Result<Evidence> {
                     node.size = bytes.len() as u64;
                     node.data = DataLoc::Inline(Arc::from(bytes));
                 }
+            } else if kind.is_file() && is_online {
+                // Listé avec sa taille, sans contenu : tout y manque, et se dit manquant.
+                node.size = meta.len();
+                online_files += 1;
+                online_bytes = online_bytes.saturating_add(meta.len());
             } else if kind.is_file() {
                 node.size = meta.len();
                 node.data = DataLoc::External(Arc::from(paths.len().to_string()));
@@ -398,9 +501,10 @@ pub fn open_logical(folder: &Path, progress: Progress) -> Result<Evidence> {
             } else if !kind.is_dir() {
                 special += 1; // tube, socket, périphérique : rien à lire
             }
-            // Flux alternatifs NTFS (Windows) : « nom:flux », lus par le système.
+            // Flux alternatifs NTFS (Windows) : « nom:flux », lus par le système. Ceux
+            // d'un fichier resté en ligne ne sont pas cherchés : il faudrait l'ouvrir.
             #[cfg(windows)]
-            if !kind.is_symlink() {
+            if !kind.is_symlink() && !is_online {
                 for (stream, size) in streams::list(&path) {
                     let mut a = node.clone();
                     a.name = format!("{name}:{stream}");
@@ -420,6 +524,8 @@ pub fn open_logical(folder: &Path, progress: Progress) -> Result<Evidence> {
                 let crosses = !devs.contains(&device_of(&meta)) || (skip_twice && path == Path::new("/System/Volumes/Data"));
                 if crosses {
                     other_volumes.push(path);
+                } else if is_online {
+                    online_dirs.push(path);
                 } else {
                     stack.push((path, id));
                 }
@@ -464,6 +570,13 @@ pub fn open_logical(folder: &Path, progress: Progress) -> Result<Evidence> {
              Ceux d'un fichier effacé, et les autres attributs internes, ne se voient qu'en ouvrant le volume en bas niveau.", "{ads_count} NTFS alternate data stream(s), listed as “name:stream” and read by the system. Those of a deleted file, and the other internal attributes, are only seen by opening the volume at low level."
         ));
     }
+    if online_files > 0 || !online_dirs.is_empty() {
+        let dirs = if online_dirs.is_empty() { String::new() } else { trf!(" Dossier(s) resté(s) en ligne, non parcouru(s) : {} ({}).", " Folder(s) online only, not browsed: {} ({}).", online_dirs.len(), list(&online_dirs)) };
+        notes.push(trf!(
+            "{online_files} fichier(s) resté(s) en ligne (OneDrive, iCloud…), {} en tout : listés, mais ni ouverts ni lus, car les lire les téléchargerait sur le support examiné. Leur contenu est à demander au service en ligne.{dirs}", "{online_files} file(s) online only (OneDrive, iCloud…), {} in all: listed, but neither opened nor read, since reading them would download them onto the examined medium. Their content must be requested from the online service.{dirs}",
+            crate::catalog::fmt_size(online_bytes)
+        ));
+    }
     if !denied.is_empty() {
         notes.push(trf!(
             "{} élément(s) refusé(s) par le système, donc absents : {}. {}", "{} item(s) refused by the system, hence missing: {}. {}",
@@ -490,6 +603,9 @@ pub fn open_logical(folder: &Path, progress: Progress) -> Result<Evidence> {
         (tr!("Dossier", "Folder").to_string(), label.clone()),
         (tr!("Éléments", "Items").to_string(), count.to_string()),
     ];
+    if online_files > 0 {
+        meta.push((tr!("Fichiers restés en ligne, non lus", "Files online only, not read").to_string(), online_files.to_string()));
+    }
     if !denied.is_empty() {
         meta.push((tr!("Refusés par le système", "Refused by the system").to_string(), denied.len().to_string()));
     }
@@ -506,7 +622,7 @@ pub fn open_logical(folder: &Path, progress: Progress) -> Result<Evidence> {
         catalog,
         free_runs: Arc::from(Vec::new()),
         notes,
-        external: Some(Box::new(Files { paths, open: Mutex::new(Vec::new()) })),
+        external: Some(Arc::new(Files { paths, open: Mutex::new(Vec::new()) })),
         encryption: None,
         container: None,
         unlock: None,
@@ -528,4 +644,55 @@ pub fn open_logical(folder: &Path, progress: Progress) -> Result<Evidence> {
         verifier: None,
         disk: Default::default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attributs_d_un_contenu_en_ligne() {
+        // Valeurs habituelles des fichiers OneDrive : en ligne seulement, puis
+        // disponible sur l'appareil, et toujours conservé sur l'appareil.
+        assert!(recalled_on_access(0x0050_1620));
+        assert!(!recalled_on_access(0x0010_0420) && !recalled_on_access(0x0008_0420));
+        assert!(recalled_on_access(0x0004_0020), "à rappeler dès l'ouverture");
+        assert!(recalled_on_access(0x1020), "archivé hors ligne");
+        assert!(!recalled_on_access(0x20), "fichier ordinaire");
+        assert!(recalled_on_access(0x0040_0410), "dossier dont la liste est à rapatrier");
+        assert!(!recalled_on_access(0x1410), "dossier dont la liste est là");
+        // SF_DATALESS, avec et sans la compression d'APFS (UF_COMPRESSED).
+        assert!(dataless(0x4000_0000) && dataless(0x4000_0020));
+        assert!(!dataless(0x20) && !dataless(0x0008_0000));
+    }
+
+    /// Un fichier resté en ligne est listé avec sa taille, mais jamais ouvert ;
+    /// un dossier resté en ligne n'est pas parcouru.
+    #[test]
+    fn contenu_en_ligne_liste_sans_etre_lu() {
+        let dir = std::env::temp_dir().join(format!("oexplore-en-ligne-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("nuage/dedans")).unwrap();
+        fs::write(dir.join("local.txt"), b"sur le disque").unwrap();
+        fs::write(dir.join("distant.txt"), b"en ligne seulement").unwrap();
+        fs::write(dir.join("nuage/a.txt"), b"x").unwrap();
+        let far = |p: &Path, _: &Metadata| p.ends_with("distant.txt") || p.ends_with("nuage");
+        let ev = browse(&dir, &|_, _, _| {}, &far).unwrap();
+        let vol = &ev.volumes[0];
+        let find = |p: &str| vol.catalog.find_path(p).unwrap_or_else(|| panic!("{p} absent"));
+        assert_eq!(vol.read_head(find("/local.txt"), 100).unwrap(), b"sur le disque");
+        let id = find("/distant.txt");
+        let node = vol.node(id);
+        assert_eq!((node.size, node.flags & F_ONLINE), (18, F_ONLINE));
+        assert!(matches!(node.data, DataLoc::None), "aucune voie pour le lire");
+        assert_eq!(vol.completeness(id).missing, 18);
+        assert!(node.modified.is_some());
+        assert!(vol.node(find("/nuage")).is_dir && vol.catalog.find_path("/nuage/a.txt").is_none());
+        assert!(vol.notes.iter().any(|n| n.contains("1 fichier(s) resté(s) en ligne") && n.contains("nuage")), "{:?}", vol.notes);
+        assert!(ev.meta.iter().any(|m| m.0 == "Fichiers restés en ligne, non lus" && m.1 == "1"));
+        // Le dossier choisi lui-même est resté en ligne : rien n'est parcouru.
+        let e = browse(&dir, &|_, _, _| {}, &|_, _| true).err().expect("refusé").to_string();
+        assert!(e.contains("resté en ligne"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

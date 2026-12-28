@@ -45,6 +45,7 @@ fn images_d_essai_reconnues_a_leur_contenu() {
         ("ext4.img", "Volume ext2/3/4"),
         ("ext2-tronque.img", "Volume ext2/3/4"),
         ("xattr.img", "Volume ext2/3/4"),
+        ("ext4-inline.img", "Volume ext2/3/4"),
         ("fat.img", "Volume FAT"),
         ("ntfs.img", "Volume NTFS"),
         ("wof.img", "Volume NTFS"),
@@ -56,6 +57,7 @@ fn images_d_essai_reconnues_a_leur_contenu() {
         ("luks1.img", "Volume LUKS"),
         ("luks2.img", "Volume LUKS"),
         ("ntfs.E01", "Image disque EnCase (E01, Ex01)"),
+        ("erreurs.Ex01", "Image disque EnCase (E01, Ex01)"),
         // AFF4 : une archive ZIP, précisée par son répertoire central.
         ("logique.aff4", "Image disque AFF4"),
         ("mbr_disk.aff4", "Image disque AFF4"),

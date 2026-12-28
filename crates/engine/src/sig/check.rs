@@ -467,7 +467,9 @@ pub(super) fn h264(s: &Sample) -> bool {
     let (Some(&nal), Some(&next)) = (h.get(4), h.get(5)) else { return false };
     let sps = nal & 0x9F == 0x07 && matches!(next, 44 | 66 | 77 | 83 | 86 | 88 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 144 | 244);
     let aud = nal & 0x9F == 0x09 && next & 0x1F == 0x10;
-    (sps || aud) && h.get(5..h.len().min(256)).is_some_and(|r| find(r, b"\x00\x00\x01"))
+    // Certains encodeurs commencent par leurs réglages (SEI) ; les paramètres de séquence suivent.
+    let sei = nal == 0x06 && next <= 5 && h.get(6..h.len().min(2048)).is_some_and(|r| find(r, b"\x00\x00\x01\x67") || find(r, b"\x00\x00\x01\x27"));
+    sei || (sps || aud) && h.get(5..h.len().min(256)).is_some_and(|r| find(r, b"\x00\x00\x01"))
 }
 
 /// Flux MPEG-4 Part 2 sans conteneur : VOS (B0) suivi d'un objet visuel
@@ -507,7 +509,7 @@ pub(super) fn ttf(s: &Sample) -> bool {
 
 pub(super) fn netpbm(s: &Sample) -> bool {
     let h = s.head;
-    h.len() > 4 && (b'1'..=b'7').contains(&h[1]) && h[2].is_ascii_whitespace() && (h[3].is_ascii_digit() || h[3] == b'#' || h[3].is_ascii_whitespace())
+    h.len() > 4 && (b'1'..=b'7').contains(&h[1]) && h[2].is_ascii_whitespace() && (h[3].is_ascii_digit() || h[3] == b'#' || h[3].is_ascii_whitespace() || h[1] == b'7' && h[3].is_ascii_uppercase())
 }
 
 pub(super) fn dds(s: &Sample) -> bool {

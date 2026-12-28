@@ -226,6 +226,9 @@ fn journal_wal_non_reporte() {
     // L'espace libre de la base est rangé à part, pour la recherche et le carving.
     let free = find(vol, "/seule/messages.db/$Espace libre/blocs_libres.bin");
     assert!(vol.data_len(free) > 0);
+    // Des octets mis bout à bout, pas un fichier : pas de type.
+    assert!(vol.node(free).is_raw_area() && oexplore_engine::sig::identify_in(vol, free).0.ftype.is_none());
+    assert!(!vol.node(find(vol, "/seule/messages.db/t/1_data.png")).is_raw_area());
     let _ = fs::remove_dir_all(&dir);
 }
 

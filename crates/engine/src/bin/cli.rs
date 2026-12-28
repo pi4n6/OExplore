@@ -55,10 +55,41 @@ fn wipe(s: String) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+const USAGE: &str = "\
+usage : oexplore-cli [options] <image | périphérique | dossier> [commande]
+
+commandes :
+  (aucune)                          résumé des volumes
+  ls [N]                            arborescence du volume N (1 par défaut)
+  cat N <chemin>                    contenu d'un fichier sur la sortie standard
+  export N <chemin> <destination>   copie avec empreintes (jamais sur la preuve)
+  grep N <texte>                    recherche dans le contenu des fichiers
+  entropy [N]                       entropie et verdict de chaque fichier
+  hash                              empreintes de l'image, et vérification propre au format
+  verifier                          vérification propre au format seule (AFF4)
+  doc N <chemin>                    texte et propriétés d'un document bureautique
+  usn [N]                           journal des modifications NTFS
+  os [N] [L]                        analyse des systèmes installés
+
+options :
+  --logique            dossier lu à travers le système
+  --enfants            extrait d'abord les objets enfants des conteneurs
+  --sans-documents     avec --enfants : laisse les documents fermés
+  --mdp <secret>       mot de passe d'un volume chiffré (« - » : lu sur l'entrée standard)
+
+sans image :
+  oexplore-cli devices              disques et volumes du poste
+  oexplore-cli formats              formats reconnus par signature, en Markdown
+  oexplore-cli --version | --help";
+
 fn main() -> anyhow::Result<()> {
     let mut all: Vec<String> = std::env::args().collect();
     if all.iter().any(|a| a == "--version" || a == "-V") {
         println!("oexplore-cli {}", oexplore_engine::version());
+        return Ok(());
+    }
+    if all.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
         return Ok(());
     }
     let logical = all.iter().any(|a| a == "--logique");
@@ -83,9 +114,7 @@ fn main() -> anyhow::Result<()> {
     }
     let args = all;
     let Some(path) = args.get(1) else {
-        eprintln!("usage : oexplore-cli [--logique] [--mdp <secret>] <image | périphérique | dossier> [ls|cat|export|grep|entropy|hash|doc|usn|os] …");
-        eprintln!("        oexplore-cli devices");
-        eprintln!("        oexplore-cli formats      (formats reconnus par signature, en Markdown)");
+        eprintln!("{USAGE}");
         std::process::exit(2);
     };
     // Liste des formats reconnus par signature (celle que publie SIGNATURES.md).
@@ -94,13 +123,14 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if path == "devices" {
-        let all = oexplore_engine::device::list();
+        let all = oexplore_engine::device::with_tables(oexplore_engine::device::list());
         if all.is_empty() {
             println!("Aucun disque visible.");
         }
         for d in &all {
             let denied = if d.denied { format!("  [accès refusé : {}]", oexplore_engine::device::admin_hint()) } else { String::new() };
-            println!("{}{}{denied}", if d.whole { "" } else { "    " }, d.title());
+            let seule = if d.table_only.is_some() { "  [s'ouvre avec le disque entier]" } else { "" };
+            println!("{}{}{seule}{denied}", if d.disk.is_some() { "    " } else { "" }, d.title());
         }
         return Ok(());
     }

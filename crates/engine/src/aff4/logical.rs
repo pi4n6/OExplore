@@ -263,7 +263,7 @@ pub fn volume(c: &Arc<Container>, items: &[String], kind: &str) -> (CatVolume, u
         catalog,
         free_runs: Arc::from(Vec::new()),
         notes,
-        external: Some(Box::new(files)),
+        external: Some(Arc::new(files)),
         encryption: None,
         container: None,
         unlock: None,

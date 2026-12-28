@@ -260,9 +260,14 @@ if manque and "--sans-controle" not in sys.argv:
 # ------------------------------------------------------------ écriture
 o = ["// Écrit par outils/tables-av1/generer.py d'après la spécification AV1",
      "// (dépôt av1-spec, commit " + os.popen(f"git -C {SPEC} rev-parse HEAD").read().strip() + ") : ne pas modifier",
-     "// à la main. Mêmes noms que la spécification, en capitales.", "",
-     "#![allow(dead_code)]", ""]
-for n in CHOIX:
+     "// à la main. Mêmes noms que la spécification, en capitales.", ""]
+# Contrôlées comme les autres, mais pas écrites : une image clé ne s'en sert pas
+# (vecteurs de mouvement fins, segments prédits d'une image à l'autre), ou le
+# décodeur en a la valeur sur place.
+INUTILES = {"WIENER_TAPS_MID", "SGRPROJ_XQD_MID", "SIZE_GROUP", "PALETTE_COLOR_HASH_MULTIPLIERS", "DEFAULT_Y_MODE_CDF",
+            "DEFAULT_SEGMENT_ID_PREDICTED_CDF", "DEFAULT_MV_CLASS0_HP_CDF", "DEFAULT_MV_HP_CDF", "DEFAULT_MV_CLASS0_FR_CDF",
+            "DEFAULT_MV_FR_CDF"}
+for n in (n for n in CHOIX if nom_rust(n) not in INUTILES):
     dims, v = TABLES[n]
     t = type_de(n, v)
     # Grandes tables (plus de 16 Kio) : statiques, en un seul exemplaire.

@@ -465,7 +465,136 @@ fn hfs_journal_vide_apres_demontage() {
     assert!(v.notes.iter().any(|n| n.contains("démonté proprement")), "{:?}", v.notes);
 }
 
+/// Point 12 de la revue du 27 décembre : les attributs étendus d'un fichier ou
+/// d'un dossier HFS+ sont listés à côté de lui (provenance d'un téléchargement,
+/// quarantaine…), qu'ils soient dans l'arbre, dans un flux à part, ou fragmentés.
+#[test]
+fn hfs_attributs_etendus() {
+    let mut d = journaled_hfs(true);
+    let key = |cnid: u32, start: u32, name: &str| {
+        let units: Vec<u8> = name.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+        let mut k = ((12 + units.len()) as u16).to_be_bytes().to_vec();
+        k.extend_from_slice(&[0, 0]);
+        k.extend_from_slice(&cnid.to_be_bytes());
+        k.extend_from_slice(&start.to_be_bytes());
+        k.extend_from_slice(&((units.len() / 2) as u16).to_be_bytes());
+        k.extend(units);
+        k
+    };
+    let inline = |cnid: u32, name: &str, value: &[u8]| {
+        let mut r = key(cnid, 0, name);
+        for w in [0x10u32, 0, 0, value.len() as u32] {
+            r.extend_from_slice(&w.to_be_bytes());
+        }
+        r.extend_from_slice(value);
+        r.resize(r.len().next_multiple_of(2), 0);
+        r
+    };
+    // Un grand attribut en neuf morceaux d'un bloc : huit dans son enregistrement, le dernier dans une suite.
+    let blocks: Vec<u32> = (44..61).step_by(2).collect();
+    assert_eq!(blocks.len(), 9);
+    let size = 8 * BS + 100;
+    let mut fork = key(16, 0, "org.exemple.grand");
+    fork.extend_from_slice(&0x20u32.to_be_bytes());
+    fork.extend_from_slice(&0u32.to_be_bytes());
+    fork.extend_from_slice(&(size as u64).to_be_bytes());
+    fork.extend_from_slice(&0u32.to_be_bytes());
+    fork.extend_from_slice(&9u32.to_be_bytes());
+    let mut rest = key(16, 8, "org.exemple.grand");
+    rest.extend_from_slice(&0x30u32.to_be_bytes());
+    rest.extend_from_slice(&0u32.to_be_bytes());
+    for (i, b) in blocks.iter().enumerate() {
+        let to = if i < 8 { &mut fork } else { &mut rest };
+        to.extend_from_slice(&b.to_be_bytes());
+        to.extend_from_slice(&1u32.to_be_bytes());
+        d[*b as usize * BS..(*b as usize + 1) * BS].fill(b'A' + i as u8);
+    }
+    rest.resize(rest.len() + 7 * 8, 0);
+    let quarantine = "0083;65f1c2a0;Safari;4C1E1A90-0000-4C5D-9C5B-1B2C3D4E5F60";
+    put(&mut d, 41 * BS, &header_node(2, &[0, 1], 1));
+    put(&mut d, 42 * BS, &leaf(&[inline(16, "com.apple.metadata:kMDItemWhereFroms", b"bplist00https://exemple.fr/a.txt"), inline(16, "com.apple.quarantine", quarantine.as_bytes()), fork, rest, inline(40, "com.apple.FinderInfo", &[7; 32])]));
+    // Fourche du fichier des attributs, dans l'en-tête du volume.
+    let vh = 1024 + 352;
+    put(&mut d, vh, &(2 * BS as u64).to_be_bytes());
+    put(&mut d, vh + 12, &2u32.to_be_bytes());
+    put(&mut d, vh + 16, &41u32.to_be_bytes());
+    put(&mut d, vh + 20, &2u32.to_be_bytes());
+    let ev = open_bytes("hfs_attributs", &d);
+    let v = &ev.volumes[0];
+    assert_eq!(read(v, "/a.txt"), b"Bonjour HFS+\n");
+    let cat = |name: &str| v.catalog.nodes.iter().position(|n| n.name == name).map(|i| i as u32).unwrap_or_else(|| panic!("{name} absent"));
+    let (froms, quar, big) = (cat("a.txt:com.apple.metadata:kMDItemWhereFroms"), cat("a.txt:com.apple.quarantine"), cat("a.txt:org.exemple.grand"));
+    assert!([froms, quar, big].iter().all(|&i| v.node(i).flags & F_ADS != 0 && v.node(i).parent == ROOT && v.node(i).status == Status::Allocated));
+    assert_eq!(v.read_head(quar, 1000).unwrap(), quarantine.as_bytes());
+    assert_eq!(v.read_head(froms, 1000).unwrap(), b"bplist00https://exemple.fr/a.txt");
+    let grand = v.read_head(big, usize::MAX).unwrap();
+    assert_eq!(grand.len(), size);
+    assert!(grand.chunks(BS).enumerate().all(|(i, c)| c.iter().all(|&b| b == b'A' + i as u8)));
+    assert!(v.notes.iter().any(|n| n.starts_with("3 attribut(s) étendu(s)")), "{:?}", v.notes);
+}
+
 // ------------------------------------------------------------------- APFS
+
+/// Même point pour APFS, sur le conteneur de `formats_mac.py` : des attributs
+/// ajoutés à la feuille de l'arbre du volume, dans l'arbre et dans un flux.
+#[test]
+fn apfs_attributs_etendus() {
+    use std::io::Read;
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mac_dechiffre.img.gz");
+    let mut d = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(src).unwrap()).read_to_end(&mut d).unwrap();
+    let le16 = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+    let le32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let le64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    // La racine-feuille de l'arbre du système de fichiers (sous-type 0x0E), celle qui porte le fichier témoin.
+    let has = |b: &[u8], w: &[u8]| b.windows(w.len()).any(|x| x == w);
+    let at = (0..d.len()).step_by(BS).find(|&b| le32(&d, b + 28) == 0x0E && has(&d[b..b + BS], b"temoin.txt")).unwrap();
+    let node = d[at..at + BS].to_vec();
+    let (n, toc_len) = (le32(&node, 36) as usize, le16(&node, 42));
+    let (keys, end) = (56 + toc_len, BS - 40);
+    let mut records: Vec<(Vec<u8>, Vec<u8>)> = (0..n)
+        .map(|i| {
+            let (ko, kl, vo, vl) = (le16(&node, 56 + i * 8), le16(&node, 58 + i * 8), le16(&node, 60 + i * 8), le16(&node, 62 + i * 8));
+            (node[keys + ko..keys + ko + kl].to_vec(), node[end - vo..end - vo + vl].to_vec())
+        })
+        .collect();
+    let (_, drec) = records.iter().find(|(k, _)| le64(k, 0) >> 60 == 9 && has(k, b"temoin.txt")).unwrap();
+    let fid = le64(drec, 0);
+    let (_, extent) = records.iter().find(|(k, _)| le64(k, 0) == 8 << 60 | fid).unwrap().clone();
+    let xkey = |name: &str| [&(4u64 << 60 | fid).to_le_bytes()[..], &(name.len() as u16 + 1).to_le_bytes(), name.as_bytes(), &[0]].concat();
+    let inline = |v: &[u8]| [&2u16.to_le_bytes()[..], &(v.len() as u16).to_le_bytes(), v].concat();
+    // Flux d'un attribut : l'objet 900, qui désigne ici le début du contenu du témoin.
+    let stream = [&1u16.to_le_bytes()[..], &48u16.to_le_bytes(), &900u64.to_le_bytes(), &5000u64.to_le_bytes(), &8192u64.to_le_bytes(), &[0; 24]].concat();
+    records.push((xkey("com.apple.quarantine"), inline(b"0083;65f1c2a0;Safari;")));
+    records.push((xkey("com.apple.ResourceFork"), inline(b"fourche")));
+    records.push((xkey("org.exemple.grand"), stream));
+    records.push(([&(8u64 << 60 | 900).to_le_bytes()[..], &0u64.to_le_bytes()].concat(), extent));
+    assert!(records.len() * 8 <= toc_len);
+    let b = &mut d[at..at + BS];
+    let (mut kp, mut vp) = (0usize, 0usize);
+    for (i, (k, v)) in records.iter().enumerate() {
+        put(b, keys + kp, k);
+        vp += v.len();
+        put(b, end - vp, v);
+        for (j, x) in [kp, k.len(), vp, v.len()].into_iter().enumerate() {
+            put(b, 56 + i * 8 + j * 2, &(x as u16).to_le_bytes());
+        }
+        kp += k.len();
+    }
+    assert!(keys + kp <= end - vp);
+    put(b, 36, &(records.len() as u32).to_le_bytes());
+    fletcher(b);
+    let ev = open_bytes("apfs_attributs", &d);
+    let v = ev.volumes.iter().find(|v| v.catalog.find_path("/temoin.txt").is_some()).expect("fichier témoin");
+    let temoin = read(v, "/temoin.txt");
+    let named = |name: &str| v.catalog.nodes.iter().position(|n| n.name == name).map(|i| i as u32).unwrap_or_else(|| panic!("{name} absent"));
+    let (quar, rsrc, big) = (named("temoin.txt:com.apple.quarantine"), named("temoin.txt:rsrc"), named("temoin.txt:org.exemple.grand"));
+    assert!([quar, rsrc, big].iter().all(|&i| v.node(i).flags & F_ADS != 0 && v.node(i).parent == ROOT));
+    assert_eq!(v.read_head(quar, 1000).unwrap(), b"0083;65f1c2a0;Safari;");
+    assert_eq!(v.read_head(rsrc, 1000).unwrap(), b"fourche");
+    assert_eq!(v.read_head(big, usize::MAX).unwrap(), temoin[..5000]);
+    assert!(v.notes.iter().any(|n| n.starts_with("2 attribut(s) étendu(s)")), "{:?}", v.notes);
+}
 
 #[test]
 fn apfs_volume_et_contenu() {

@@ -15,7 +15,7 @@ navigateurs. La preuve n'est jamais modifiée.
 
 ![OExplore : une image NTFS ouverte, avec la liste des fichiers, les propriétés de la MFT et le journal des empreintes](docs/capture.png)
 
-> **État : version 0.2.1, en développement.** OExplore n'a pas encore été
+> **État : version 0.3.0, en développement.** OExplore n'a pas encore été
 > validé par un laboratoire. Avant de vous en servir dans une affaire,
 > comparez ses résultats à ceux d'un outil de référence (voir
 > [Limites](#limites)).
@@ -65,14 +65,18 @@ navigateurs. La preuve n'est jamais modifiée.
 | Type | Formats |
 |---|---|
 | Images brutes | dd, raw, img, bin ; séries découpées (`.001`, `.aa`…) |
-| Images forensiques | E01 (EnCase, EWF), avec ses métadonnées et ses empreintes ; AFF4 (physique et logique) |
+| Images forensiques | E01 et Ex01 (EnCase, FTK Imager, SMART), avec leurs métadonnées, leurs empreintes et la somme de contrôle de chaque bloc ; AFF4 (physique et logique) |
 | Disques virtuels | VHD (fixe, dynamique), VHDX, VMDK (clairsemé, plat, streamOptimized), QCOW2 (v2, v3, zlib, zstd), VDI, DMG (UDIF compressé) |
 | Supports optiques | ISO 9660 (Joliet, Rock Ridge, El Torito), images hybrides |
-| Poste d'examen | disque ou volume lu en direct, en lecture seule ; dossier lu en bas niveau ; dossier lu en mode logique, à travers le système |
+| Poste d'examen | disque ou volume lu en direct, en lecture seule ; dossier lu en bas niveau ; dossier lu en mode logique, à travers le système, sans télécharger les fichiers restés en ligne (OneDrive, iCloud) |
 
 ### Volumes et systèmes de fichiers
 
-- Tables de partitions **MBR**, **GPT** et **APM** ; zones non partitionnées.
+- Tables de partitions **MBR**, **GPT** et **APM**, disques dynamiques Windows
+  (LDM) ; reste d'un ancien partitionnement signalé.
+- **Espaces cachés** : zones hors des partitions, et place laissée après la fin
+  d'un système de fichiers ou d'un ISO, montrées comme des volumes et fouillées
+  par le carving.
 - **NTFS** : `$FILE_NAME`, liens physiques, flux alternatifs, slack `$I30` et
   de la MFT, `$UsnJrnl`, compression LZNT1 et WOF (CompactOS), propriétaire
   (SID), repli sur `$MFTMirr`.
@@ -80,7 +84,8 @@ navigateurs. La preuve n'est jamais modifiée.
   fragmentés et la comparaison des copies de la FAT.
 - **ext2/3/4** : extents, htree, attributs étendus, sommes de contrôle,
   propriétaire et droits.
-- **HFS+** et **APFS** (conteneurs, volumes, compression decmpfs).
+- **HFS+** et **APFS** : conteneurs, volumes, compression decmpfs, attributs
+  étendus (provenance d'un téléchargement, quarantaine…).
 - Fichiers effacés, orphelins et espace non alloué, partout où le système de
   fichiers le permet.
 
@@ -137,7 +142,8 @@ Le contenu des conteneurs est rangé sous eux dans l'arborescence, sans rien
   comparées à celles que l'image stocke ; jeux d'empreintes importés (NSRL,
   fichiers recherchés).
 - **Entropie** : détection des fichiers chiffrés.
-- **Carving** : récupération par structure, avec un valideur par format.
+- **Carving** : récupération par structure de tous les formats reconnus à leur
+  contenu, avec un valideur par format.
   Rien n'est réparé ni deviné, et chaque fichier retrouvé porte sa fiabilité.
 - **Icônes et logos** détectés, pour les écarter de la vue.
 - **Traitements automatiques**, enchaînés à l'ouverture selon les réglages.
@@ -159,10 +165,11 @@ Le contenu des conteneurs est rangé sous eux dans l'arborescence, sans rien
 ### Méthode d'examen
 
 - **Balises** posées sur les fichiers et les dossiers (Ctrl+1 à Ctrl+9).
-- **Affaire** enregistrée et rechargée : la preuve est contrôlée, puis tous
-  les résultats sont rétablis.
-- **Rapport d'examen** en PDF ou HTML, des éléments balisés, avec la copie de
-  leurs fichiers.
+- **Affaire** enregistrée et rechargée, sous son n° de procédure et son n°
+  d'affaire : la preuve est contrôlée, puis tous les résultats sont rétablis.
+- **Rapport d'examen** en PDF ou HTML : la preuve, les traitements effectués et
+  ceux qui ne l'ont pas été, les éléments balisés, avec la copie de leurs
+  fichiers.
 - **Export** des éléments choisis, à plat ou avec l'arborescence, avec un CSV
   des colonnes affichées et le SHA-256 de chaque copie ; liste en CSV ou en
   bodyfile (The Sleuth Kit, mactime).
@@ -172,7 +179,8 @@ Le contenu des conteneurs est rangé sous eux dans l'arborescence, sans rien
 
 - **Lecture seule.** La preuve et les disques lus en direct ne sont ouverts
   qu'en lecture. Toute destination d'écriture (export, carving, rapport) est
-  contrôlée : jamais sur la preuve, jamais sur le support examiné.
+  contrôlée : jamais sur la preuve, jamais sur le support examiné, liens
+  symboliques et physiques compris.
 - **Rien n'est écrasé.** Un fichier exporté ou un manifeste qui existe déjà
   est gardé ; la copie reçoit un autre nom.
 - **Aucun octet inventé.** Une lecture incomplète (image tronquée, secteur
@@ -324,7 +332,7 @@ Codes de sortie : 0 tout est complet ; 2 usage ou destination refusée ;
 
 ## Qualité et validation
 
-- **713 essais**, dont beaucoup portent sur des images disque et des vidéos
+- **806 essais**, dont beaucoup portent sur des images disque et des vidéos
   fabriquées par les outils de référence (mkntfs, mke2fs, mtools, cryptsetup, qemu-img, genisoimage,
   xorriso, ffmpeg, x264, JM…), dont les valeurs attendues ont été relevées
   avec The Sleuth Kit, ntfs-3g, qemu-img ou ffmpeg. Les scripts de
@@ -342,15 +350,21 @@ Codes de sortie : 0 tout est complet ; 2 usage ou destination refusée ;
 ```sh
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo deny check
+outils/dependances.sh   # cargo deny, système par système
 cargo +nightly fuzz run systemes_de_fichiers   # cargo install cargo-fuzz
 ```
 
 ## Limites
 
-- **Non pris en charge** : clichés instantanés (VSS), déverrouillage de
+- **Non pris en charge** : images L01, Lx01, AD1 et AFF d'avant AFF4 (refusées,
+  avec la marche à suivre), clichés instantanés (VSS), déverrouillage de
   BitLocker (mode logique seulement), parcours UDF (reconnu seulement), LVM,
-  RAID, XFS, Btrfs, journal jbd2, rejeu des journaux ESE.
+  RAID, XFS, Btrfs, ReFS, F2FS, journal jbd2, rejeu des journaux ESE. Dans les
+  archives, Deflate64 (ZIP et 7-Zip) et PPMd (ZIP) ne sont pas décompressés :
+  les fichiers concernés sont listés, et l'archive est signalée.
+- **Linux** : l'interface n'est pas lisible par les lecteurs d'écran (Orca). Le
+  module qui le permettait ouvrait un accès aux textes affichés à tous les
+  programmes de la session ; il reste présent sous Windows et macOS.
 - **Windows et macOS** : le développement et les essais se font surtout sous
   Linux. Sous Windows et macOS, l'intégration continue compile OExplore et
   fait passer ses essais.

@@ -41,7 +41,7 @@ use crate::catalog::Volume;
 use crate::source::{read_vec, ImageSource};
 
 pub(crate) use check::mpeg_frame;
-pub use catalogue::{catalogue_markdown, CATALOGUE_END, CATALOGUE_START};
+pub use catalogue::catalogue_markdown;
 pub use table::TYPES;
 pub use text::looks_utf16le;
 
@@ -129,13 +129,6 @@ impl Os {
     }
     pub fn contains(self, other: Os) -> bool {
         other.0 != 0 && self.0 & other.0 == other.0
-    }
-    /// « Windows, macOS » ; « toutes » pour un format commun.
-    pub fn label(self) -> String {
-        if self.0 == 0 {
-            return tr!("toutes", "all").into();
-        }
-        Os::ALL.iter().filter(|(o, _)| self.contains(*o)).map(|(_, n)| *n).collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -384,13 +377,6 @@ fn matches_lead(head: &[u8], sig: Sig, lead: usize) -> bool {
     (1..=lead)
         .filter(|d| first_off + d + first.len() <= window)
         .any(|d| head[first_off + d..].starts_with(first) && sig.iter().all(|(off, bytes)| head.get(off + d..).is_some_and(|h| h.starts_with(bytes))))
-}
-
-/// Vrai si une signature de la table correspond (structure vérifiée comprise),
-/// sans examen du texte ni de l'extension.
-pub fn by_signature(head: &[u8]) -> bool {
-    let s = Sample::new(head, "");
-    TYPES.iter().any(|t| t.base.is_empty() && !t.sigs.is_empty() && head_hit(t, &s))
 }
 
 /// Extensions partageant un conteneur ZIP ou OLE : y trouver ce conteneur est normal.
@@ -708,6 +694,33 @@ fn refine(mut t: &'static FileType, s: &Sample, declared: &[&'static FileType]) 
     t
 }
 
+/// Type précis d'un contenu dont le format commun `t` est déjà établi : la
+/// variante que montre le contenu seul, sans nom ni extension (carving).
+pub(crate) fn variante(t: &'static FileType, src: &dyn ImageSource) -> &'static FileType {
+    if !TYPES.iter().any(|c| c.base == t.name) {
+        return t;
+    }
+    let Ok(head) = read_vec(src, 0, 4096) else { return t };
+    // Une liste de comptes ne se vérifie que sous son nom ; la sienne commence
+    // toujours par le compte root.
+    let name = if head.starts_with(b"root:") { "passwd" } else { "" };
+    refine(t, &Sample::new(&head, "").with_name(name).with_source(src), &[])
+}
+
+/// Famille d'un contenu en texte (HTML, XML, courriel, texte brut…).
+pub(crate) fn texte(head: &[u8]) -> Option<&'static FileType> {
+    let lower = text::lowered(head, 128);
+    let start = lower.trim_start();
+    if start.starts_with("[internetshortcut]") || start.starts_with("[{000214a0-0000-0000-c000-000000000046}") {
+        return by_name("Raccourci Internet (.url)");
+    }
+    // Un texte s'arrête au premier octet nul (fin de son dernier secteur).
+    let n = if text::looks_utf16le(head) || head.starts_with(b"\xFF\xFE") { head.len() } else { head.iter().position(|&b| b == 0).unwrap_or(head.len()) };
+    let known = |h: &[u8]| text::sniff_mail(h).or_else(|| text::sniff_text(h));
+    // Écrit dans une page de codes : seuls les accents ne se lisent pas.
+    known(&head[..n]).or_else(|| known(&head[..n].iter().map(|&b| if b < 0x80 { b } else { b'?' }).collect::<Vec<u8>>()))
+}
+
 /// Indices de chiffrement lus dans le contenu d'un format qui ne l'est pas toujours.
 fn encrypted_hint(t: &FileType, s: &Sample) -> bool {
     let utf16 = |x: &str| -> Vec<u8> { x.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() };
@@ -719,6 +732,9 @@ fn encrypted_hint(t: &FileType, s: &Sample) -> bool {
     }
     if t.name == "PDF" {
         return check::find(s.head, b"/Encrypt");
+    }
+    if t.name == "7-Zip" {
+        return s.can_read() && crate::container::sevenz_chiffree(&|at, n| s.read(at, n), s.len);
     }
     false
 }
@@ -859,7 +875,7 @@ fn names_a_type(name: &str) -> bool {
 /// le type n'est alors déduit que du nom et de l'extension.
 pub fn identify_in(vol: &Volume, id: u32) -> (Ident, Option<io::Error>) {
     let node = vol.node(id);
-    if node.is_dir {
+    if node.is_dir || node.is_raw_area() || node.is_symlink() {
         return (Ident::default(), None);
     }
     match vol.read_head(id, HEAD) {
@@ -881,15 +897,34 @@ impl ImageSource for NodeRef<'_> {
 }
 
 /// Comme `identify_in`, quand l'en-tête est déjà lu (`head`, 4 Kio au plus) :
-/// les lectures ciblées au-delà se font dans le fichier lui-même.
+/// les lectures ciblées au-delà se font dans le fichier lui-même. Une zone
+/// brute (espace non alloué…) n'a pas de type : ses premiers octets, restes
+/// d'un fichier effacé, feraient passer le tout pour une photo ou une archive.
+/// Un lien symbolique non plus : il ne contient qu'un chemin (`ls.1.gz`, lien
+/// vers une page de manuel, n'est pas un gzip abîmé).
 pub fn identify_head_in(vol: &Volume, id: u32, head: &[u8]) -> Ident {
+    if vol.node(id).is_raw_area() || vol.node(id).is_symlink() {
+        return Ident::default();
+    }
+    identify_start_in(vol, id, head)
+}
+
+/// Ce que désignent les premiers octets, zone brute comprise : l'extraction
+/// des objets enfants ouvre ce qui commence là, quoi qu'il y ait après.
+pub(crate) fn identify_start_in(vol: &Volume, id: u32, head: &[u8]) -> Ident {
     let node = vol.node(id);
     if node.is_dir {
         return Ident::default();
     }
     let ext = node.ext();
     let src = NodeRef(vol, id);
-    identify_sample(&Sample::new(&head[..head.len().min(HEAD)], &ext).with_name(&node.name).with_source(&src))
+    let ident = identify_sample(&Sample::new(&head[..head.len().min(HEAD)], &ext).with_name(&node.name).with_source(&src));
+    // Un format sans signature, que le carving a reconnu à sa structure entière :
+    // l'en-tête seul ne le dirait pas.
+    match crate::carve::sans_signature(node) {
+        Some(t) if ident.ftype.is_none_or(|x| x.name == "Texte" || !ident.by_content) => Ident { ftype: Some(t), category: t.category, by_content: true, ..Ident::default() },
+        _ => ident,
+    }
 }
 
 /// Identification complète d'un échantillon (voir l'en-tête du module).

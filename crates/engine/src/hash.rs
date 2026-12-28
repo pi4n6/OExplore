@@ -8,6 +8,8 @@
 //! `source::note_filled`), ceux qu'un lecteur n'a pas rendus, et la part de la
 //! taille déclarée du fichier qu'aucun extent ne couvre.
 
+mod parallele;
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -91,7 +93,17 @@ impl Digests {
 /// elle-même (zones non acquises, voir `source::note_unacquired`) : il fait
 /// partie de l'image, et de l'empreinte qu'elle stocke. L'appelant le signale
 /// à part (erreurs d'acquisition).
+///
+/// Sur plusieurs fils quand le réglage le permet (voir `parallele`) ; sinon, une
+/// lecture à la fois et d'un bout à l'autre.
 pub fn hash_source(src: &dyn ImageSource, cancel: &AtomicBool, progress: &dyn Fn(u64, u64)) -> io::Result<Option<Hashes>> {
+    match crate::limits::threads() {
+        n if n > 1 && src.len() >= 4 << 20 => parallele::hash_source(src, n, cancel, progress),
+        _ => hash_in_order(src, cancel, progress),
+    }
+}
+
+fn hash_in_order(src: &dyn ImageSource, cancel: &AtomicBool, progress: &dyn Fn(u64, u64)) -> io::Result<Option<Hashes>> {
     let mut d = Digests::new();
     let len = src.len();
     let mut buf = vec![0u8; 1 << 20];

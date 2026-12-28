@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use oexplore_engine::carve::{self, Reliability, F_CARVE_PARTIAL, F_CARVE_UNREADABLE, F_CARVE_VERIFIED};
+use oexplore_engine::carve::{self, Reliability, F_CARVE_ESTIMATED, F_CARVE_PARTIAL, F_CARVE_UNREADABLE, F_CARVE_VERIFIED};
 use oexplore_engine::browser::{self, Browser};
 use oexplore_engine::catalog::{fmt_size, Catalog, DataLoc, Node, Run as Extent, Status, F_EMBEDDED, ROOT};
 use oexplore_engine::container;
@@ -229,13 +229,15 @@ pub struct Preuve {
 /// support (jamais sur un contenu déchiffré, qui dépend du déverrouillage).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identite {
-    /// « disque », ou « volume N » (rang dans la preuve, à partir de 1).
+    /// « disque », « matériel » (support lu en direct), ou « volume N » (rang
+    /// dans la preuve, à partir de 1).
     pub objet: String,
     /// SHA-256 du premier Mio (ou de tout l'objet s'il est plus petit).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub debut: String,
     /// Numéro de série ou UUID du système de fichiers, relevé dans son secteur
-    /// d'amorçage ou son superbloc.
+    /// d'amorçage ou son superbloc ; pour le disque, l'identifiant de sa table de
+    /// partitions ; pour le matériel, le numéro de série que donne le système.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub serie: String,
 }
@@ -258,7 +260,11 @@ pub fn identite(ev: &Evidence) -> Vec<Identite> {
     };
     let mut out = Vec::new();
     if ev.has_raw_image() {
-        out.push(Identite { objet: "disque".into(), debut: start(ev.source.as_ref()), serie: String::new() });
+        out.push(Identite { objet: "disque".into(), debut: start(ev.source.as_ref()), serie: oexplore_engine::volume::disk_identifier(ev.source.as_ref()) });
+    }
+    // Support lu en direct : le numéro de série du matériel, dans l'une ou l'autre langue.
+    if let Some((_, serie)) = ev.meta.iter().find(|(k, _)| matches!(k.as_str(), "Numéro de série du matériel" | "Hardware serial number")) {
+        out.push(Identite { objet: "matériel".into(), debut: String::new(), serie: serie.clone() });
     }
     for (i, v) in ev.volumes.iter().enumerate() {
         // Les octets du support à la place du volume, chiffré ou non : pas sa source,
@@ -385,7 +391,7 @@ pub struct Carve {
     /// Position du premier octet, depuis le début du volume.
     pub position: u64,
     pub taille: u64,
-    /// « fiable », « probable » ou « partiel ».
+    /// « fiable », « probable », « fin_estimee » ou « partiel ».
     pub fiabilite: String,
     /// Des secteurs illisibles, lus comme des zéros, se trouvent dans le fichier.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -642,6 +648,13 @@ pub struct Affaire {
     pub examinateur: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dossier: String,
+    /// N° de procédure (PV) et n° de l'affaire, demandés à l'enregistrement :
+    /// texte libre, montrés dans le titre de la fenêtre et repris par le
+    /// rapport. Absents s'ils n'ont pas été donnés.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub procedure: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub numero_affaire: String,
     // Le champ « journal » des affaires d'avant la seizième passe (point du
     // journal d'audit enregistré) est ignoré à la lecture : le journal n'est
     // plus enregistré.
@@ -699,6 +712,13 @@ pub struct Horodatage {
 }
 
 impl Affaire {
+    /// Numéros de l'affaire. Le numéro de dossier d'une ancienne affaire tient
+    /// lieu de numéro d'affaire.
+    pub fn numeros(&self) -> crate::titre::Numeros {
+        let numero = if self.numero_affaire.trim().is_empty() { &self.dossier } else { &self.numero_affaire };
+        crate::titre::Numeros::new(&self.procedure, numero)
+    }
+
     /// Résumé d'une ligne : ce que l'affaire contient.
     pub fn summary(&self) -> String {
         let mut parts = vec![
@@ -937,6 +957,7 @@ fn reliability_code(r: Reliability) -> &'static str {
     match r {
         Reliability::Verified => "fiable",
         Reliability::Consistent => "probable",
+        Reliability::Estimated => "fin_estimee",
         Reliability::Partial => "partiel",
     }
 }
@@ -1372,6 +1393,7 @@ pub struct Snapshot {
     pub index: Option<(Arc<oexplore_engine::index::Index>, HashMap<std::path::PathBuf, String>)>,
     /// Fuseau horaire appliqué à la preuve ; `None` : aucun.
     pub fuseau: Option<crate::dates::Fuseau>,
+    pub numeros: crate::titre::Numeros,
 }
 
 /// Nature de la preuve, pour la retrouver et la rouvrir de la même façon.
@@ -1545,6 +1567,8 @@ pub fn build(s: &Snapshot, cancel: &AtomicBool) -> Option<Affaire> {
         format: FORMAT,
         oexplore: crate::journal::version(),
         enregistree: crate::journal::now_iso(),
+        procedure: s.numeros.procedure.clone(),
+        numero_affaire: s.numeros.affaire.clone(),
         preuve: Preuve {
             chemin: ev.path.display().to_string(),
             nature: nature(ev).into(),
@@ -1800,7 +1824,13 @@ fn identity(ev: &Evidence, p: &Preuve) -> (Vec<String>, Vec<String>, Vec<bool>) 
         for (i, vol) in ev.volumes.iter().enumerate() {
             placed[i] = p.volumes.get(i).is_some_and(|s| s.position == vol.offset && s.taille == vol.len);
         }
-        if p.volumes.len() != ev.volumes.len() || placed.iter().any(|ok| !ok) {
+        if p.volumes.len() < ev.volumes.len() && placed[..p.volumes.len()].iter().all(|ok| *ok) {
+            // Affaire d'une version qui montrait moins de zones : ce qu'elle connaît est à sa place.
+            warnings.push(trf!(
+                "{} volume(s) ou zone(s) de plus que dans l'affaire enregistrée (espace non partitionné ou après un système de fichiers, qu'une version antérieure ne montrait pas) : à examiner ; les résultats de l'affaire gardent leur place", "{} volume(s) or area(s) more than in the saved case (unpartitioned space or space after a file system, which an earlier version did not show): to be examined; the results of the case keep their place",
+                ev.volumes.len() - p.volumes.len()
+            ));
+        } else if p.volumes.len() != ev.volumes.len() || placed.iter().any(|ok| !ok) {
             warnings.push(trf!(
                 "volumes différents de ceux de l'affaire ({} lu(s) aujourd'hui, {} à l'enregistrement) : seuls les volumes à la même place reçoivent leurs fichiers carvés ; les autres résultats ne sont rattachés qu'à des éléments de même chemin et de même référence", "volumes different from those of the case ({} read today, {} at save time): only volumes in the same place receive their carved files; the other results are only attached to items with the same path and the same reference",
                 ev.volumes.len(),
@@ -1818,7 +1848,8 @@ fn identity(ev: &Evidence, p: &Preuve) -> (Vec<String>, Vec<String>, Vec<bool>) 
         }
     } else {
         let now = identite(ev);
-        let mut differences = Vec::new();
+        // Un contenu qui a changé, et un support qui n'est pas le même.
+        let (mut contenu, mut series) = (Vec::new(), Vec::new());
         for saved in &p.identite {
             let Some(cur) = now.iter().find(|c| c.objet == saved.objet) else { continue };
             // Un volume qui n'est plus à sa place est déjà signalé ; ses empreintes ne se comparent pas.
@@ -1827,25 +1858,44 @@ fn identity(ev: &Evidence, p: &Preuve) -> (Vec<String>, Vec<String>, Vec<bool>) 
                 continue;
             }
             if !saved.debut.is_empty() && !cur.debut.is_empty() && saved.debut != cur.debut {
-                differences.push(trf!("début du {} différent (SHA-256 du premier Mio {} au lieu de {})", "start of {} different (SHA-256 of the first MiB {} instead of {})", saved.objet, short(&cur.debut), short(&saved.debut)));
+                contenu.push(trf!("début du {} différent (SHA-256 du premier Mio {} au lieu de {})", "start of {} different (SHA-256 of the first MiB {} instead of {})", saved.objet, short(&cur.debut), short(&saved.debut)));
             }
             // Le numéro lui-même, sans la glose entre parenthèses (écrite dans la
             // langue de l'interface du moment) : une affaire rouverte dans l'autre
             // langue n'y voit pas de différence.
             let noyau = |s: &str| s.split(" (").next().unwrap_or("").trim().to_string();
             if !saved.serie.is_empty() && !cur.serie.is_empty() && noyau(&saved.serie) != noyau(&cur.serie) {
-                let objet = if saved.objet == "disque" { tr!("disque", "disk").to_string() } else { saved.objet.clone() };
-                differences.push(trf!("numéro de série du {} : {} au lieu de {}", "serial number of {}: {} instead of {}", objet, cur.serie, saved.serie));
+                let objet = match saved.objet.as_str() {
+                    "disque" => tr!("disque", "disk").to_string(),
+                    "matériel" => tr!("matériel", "hardware").to_string(),
+                    o => o.to_string(),
+                };
+                let text = trf!("numéro de série du {} : {} au lieu de {}", "serial number of {}: {} instead of {}", objet, cur.serie, saved.serie);
+                if saved.objet == "matériel" {
+                    // Celui d'un boîtier ou d'un adaptateur USB, parfois : le même disque
+                    // branché autrement en change. Signalé ; les identifiants écrits sur le
+                    // disque lui-même, eux, ne changent pas d'un branchement à l'autre.
+                    warnings.push(trf!("{text} : autre support, ou même support branché par un autre boîtier ou adaptateur", "{text}: another medium, or the same medium connected through another enclosure or adapter"));
+                } else {
+                    series.push(text);
+                }
             }
         }
-        if !differences.is_empty() {
-            let text = trf!("contenu différent de celui de l'affaire : {}", "content different from that of the case: {}", differences.join(tr!(" ; ", "; ")));
-            // Un support lu en direct vit : son début (superbloc, compteurs) change. Signalé, pas bloquant.
-            if ev.is_live() {
-                warnings.push(text);
+        let live = ev.is_live();
+        let sep = tr!(" ; ", "; ");
+        // Un support lu en direct vit : son début (superbloc, compteurs) change ;
+        // signalé, pas bloquant. Son numéro de série, lui, ne change pas : c'est un autre support.
+        if live && !contenu.is_empty() {
+            warnings.push(trf!("contenu différent de celui de l'affaire : {}", "content different from that of the case: {}", contenu.join(sep)));
+            contenu.clear();
+        }
+        contenu.append(&mut series);
+        if !contenu.is_empty() {
+            refused.push(if live {
+                trf!("autre support que celui de l'affaire : {}", "medium different from that of the case: {}", contenu.join(sep))
             } else {
-                refused.push(text);
-            }
+                trf!("contenu différent de celui de l'affaire : {}", "content different from that of the case: {}", contenu.join(sep))
+            });
         }
     }
     if ev.is_live() {
@@ -1901,6 +1951,7 @@ fn graft_carved(ev: &Evidence, carved: Vec<Carve>, placed: &[bool], warnings: &m
             node.flags = match rel {
                 Reliability::Verified => F_CARVE_VERIFIED,
                 Reliability::Consistent => 0,
+                Reliability::Estimated => F_CARVE_ESTIMATED,
                 Reliability::Partial => F_CARVE_PARTIAL,
             } | if c.illisible { F_CARVE_UNREADABLE } else { 0 };
             node.data = DataLoc::Runs(Arc::from(vec![Extent { offset: c.position, len: c.taille, sparse: false }]));
@@ -2431,6 +2482,37 @@ pub(crate) mod tests {
     }
 
     /// Preuve en mémoire : un volume brut fait de `data`, avec ce catalogue.
+    /// Point 15 de la revue du 27 décembre : un autre support, lu en direct, n'est
+    /// plus accepté sous un simple avertissement. Le contenu d'un même support peut
+    /// changer ; ses numéros de série, non. Celui du matériel est seulement signalé.
+    #[test]
+    fn autre_support_lu_en_direct_refuse() {
+        let support = |serie: &str, disque: u32, materiel: &str, octet: u8| {
+            let mut data = vec![octet; 8192];
+            data[440..444].copy_from_slice(&disque.to_le_bytes());
+            data[510..512].copy_from_slice(&[0x55, 0xAA]);
+            let mut ev = evidence_with(data, Catalog::new());
+            ev.format = ImageFormat::Device;
+            ev.meta.push(("Numéro de série du matériel".into(), materiel.into()));
+            Arc::get_mut(&mut ev.volumes[0]).unwrap().params = vec![("Numéro de série".into(), serie.into())];
+            ev
+        };
+        let ev = support("12AB-34CD", 7, "WD-1", 0);
+        let preuve = Preuve { taille: 8192, volumes: vec![VolumeSig { position: 0, taille: 8192, nom: String::new() }], identite: identite(&ev), ..Default::default() };
+        assert_eq!(preuve.identite.iter().map(|i| (i.objet.as_str(), i.serie.as_str())).collect::<Vec<_>>(), [("disque", "00000007"), ("matériel", "WD-1"), ("volume 1", "12AB-34CD")]);
+        // Le même, dont le contenu a changé : accepté, et dit.
+        let (refus, avis, _) = identity(&support("12AB-34CD (autre glose)", 7, "WD-1", 9), &preuve);
+        assert!(refus.is_empty() && avis.iter().any(|a| a.contains("contenu différent")), "{refus:?} {avis:?}");
+        // Le même, branché par un autre boîtier : accepté, et dit.
+        let (refus, avis, _) = identity(&support("12AB-34CD", 7, "BOITIER", 0), &preuve);
+        assert!(refus.is_empty() && avis.iter().any(|a| a.contains("numéro de série du matériel : BOITIER au lieu de WD-1")), "{refus:?} {avis:?}");
+        // Un autre système de fichiers, ou un autre disque : refusé.
+        let (refus, ..) = identity(&support("9999-0000", 7, "WD-1", 0), &preuve);
+        assert!(refus.len() == 1 && refus[0].starts_with("autre support") && refus[0].contains("9999-0000"), "{refus:?}");
+        let (refus, ..) = identity(&support("12AB-34CD", 8, "WD-1", 0), &preuve);
+        assert!(refus.len() == 1 && refus[0].contains("numéro de série du disque"), "{refus:?}");
+    }
+
     fn evidence_with(data: Vec<u8>, catalog: Catalog) -> Evidence {
         struct Mem(Vec<u8>);
         impl oexplore_engine::source::ImageSource for Mem {
@@ -2520,7 +2602,7 @@ pub(crate) mod tests {
         let snap = Snapshot {
             ev: ev.clone(), hashes: Vec::new(), tags, tag_names: Vec::new(),
             idents: Vec::new(), entropy: Vec::new(), os: Vec::new(), browser: Vec::new(), image_hash: None, integrity: None, runs: Runs::default(),
-            pending: Items::default(), contenu: Vec::new(), index: None, fuseau: None,
+            pending: Items::default(), contenu: Vec::new(), index: None, fuseau: None, numeros: Default::default(),
         };
         let a = build(&snap, &cancel).unwrap();
         let mut bytes = Vec::new();
@@ -2583,7 +2665,7 @@ pub(crate) mod tests {
             pending,
             contenu: Vec::new(),
             index: None,
-            fuseau: None,
+            fuseau: None, numeros: Default::default(),
         };
         let a = build(&snap, &AtomicBool::new(false)).unwrap();
         assert_eq!(a.carving.len(), 2);
@@ -2797,7 +2879,7 @@ pub(crate) mod tests {
             pending: Items::default(),
             contenu: Vec::new(),
             index: None,
-            fuseau: None,
+            fuseau: None, numeros: Default::default(),
         };
         let a = build(&snap, &cancel).unwrap();
         let levels: Vec<(String, u32, usize)> = a.objets_enfants.iter().map(|x| (a.elements[x.e as usize].chemin.clone(), x.niveau, x.enfants)).collect();
@@ -2866,7 +2948,7 @@ pub(crate) mod tests {
         let snap = Snapshot {
             ev: ev.clone(), hashes: hashes.clone(), tags: tags.clone(), tag_names: Vec::new(),
             idents: Vec::new(), entropy: Vec::new(), os: Vec::new(), browser: Vec::new(), image_hash: None, integrity: None, runs: Runs::default(),
-            pending: Items::default(), contenu: Vec::new(), index: None, fuseau: None,
+            pending: Items::default(), contenu: Vec::new(), index: None, fuseau: None, numeros: Default::default(),
         };
         let a = build(&snap, &cancel).unwrap();
         assert_eq!(a.objets_enfants.len(), 6, "{}", out_summary);
@@ -2893,7 +2975,7 @@ pub(crate) mod tests {
         let snap2 = Snapshot {
             ev: ev2.clone(), hashes: r.found.hashes.clone(), tags: r.found.tags.clone(), tag_names: Vec::new(),
             idents: Vec::new(), entropy: Vec::new(), os: Vec::new(), browser: Vec::new(), image_hash: None, integrity: None, runs: Runs::default(),
-            pending: r.pending.clone(), contenu: Vec::new(), index: None, fuseau: None,
+            pending: r.pending.clone(), contenu: Vec::new(), index: None, fuseau: None, numeros: Default::default(),
         };
         let a2 = build(&snap2, &cancel).unwrap();
         let mut bytes2 = Vec::new();
@@ -2960,7 +3042,7 @@ pub(crate) mod tests {
         let snap = Snapshot {
             ev: ev.clone(), hashes: Vec::new(), tags: tags.clone(), tag_names: Vec::new(),
             idents: Vec::new(), entropy: Vec::new(), os: Vec::new(), browser: Vec::new(), image_hash: None, integrity: None, runs: Runs::default(),
-            pending: Items::default(), contenu: Vec::new(), index: None, fuseau: None,
+            pending: Items::default(), contenu: Vec::new(), index: None, fuseau: None, numeros: Default::default(),
         };
         let a = build(&snap, &cancel).unwrap();
         assert_eq!(a.objets_enfants.iter().map(|x| x.niveau).collect::<Vec<_>>(), vec![0, 1]);
@@ -2989,7 +3071,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for e in std::fs::read_dir(&fixtures).unwrap().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("luks") || name.starts_with("mac_dechiffre") || name.ends_with(".E01.gz") || name.contains("aff4") || name == "fabrication" {
+            if name.starts_with("luks") || name.starts_with("mac_dechiffre") || name.ends_with(".E01.gz") || name.contains("aff4") || name.starts_with("carving") || name == "fabrication" {
                 continue;
             }
             if let Some(plain) = name.strip_suffix(".gz") {
@@ -3012,7 +3094,7 @@ pub(crate) mod tests {
         let snap = Snapshot {
             ev: ev.clone(), hashes: Vec::new(), tags: tags.clone(), tag_names: Vec::new(),
             idents: Vec::new(), entropy: Vec::new(), os: Vec::new(), browser: Vec::new(), image_hash: None, integrity: None, runs: Runs::default(),
-            pending: Items::default(), contenu: Vec::new(), index: None, fuseau: None,
+            pending: Items::default(), contenu: Vec::new(), index: None, fuseau: None, numeros: Default::default(),
         };
         let a = build(&snap, &cancel).unwrap();
         let mut bytes = Vec::new();
@@ -3027,11 +3109,11 @@ pub(crate) mod tests {
         assert!(!r.warnings.iter().any(|w| w.contains("même nombre d'objets enfants")), "{:?}", r.warnings);
         // Archives au contenu chiffré : une remarque, pas une anomalie du chargement.
         assert!(!r.warnings.iter().any(|w| w.contains(container::sealed())), "{:?}", r.warnings);
-        assert!(r.notes.iter().any(|n| n.starts_with("5 archive(s) au contenu chiffré")), "{:?}", r.notes);
-        assert_eq!(r.sealed.len(), 5);
+        assert!(r.notes.iter().any(|n| n.starts_with("6 archive(s) au contenu chiffré")), "{:?}", r.notes);
+        assert_eq!(r.sealed.len(), 6);
         // Le volume tronqué reste une anomalie, dans le journal et dans le bilan.
         assert!(r.warnings.iter().any(|w| w.contains("1 anomalie(s)") && w.contains("ext2-tronque.img")), "{:?}", r.warnings);
-        assert_eq!(r.problems.len(), 6);
+        assert_eq!(r.problems.len(), 7);
     }
 
     /// Archive 7-Zip à la liste des fichiers chiffrée, extraite avec son mot de
@@ -3064,7 +3146,7 @@ pub(crate) mod tests {
         let snap = Snapshot {
             ev: ev.clone(), hashes: Vec::new(), tags: tags.clone(), tag_names: Vec::new(),
             idents: Vec::new(), entropy: Vec::new(), os: Vec::new(), browser: Vec::new(), image_hash: None, integrity: None, runs: Runs::default(),
-            pending: Items::default(), contenu: Vec::new(), index: None, fuseau: None,
+            pending: Items::default(), contenu: Vec::new(), index: None, fuseau: None, numeros: Default::default(),
         };
         let a = build(&snap, &cancel).unwrap();
         assert_eq!(a.objets_enfants.len(), 1);
@@ -3187,14 +3269,15 @@ pub(crate) mod tests {
                 pending: Items::default(),
                 contenu: Vec::new(),
                 index: None,
-                fuseau: None,
+                fuseau: None, numeros: Default::default(),
             };
             let a = build(&snap, &cancel).unwrap();
             let carved_before = a.carving.len();
             if planted {
-                let mut kinds: Vec<&str> = a.carving.iter().map(|c| c.fiabilite.as_str()).collect();
-                kinds.sort_unstable();
-                assert_eq!(kinds, ["fiable", "partiel"], "{name} : fichiers déposés non retrouvés par le carving");
+                let combien = |niveau: &str| a.carving.iter().filter(|c| c.fiabilite == niveau).count();
+                assert_eq!((combien("fiable"), combien("partiel")), (1, 1), "{name} : fichiers déposés non retrouvés par le carving");
+                // Le volume NTFS a aussi, dans son espace libre, le texte de fichiers effacés.
+                assert_eq!(combien("fin_estimee"), if name == "ntfs.img" { 2 } else { 0 }, "{name}");
                 // Les fichiers carvés ont leurs résultats : empreintes, signature, balise.
                 assert!(a.empreintes.iter().any(|h| a.elements[h.e as usize].chemin.starts_with("/$Carving/Fiables/")), "{name}");
             }
@@ -3296,7 +3379,7 @@ pub(crate) mod tests {
             pending,
             contenu: Vec::new(),
             index: None,
-            fuseau: None,
+            fuseau: None, numeros: Default::default(),
         };
         let a = build(&snap(unlocked.clone(), hashes.clone(), tags, browser, Items::default()), &cancel).unwrap();
         assert_eq!(a.navigation_web.len(), 1);

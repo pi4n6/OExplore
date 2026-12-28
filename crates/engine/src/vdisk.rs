@@ -254,6 +254,18 @@ impl TableCache {
     }
 }
 
+/// Un bloc décompressé, gardé dans `cache`. Décodé hors du verrou : plusieurs fils
+/// en décodent alors plusieurs à la fois (deux qui veulent le même au même
+/// instant le décodent tous deux, sans dommage).
+fn decoded(cache: &Mutex<TableCache>, key: u64, load: impl FnOnce() -> io::Result<Vec<u8>>) -> io::Result<Arc<Vec<u8>>> {
+    let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = lock().map.get(&key) {
+        return Ok(v.clone());
+    }
+    let v = load()?;
+    lock().get(key, || Ok(v))
+}
+
 /// Lecture par blocs de taille fixe : `locate` dit où se trouve chaque bloc
 /// dans le fichier hôte (ou qu'il est absent, donc nul).
 fn read_blocks(len: u64, block: u64, offset: u64, buf: &mut [u8], mut fetch: impl FnMut(u64, u64, &mut [u8]) -> io::Result<()>) -> io::Result<usize> {
@@ -621,6 +633,9 @@ impl VmdkSparse {
 }
 
 impl ImageSource for VmdkSparse {
+    fn decode_unit(&self) -> Option<u64> {
+        self.compressed.then_some(self.grain)
+    }
     fn len(&self) -> u64 {
         self.size
     }
@@ -639,7 +654,7 @@ impl ImageSource for VmdkSparse {
                 return Ok(());
             }
             // Grain compressé : LBA (8), taille (4), puis flux zlib.
-            let grain = self.grains.lock().unwrap_or_else(|e| e.into_inner()).get(sector, || {
+            let grain = decoded(&self.grains, sector, || {
                 let head = read_vec(&self.host, sector * 512, 12)?;
                 let clen = le32(&head, 8) as usize;
                 let data = read_vec(&self.host, sector * 512 + 12, clen.min(self.grain as usize * 2 + 4096))?;
@@ -682,6 +697,9 @@ struct Concat {
 }
 
 impl ImageSource for Concat {
+    fn decode_unit(&self) -> Option<u64> {
+        self.parts.iter().filter_map(|p| p.2.decode_unit()).max()
+    }
     fn len(&self) -> u64 {
         self.len
     }
@@ -745,7 +763,8 @@ impl ImageSource for Window {
 const VMDK_DESCRIPTOR_MAX: u64 = 1 << 20;
 
 /// Descripteur texte rangé dans un extent clairsemé (champs `descriptorOffset`
-/// et `descriptorSize` de l'en-tête, en secteurs) : sa géométrie, son contrôleur.
+/// et `descriptorSize` de l'en-tête, en secteurs) : sa géométrie, son
+/// contrôleur, et le disque parent d'un instantané.
 fn embedded_descriptor(host: &HostFile) -> Option<String> {
     let h = read_vec(host, 0, 512).ok()?;
     let (at, len) = (le64(&h, 28), le64(&h, 36));
@@ -753,15 +772,37 @@ fn embedded_descriptor(host: &HostFile) -> Option<String> {
         return None;
     }
     let raw = read_vec(host, at.checked_mul(512)?, (len * 512) as usize).ok()?;
-    let text = String::from_utf8_lossy(raw.split(|&b| b == 0).next().unwrap_or(&[])).into_owned();
-    text.contains("ddb.").then_some(text)
+    Some(String::from_utf8_lossy(raw.split(|&b| b == 0).next().unwrap_or(&[])).into_owned())
+}
+
+/// Refuse un VMDK d'instantané : il ne porte que ce qui a changé depuis son
+/// disque parent. Lu seul, tout le reste passerait pour des zéros. Le
+/// descripteur le dit par le nom du parent, ou par son identifiant
+/// (`parentCID`, `ffffffff` pour un disque sans parent).
+fn refuse_snapshot(descriptor: &str) -> Result<()> {
+    let value = |key: &str| {
+        descriptor.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim().eq_ignore_ascii_case(key)).map(|(_, v)| v.trim().trim_matches('"'))
+    };
+    let named = value("parentFileNameHint").filter(|v| !v.is_empty());
+    let orphan = value("parentCID").is_none_or(|v| v.eq_ignore_ascii_case("ffffffff"));
+    if named.is_none() && orphan {
+        return Ok(());
+    }
+    let parent = named.map(|n| format!(" ({n})")).unwrap_or_default();
+    trm!(bail!(
+        "VMDK de différenciation (instantané) : son contenu dépend d'un disque parent{parent}, à ouvrir à sa place", "differencing VMDK (snapshot): its content depends on a parent disk{parent}, to be opened in its place"
+    ))
 }
 
 fn open_vmdk(host: HostFile, siblings: &dyn Fn(&str) -> Result<Source>) -> Result<Opened> {
     let head = read_vec(&host, 0, 4)?;
     let mut meta = vec![(tr!("Disque virtuel", "Virtual disk").into(), "VMDK (VMware)".to_string())];
     if head == b"KDMV" {
-        let disk = embedded_descriptor(&host).map(|t| crate::geometry::vmdk_disk(&t)).unwrap_or_default();
+        let descriptor = embedded_descriptor(&host);
+        if let Some(t) = &descriptor {
+            refuse_snapshot(t)?;
+        }
+        let disk = descriptor.filter(|t| t.contains("ddb.")).map(|t| crate::geometry::vmdk_disk(&t)).unwrap_or_default();
         let s = VmdkSparse::open(host)?;
         meta.push((tr!("Type de VMDK", "VMDK type").into(), if s.compressed { tr!("clairsemé compressé (streamOptimized)", "compressed sparse (streamOptimized)") } else { tr!("clairsemé monolithique", "monolithic sparse") }.to_string()));
         meta.push((tr!("Taille du disque virtuel", "Virtual disk size").into(), trf!("{} octets", "{} bytes", s.size)));
@@ -772,9 +813,7 @@ fn open_vmdk(host: HostFile, siblings: &dyn Fn(&str) -> Result<Source>) -> Resul
         trm!(bail!("descripteur VMDK démesuré ({} octets)", "oversized VMDK descriptor ({} bytes)", host.len()));
     }
     let text = String::from_utf8_lossy(&read_vec(&host, 0, host.len() as usize)?).into_owned();
-    if text.contains("parentFileNameHint") {
-        trm!(bail!("VMDK de différenciation (instantané) : son contenu dépend d'un disque parent, à ouvrir à sa place", "differencing VMDK (snapshot): its content depends on a parent disk, to be opened in its place"));
-    }
+    refuse_snapshot(&text)?;
     let mut parts: Vec<(u64, u64, Source)> = Vec::new();
     let mut pos = 0u64;
     let mut names: Vec<String> = Vec::new();
@@ -866,6 +905,9 @@ struct Qcow2 {
 const QCOW_OFFSET_MASK: u64 = 0x00FF_FFFF_FFFF_FE00;
 
 impl ImageSource for Qcow2 {
+    fn decode_unit(&self) -> Option<u64> {
+        Some(1 << self.cluster_bits)
+    }
     fn len(&self) -> u64 {
         self.size
     }
@@ -914,7 +956,7 @@ impl ImageSource for Qcow2 {
                 // Grappe compressée : position et longueur des données dans l'entrée.
                 QcowCluster::Compressed(at, clen) => (at, clen),
             };
-            let data = self.clusters.lock().unwrap_or_else(|e| e.into_inner()).get(at, || {
+            let data = decoded(&self.clusters, at, || {
                 let raw = read_vec(&self.host, at, clen as usize)?;
                 let mut out = Vec::with_capacity(cluster as usize);
                 if self.zstd {
@@ -1030,6 +1072,17 @@ fn open_qcow2(host: HostFile) -> Result<Opened> {
         let incompatible = be64(&h, 72);
         if incompatible & 4 != 0 {
             trm!(bail!("QCOW2 avec fichier de données externe : non pris en charge", "QCOW2 with an external data file: not supported"));
+        }
+        // Le format le demande : un trait marqué « incompatible » et inconnu du
+        // lecteur interdit l'ouverture. Sans cela, les tables se liraient de
+        // travers et le disque montrerait un contenu faux, sans un mot.
+        if incompatible & 0x10 != 0 {
+            trm!(bail!("QCOW2 à tables L2 étendues (sous-grappes, option extended_l2 de qemu) : non pris en charge ; à convertir avec « qemu-img convert -O raw »", "QCOW2 with extended L2 tables (subclusters, extended_l2 option of qemu): not supported; to be converted with “qemu-img convert -O raw”"));
+        }
+        // Bits 0 (sale), 1 (corrompu) et 3 (type de compression) : compris.
+        let unknown = incompatible & !0b1111;
+        if unknown != 0 {
+            trm!(bail!("QCOW2 qui demande des fonctions qu'OExplore ne connaît pas (bits {unknown:#x}) : non pris en charge", "QCOW2 requiring features that OExplore does not know (bits {unknown:#x}): not supported"));
         }
         if incompatible & 1 != 0 {
             warnings.push(tr!("QCOW2 marqué « sale » (machine virtuelle arrêtée brutalement) : des métadonnées peuvent être incomplètes.", "QCOW2 marked “dirty” (virtual machine stopped abruptly): some metadata may be incomplete.").to_string());
@@ -1288,7 +1341,7 @@ fn adc_decompress(input: &[u8], max: usize) -> Option<Vec<u8>> {
 impl Dmg {
     /// Contenu décompressé d'un bloc.
     fn chunk(&self, c: &DmgChunk) -> io::Result<Arc<Vec<u8>>> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(c.at, || {
+        decoded(&self.cache, c.at, || {
             let want = c.len as usize;
             let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, trf!("bloc DMG illisible ({what})", "unreadable DMG block ({what})"));
             let raw = read_vec(self.host.as_ref(), c.at, c.stored.min(DMG_CHUNK_MAX * 2) as usize)?;
@@ -1299,8 +1352,7 @@ impl Dmg {
                     let _ = flate2::read::ZlibDecoder::new(&raw[..]).take(want as u64).read_to_end(&mut out);
                 }
                 DMG_BZIP2 => {
-                    let mut dec = bzip2_rs::DecoderReader::new(&raw[..]);
-                    let _ = (&mut dec).take(want as u64).read_to_end(&mut out);
+                    let _ = bzip2::bufread::MultiBzDecoder::new(&raw[..]).take(want as u64).read_to_end(&mut out);
                 }
                 DMG_ADC => out = adc_decompress(&raw, want).ok_or_else(|| bad("ADC"))?,
                 DMG_LZFSE => {
@@ -1335,6 +1387,9 @@ impl Dmg {
 }
 
 impl ImageSource for Dmg {
+    fn decode_unit(&self) -> Option<u64> {
+        self.chunks.iter().filter(|c| !matches!(c.kind, DMG_ZERO | DMG_IGNORE | DMG_COMMENT | DMG_RAW)).map(|c| c.len).max()
+    }
     fn len(&self) -> u64 {
         self.size
     }

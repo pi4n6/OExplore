@@ -9,39 +9,58 @@
 //!    valideur (`formats`) qui relit le fichier comme le ferait un décodeur et
 //!    s'arrête au premier octet incohérent. Aucun octet n'est ajouté, réparé
 //!    ou deviné, et un fichier n'est jamais recollé par-dessus un trou ;
-//!  - **chaque fichier dit ce qu'il vaut** : voir `Reliability`.
+//!  - **chaque fichier dit ce qu'il vaut** : voir `Reliability`. Les formats qui
+//!    n'écrivent nulle part leur longueur (contenu chiffré, flux nus, texte)
+//!    sont récupérés à part, « fin estimée » (`estime`).
 //!
-//! Limites assumées : seuls les fichiers contigus sont retrouvés entiers (un
-//! fichier fragmenté ressort « partiel », ou pas du tout), et seuls les formats
-//! de `supported()` sont cherchés : ceux de la table des signatures qui ont un
-//! valideur (images, sons, vidéos, documents, archives, bases, mais aussi
-//! journaux d'événements, ruches, raccourcis, Prefetch, exécutables, listes de
-//! propriétés, vidages de processus).
+//! Tous les formats de la table des signatures que leur contenu distingue sont
+//! cherchés (`supported`), variantes comprises : un DOCX, un APK ou une base de
+//! WhatsApp ressort sous son propre type. Ceux que seul leur nom ou leur
+//! emplacement fait reconnaître (`unsupported`) ne peuvent pas l'être : le
+//! carving n'a que des octets.
+//!
+//! Limite assumée : seuls les fichiers contigus sont retrouvés entiers (un
+//! fichier fragmenté ressort « partiel », ou pas du tout).
 
+mod archives;
+mod artefacts;
+mod bases;
+mod cles;
+mod disques;
+mod estime;
+mod flux;
 mod formats;
+mod images;
 mod inflate;
 mod medias;
+mod reperes;
 mod systeme;
+mod textes;
+mod zones;
 
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use crate::catalog::{fmt_size, Catalog, DataLoc, ExternalData, Node, Run, Status, Volume, ROOT};
-use crate::sig::{FileType, Sig, TYPES};
-use crate::source::{read_full, ImageSource};
+use crate::catalog::{fmt_size, le16, le32, le64, Catalog, DataLoc, Node, Run, Status, Volume, ROOT};
+use crate::p2p::noms as p2p;
+use crate::sig::{by_name, Category, FileType, TYPES};
+use crate::source::{count_filled, read_full, ImageSource};
 use crate::volume::FsKind;
 use crate::Evidence;
 
 pub const CARVED_DIR: &str = "$Carving";
 
 /// Drapeaux de `Node::flags` propres aux fichiers carvés (bits 9 à 11, à la
-/// suite de ceux de `catalog`). Sans `VERIFIED` ni `PARTIAL` : « probable ».
+/// suite de ceux de `catalog`, et 24). Sans `VERIFIED`, `PARTIAL` ni
+/// `ESTIMATED` : « probable ».
 pub const F_CARVE_VERIFIED: u32 = 1 << 9;
 pub const F_CARVE_PARTIAL: u32 = 1 << 10;
 /// Des secteurs illisibles, lus comme des zéros, se trouvent dans le fichier.
 pub const F_CARVE_UNREADABLE: u32 = 1 << 11;
+/// Le format ne dit pas où il s'arrête : la fin est estimée.
+pub const F_CARVE_ESTIMATED: u32 = 1 << 24;
 
 /// Ce que vaut un fichier carvé, du plus sûr au moins sûr.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -50,12 +69,14 @@ pub enum Reliability {
     Verified,
     /// Complet d'après sa structure, mais le format ne permet aucun contrôle du contenu.
     Consistent,
+    /// Le début est reconnu, mais rien dans ce format ne dit où il s'arrête.
+    Estimated,
     /// Seul le début a été retrouvé ; il s'arrête au dernier élément validé.
     Partial,
 }
 
 impl Reliability {
-    pub const ALL: [Reliability; 3] = [Reliability::Verified, Reliability::Consistent, Reliability::Partial];
+    pub const ALL: [Reliability; 4] = [Reliability::Verified, Reliability::Consistent, Reliability::Estimated, Reliability::Partial];
 
     pub fn is_reliable(self) -> bool {
         self == Reliability::Verified
@@ -65,6 +86,7 @@ impl Reliability {
         match self {
             Reliability::Verified => tr!("fiable", "reliable"),
             Reliability::Consistent => "probable",
+            Reliability::Estimated => tr!("fin estimée", "estimated end"),
             Reliability::Partial => tr!("partiel, non fiable", "partial, unreliable"),
         }
     }
@@ -74,6 +96,7 @@ impl Reliability {
         match self {
             Reliability::Verified => "Fiables",
             Reliability::Consistent => "Probables",
+            Reliability::Estimated => "Fin estimée",
             Reliability::Partial => "Partiels (non fiables)",
         }
     }
@@ -88,6 +111,11 @@ impl Reliability {
                 tr!("Probable, non garanti : la structure est complète et cohérente de l'en-tête à la fin, mais ce format ne contient \
                  aucune somme de contrôle. Si le fichier était fragmenté, des octets étrangers peuvent s'y trouver sans que cela se voie.", "Probable, not guaranteed: the structure is complete and consistent from the header to the end, but this format contains no checksum. If the file was fragmented, foreign bytes may be in it without it being visible.")
             }
+            Reliability::Estimated => {
+                tr!("Fin estimée : le début est bien celui de ce format, mais ce format n'écrit nulle part sa longueur (texte, contenu chiffré, \
+                 flux vidéo nu, format propriétaire). Le fichier va jusqu'au début reconnu d'un autre fichier, à une étendue vide ou à la fin \
+                 de la zone : il peut manquer des octets à la fin, ou s'en trouver d'étrangers.", "Estimated end: the beginning is indeed that of this format, but this format writes its length nowhere (text, encrypted content, bare video stream, proprietary format). The file goes up to the recognized beginning of another file, an empty stretch or the end of the area: bytes may be missing at the end, or foreign ones may be in it.")
+            }
             Reliability::Partial => {
                 tr!("Non fiable comme fichier entier : seul le début a été retrouvé. Il s'arrête au dernier élément validé ; la suite manque, \
                  et rien n'a été ajouté ni réparé. Pour un JPEG, la fin exacte ne peut pas être établie sans décoder l'image : \
@@ -100,7 +128,17 @@ impl Reliability {
         match self {
             Reliability::Verified => F_CARVE_VERIFIED,
             Reliability::Consistent => 0,
+            Reliability::Estimated => F_CARVE_ESTIMATED,
             Reliability::Partial => F_CARVE_PARTIAL,
+        }
+    }
+
+    /// Ajout au nom des fichiers qu'il ne faut pas prendre pour des fichiers entiers.
+    fn suffix(self) -> &'static str {
+        match self {
+            Reliability::Verified | Reliability::Consistent => "",
+            Reliability::Estimated => "_estime",
+            Reliability::Partial => "_partiel",
         }
     }
 }
@@ -112,6 +150,8 @@ pub fn reliability(node: &Node) -> Option<Reliability> {
     }
     Some(if node.flags & F_CARVE_PARTIAL != 0 {
         Reliability::Partial
+    } else if node.flags & F_CARVE_ESTIMATED != 0 {
+        Reliability::Estimated
     } else if node.flags & F_CARVE_VERIFIED != 0 {
         Reliability::Verified
     } else {
@@ -165,6 +205,7 @@ pub struct CarveReport {
     pub whole_volume: bool,
     pub verified: u32,
     pub consistent: u32,
+    pub estimated: u32,
     pub partial: u32,
     /// En-têtes reconnus mais écartés : aucune structure valide derrière.
     pub rejected: u64,
@@ -172,27 +213,42 @@ pub struct CarveReport {
     pub known: u64,
     /// La zone balayée ne contient que des zéros.
     pub blank: bool,
+    /// Balayage arrêté en route : `scanned` dit ce qui l'a été.
+    pub stopped: Option<Stop>,
+}
+
+/// Pourquoi un balayage s'est arrêté avant la fin.
+#[derive(Clone, Debug)]
+pub struct Stop {
+    /// Octets qu'il fallait balayer.
+    pub total: u64,
+    /// L'erreur de lecture ; `None` : arrêté à la demande.
+    pub cause: Option<String>,
 }
 
 impl CarveReport {
     pub fn found(&self) -> u32 {
-        self.verified + self.consistent + self.partial
+        self.verified + self.consistent + self.estimated + self.partial
     }
 
     pub fn summary(&self) -> String {
         let mut s = trf!(
-            "{} balayés ({}) : {} fichier(s) retrouvé(s), dont {} fiable(s), {} probable(s) et {} partiel(s) non fiable(s). \
-             {} en-tête(s) écarté(s) faute de structure valide, {} déjà référencé(s) par le système de fichiers.", "{} scanned ({}): {} file(s) found, of which {} reliable, {} probable and {} partial unreliable. {} header(s) set aside for lack of a valid structure, {} already referenced by the file system.",
+            "{} balayés ({}) : {} fichier(s) retrouvé(s), dont {} fiable(s), {} probable(s), {} dont la fin est estimée et {} partiel(s) non fiable(s). \
+             {} en-tête(s) écarté(s) faute de structure valide, {} déjà référencé(s) par le système de fichiers.", "{} scanned ({}): {} file(s) found, of which {} reliable, {} probable, {} whose end is estimated and {} partial unreliable. {} header(s) set aside for lack of a valid structure, {} already referenced by the file system.",
             fmt_size(self.scanned),
             if self.whole_volume { tr!("volume entier", "whole volume") } else { tr!("espace non alloué", "unallocated space") },
             self.found(),
             self.verified,
             self.consistent,
+            self.estimated,
             self.partial,
             self.rejected,
             self.known
         );
-        if self.blank && self.scanned > 0 {
+        if let Some(stop) = &self.stopped {
+            let why = stop.cause.as_ref().map_or_else(|| tr!("à la demande", "on request").to_string(), |e| format!("({e})"));
+            s.push_str(&trf!(" Balayage ARRÊTÉ {why} après {} sur {} : résultat INCOMPLET, le reste n'a pas été fouillé.", " Scan STOPPED {why} after {} of {}: INCOMPLETE result, the rest was not searched.", fmt_size(self.scanned), fmt_size(stop.total)));
+        } else if self.blank && self.scanned > 0 {
             s.push_str(tr!(" La zone ne contient que des zéros (support vierge, effacé, ou SSD avec TRIM) : il n'y a rien à retrouver.", " The area contains only zeros (blank or erased medium, or SSD with TRIM): there is nothing to find."));
         }
         s
@@ -205,9 +261,42 @@ pub struct Carved {
     pub report: CarveReport,
 }
 
-/// Types que le carving sait valider, donc retrouver.
-pub fn supported() -> Vec<&'static FileType> {
-    TYPES.iter().filter(|t| !t.sigs.is_empty() && formats::carver_for(t).is_some()).collect()
+/// Familles de texte, reconnues au contenu et non à une signature.
+const TEXTES: &[&str] = &["HTML", "JSON", "XML", "SVG", "Script", "Texte", "Message EML", "Message Apple Mail (EMLX)", "Boîte mbox", "Raccourci Internet (.url)"];
+
+/// Types que le carving cherche et sait reconnaître : ceux qui ont un
+/// valideur, et leurs variantes que le contenu distingue.
+pub fn supported() -> &'static [&'static FileType] {
+    static LISTE: OnceLock<Vec<&'static FileType>> = OnceLock::new();
+    LISTE.get_or_init(|| TYPES.iter().filter(|t| cherchable(t)).collect())
+}
+
+fn cherchable(t: &'static FileType) -> bool {
+    if t.base.is_empty() {
+        return TEXTES.contains(&t.name) || formats::carver_for(t).is_some() && (!t.sigs.is_empty() || !t.deep.is_empty() || reperes::sans_signature(t));
+    }
+    (t.check.is_some() || !t.sigs.is_empty()) && t.parent().is_some_and(cherchable)
+}
+
+/// Types qu'OExplore reconnaît mais que le carving ne peut pas chercher : rien
+/// dans leur contenu ne les distingue. Avec le format sous lequel un tel
+/// fichier ressort, s'il en a un.
+pub fn unsupported() -> Vec<(&'static FileType, Option<&'static FileType>)> {
+    TYPES.iter().filter(|t| !cherchable(t)).map(|t| (t, t.parent().or_else(|| sous_un_autre(t)).filter(|p| cherchable(p)))).collect()
+}
+
+/// Format commun d'un type que la table ne lui rattache pas : elle le reconnaît
+/// à son emplacement.
+fn sous_un_autre(t: &FileType) -> Option<&'static FileType> {
+    by_name(match t.name {
+        "Historique Safari (plist)" | "Favoris Safari" | "Téléchargements Safari" | "Session Safari (plist)" => "Liste de propriétés binaire (bplist)",
+        "Base DuckDuckGo (macOS)" => "SQLite",
+        "WebCache IE / Edge (ESE)" | "Favoris Edge ancien (spartan.edb)" => "Base ESE",
+        "Cookie Internet Explorer" => "Texte",
+        "Onglets Internet Explorer (Recovery)" => "Office 97-2003 (OLE)",
+        "Classe Java / Mach-O universel" => "Classe Java",
+        _ => return None,
+    })
 }
 
 /// Vrai si l'espace libre du volume est connu.
@@ -244,34 +333,129 @@ pub(crate) struct Reader<'a> {
     limit: u64,
     buf: Vec<u8>,
     buf_off: u64,
-    cancel: &'a AtomicBool,
+    arret: Arret<'a>,
     cancelled: bool,
     error: Option<io::Error>,
+    /// Fenêtres lues où se trouvent des octets de remplacement : début, longueur.
+    remplis: Vec<(u64, u64)>,
+    /// Position la plus lointaine demandée, et demandes faites depuis sans la dépasser.
+    loin: u64,
+    sur_place: u32,
 }
+
+/// Ce qui arrête une lecture en route : l'utilisateur, ou le balayage lui-même
+/// quand un examen fait d'avance ne servira pas (voir `zones`).
+#[derive(Clone, Copy)]
+struct Arret<'a> {
+    cancel: &'a AtomicBool,
+    abandon: Option<&'a AtomicBool>,
+}
+
+impl Arret<'_> {
+    fn leve(self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || self.abandon.is_some_and(|a| a.load(Ordering::Relaxed))
+    }
+}
+
+/// Lectures en deçà du point le plus lointain avant de renoncer : largement plus
+/// que n'en demandent les tables d'un disque virtuel de plusieurs téraoctets.
+/// Garde-fou contre une structure abîmée qui se désignerait elle-même.
+const SUR_PLACE_MAX: u32 = 1 << 28;
 
 const WINDOW: usize = 256 << 10;
 
 impl<'a> Reader<'a> {
-    fn new(src: &'a dyn ImageSource, base: u64, limit: u64, cancel: &'a AtomicBool) -> Reader<'a> {
-        Reader { src, base, limit, buf: Vec::new(), buf_off: 0, cancel, cancelled: false, error: None }
+    fn new(src: &'a dyn ImageSource, base: u64, limit: u64, arret: Arret<'a>) -> Reader<'a> {
+        Reader { src, base, limit, buf: Vec::new(), buf_off: 0, arret, cancelled: false, error: None, remplis: Vec::new(), loin: 0, sur_place: 0 }
+    }
+
+    /// Compte les lectures qui n'avancent pas ; faux quand il y en a trop.
+    fn avance(&mut self, off: u64) -> bool {
+        if off > self.loin {
+            (self.loin, self.sur_place) = (off, 0);
+        } else {
+            self.sur_place = self.sur_place.saturating_add(1);
+        }
+        self.sur_place < SUR_PLACE_MAX
     }
 
     pub fn limit(&self) -> u64 {
         self.limit
     }
 
+    /// `f` sur ce qui commence à `off` : un format rangé derrière un en-tête.
+    fn within<T>(&mut self, off: u64, f: impl FnOnce(&mut Reader) -> Option<T>) -> Option<T> {
+        let rest = self.limit.checked_sub(off).filter(|&n| n > 0)?;
+        let mut inner = Reader::new(self.src, self.base + off, rest, self.arret);
+        let out = f(&mut inner);
+        self.remplis.extend(inner.remplis.iter().map(|&(a, n)| (off + a, n)));
+        self.cancelled |= inner.cancelled;
+        self.error = self.error.take().or(inner.error);
+        out
+    }
+
+    /// Vrai si `bytes` se trouve à `off`.
+    fn is(&mut self, off: u64, bytes: &[u8]) -> bool {
+        self.get(off, bytes.len()) == Some(bytes)
+    }
+    fn le16(&mut self, off: u64) -> Option<u16> {
+        self.get(off, 2).map(|b| le16(b, 0))
+    }
+    fn le32(&mut self, off: u64) -> Option<u32> {
+        self.get(off, 4).map(|b| le32(b, 0))
+    }
+    fn le64(&mut self, off: u64) -> Option<u64> {
+        self.get(off, 8).map(|b| le64(b, 0))
+    }
+    fn be16(&mut self, off: u64) -> Option<u16> {
+        self.le16(off).map(u16::swap_bytes)
+    }
+    fn be32(&mut self, off: u64) -> Option<u32> {
+        self.le32(off).map(u32::swap_bytes)
+    }
+    fn be64(&mut self, off: u64) -> Option<u64> {
+        self.le64(off).map(u64::swap_bytes)
+    }
+
+    /// Longueur de la chaîne qui commence à `off`, avant son octet nul.
+    fn cstr(&mut self, off: u64, max: usize) -> Option<u64> {
+        let n = max.min(usize::try_from(self.limit.checked_sub(off)?).unwrap_or(max));
+        self.get(off, n)?.iter().position(|&b| b == 0).map(|i| i as u64)
+    }
+
+    /// `n` octets d'un seul tenant, au-delà de la fenêtre s'il le faut.
+    fn vec(&mut self, off: u64, n: u64) -> Option<Vec<u8>> {
+        if n > 64 << 20 || off.checked_add(n)? > self.limit {
+            return None;
+        }
+        let mut out = Vec::with_capacity(n as usize);
+        while (out.len() as u64) < n {
+            let left = n as usize - out.len();
+            let c = self.chunk(off + out.len() as u64, 1);
+            if c.is_empty() {
+                return None;
+            }
+            out.extend_from_slice(&c[..c.len().min(left)]);
+        }
+        Some(out)
+    }
+
     fn load(&mut self, off: u64) -> bool {
         if self.cancelled || self.error.is_some() || off >= self.limit {
             return false;
         }
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.arret.leve() {
             self.cancelled = true;
             return false;
         }
         let want = (self.limit - off).min(WINDOW as u64) as usize;
         self.buf.resize(want, 0);
-        match read_full(self.src, self.base + off, &mut self.buf) {
+        let (lu, remplis) = count_filled(|| read_full(self.src, self.base + off, &mut self.buf));
+        match lu {
             Ok(n) => {
+                if remplis > 0 && self.remplis.last() != Some(&(off, n as u64)) {
+                    self.remplis.push((off, n as u64));
+                }
                 self.buf.truncate(n);
                 self.buf_off = off;
                 n > 0
@@ -289,6 +473,9 @@ impl<'a> Reader<'a> {
     }
 
     pub fn byte(&mut self, off: u64) -> Option<u8> {
+        if !self.avance(off) {
+            return None;
+        }
         if let Some(&b) = self.index(off).and_then(|i| self.buf.get(i)) {
             return Some(b);
         }
@@ -301,7 +488,7 @@ impl<'a> Reader<'a> {
     /// Exactement `n` octets à `off` ; `None` s'ils dépassent la limite.
     pub fn get(&mut self, off: u64, n: usize) -> Option<&[u8]> {
         let end = off.checked_add(n as u64)?;
-        if end > self.limit || n > WINDOW {
+        if end > self.limit || n > WINDOW || !self.avance(off) {
             return None;
         }
         let inside = off >= self.buf_off && end <= self.buf_off + self.buf.len() as u64;
@@ -315,6 +502,9 @@ impl<'a> Reader<'a> {
     /// Les octets disponibles d'un seul tenant à partir de `off`, au moins
     /// `min` si la limite le permet. Vide à la limite.
     pub fn chunk(&mut self, off: u64, min: usize) -> &[u8] {
+        if !self.avance(off) {
+            return &[];
+        }
         let have = self.index(off).map_or(0, |i| self.buf.len().saturating_sub(i));
         if have < min.max(1) && !self.load(off) {
             return &[];
@@ -326,22 +516,21 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn sig_matches(head: &[u8], sig: Sig) -> bool {
-    !sig.is_empty() && sig.iter().all(|(off, bytes)| head.get(*off..).is_some_and(|h| h.starts_with(bytes)))
+/// Le contenu d'un fichier retrouvé, pour en préciser le type.
+struct Tranche<'a> {
+    src: &'a dyn ImageSource,
+    base: u64,
+    len: u64,
 }
 
-/// Le type dont une signature correspond à `head`, la plus longue l'emportant.
-fn best_match<'c>(carvers: &'c [(&'static FileType, formats::Carver)], head: &[u8]) -> Option<&'c (&'static FileType, formats::Carver)> {
-    let mut best: Option<(&(&'static FileType, formats::Carver), usize)> = None;
-    for c in carvers {
-        let len = c.0.sigs.iter().filter(|s| sig_matches(head, s)).map(|s| s.iter().map(|(_, b)| b.len()).sum::<usize>()).max();
-        if let Some(len) = len {
-            if best.is_none_or(|(_, l)| len > l) {
-                best = Some((c, len));
-            }
-        }
+impl ImageSource for Tranche<'_> {
+    fn len(&self) -> u64 {
+        self.len
     }
-    best.map(|(c, _)| c)
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let n = (buf.len() as u64).min(self.len.saturating_sub(offset)) as usize;
+        if n == 0 { Ok(0) } else { self.src.read_at(self.base + offset, &mut buf[..n]) }
+    }
 }
 
 /// Début et longueur du premier extent des fichiers déjà catalogués : un
@@ -363,143 +552,140 @@ fn known_extents(vol: &Volume, with_allocated: bool) -> HashMap<u64, u64> {
     known
 }
 
-const CHUNK: usize = 4 << 20;
-const HEAD: usize = 64;
 /// Taille maximale d'un type qui n'en déclare pas dans `sig::TYPES`.
 const DEFAULT_MAX: u64 = 4 << 30;
 
+/// Taille au-delà de laquelle un fichier de ce type n'est plus crédible.
+fn max_len(t: &FileType) -> u64 {
+    match t.category {
+        _ if t.max_size > 0 => t.max_size,
+        // Un disque, un volume, une image de mémoire ont la taille du support.
+        Category::Disk => u64::MAX,
+        Category::Crypto if volume(t) => u64::MAX,
+        Category::Mail | Category::Database | Category::Archive | Category::Video => 256 << 30,
+        _ => DEFAULT_MAX,
+    }
+}
+
+/// Ce type contient-il un support entier, dont les fichiers sont à chercher aussi ?
+fn volume(t: &FileType) -> bool {
+    t.category == Category::Disk || matches!(t.name, "Volume LUKS" | "Volume BitLocker" | "Image disque Apple chiffrée")
+}
+
+/// Un fichier retrouvé, avant d'en faire un nœud.
+struct Trouve {
+    start: u64,
+    found: formats::Found,
+    ftype: &'static FileType,
+}
+
 /// Balaye le volume et retourne les fichiers retrouvés, sans rien modifier :
-/// ni la source, ni le catalogue (voir `graft` et `with_carved`).
+/// ni la source, ni le catalogue (voir `graft` et `with_carved`). Arrêté en
+/// route, il rend ce qu'il a déjà retrouvé, et `CarveReport::stopped` le dit.
 pub fn run(vol: &Volume, opts: &CarveOptions, cancel: &AtomicBool, progress: &dyn Fn(u64, u64)) -> Result<Carved, CarveError> {
     if matches!(vol.fs, FsKind::Logical | FsKind::Aff4Logical) {
         return Err(CarveError::Logical);
     }
-    if vol.encryption.as_ref().is_some_and(|e| e.certain) {
+    // Un volume déverrouillé dont la source rend le contenu déchiffré se balaie comme un autre.
+    if vol.encryption.as_ref().is_some_and(|e| e.certain && !e.clear_source) {
         return Err(CarveError::Encrypted);
     }
-    let carvers: Vec<(&'static FileType, formats::Carver)> = supported()
-        .into_iter()
-        .filter(|t| opts.types.is_empty() || opts.types.iter().any(|o| std::ptr::eq(*o, *t)))
-        .filter_map(|t| Some((t, formats::carver_for(t)?)))
-        .collect();
-    // Tri rapide sur le premier octet de signature, en position 0 ou 4.
-    let (mut at0, mut at4, mut elsewhere) = ([false; 256], [false; 256], false);
-    for (t, _) in &carvers {
-        for sig in t.sigs {
-            match sig.first() {
-                Some((0, b)) if !b.is_empty() => at0[b[0] as usize] = true,
-                Some((4, b)) if !b.is_empty() => at4[b[0] as usize] = true,
-                _ => elsewhere = true,
-            }
-        }
+    // Arrêté avant d'avoir commencé : aucun résultat, même vide, à donner.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CarveError::Cancelled);
     }
-    let align = opts.align.max(1) as u64;
-    let src = vol.source.as_ref();
     let whole = opts.include_allocated || !has_allocation_map(vol);
     let ranges = scan_ranges(vol, opts);
     let total: u64 = ranges.iter().map(|r| r.len).sum();
-    let known = known_extents(vol, whole);
-    let mut report = CarveReport { scanned: total, whole_volume: whole, blank: true, ..Default::default() };
-    let mut nodes = Vec::new();
-    let mut buf = vec![0u8; CHUNK];
-    let mut done = 0u64;
+    let b = zones::Balayage::new(vol.source.as_ref(), cancel, &opts.types, opts.align.max(1) as u64, &ranges, known_extents(vol, whole));
+    let mut suivi = zones::Suivi { report: CarveReport { scanned: total, whole_volume: whole, blank: true, ..Default::default() }, ..Default::default() };
 
-    for range in &ranges {
-        let end = range.offset + range.len;
-        let mut pos = range.offset.next_multiple_of(align);
-        let (mut buf_pos, mut buf_len) = (0u64, 0usize);
-        while pos < end {
-            let need = (end - pos).min(HEAD as u64);
-            if pos < buf_pos || pos + need > buf_pos + buf_len as u64 {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(CarveError::Cancelled);
-                }
-                let want = (end - pos).min(CHUNK as u64) as usize;
-                let n = read_full(src, pos, &mut buf[..want]).map_err(CarveError::Io)?;
-                if n == 0 {
-                    break;
-                }
-                (buf_pos, buf_len) = (pos, n);
-                report.blank &= buf[..n].iter().all(|&b| b == 0);
-                progress(done + (pos - range.offset), total);
-            }
-            let i = (pos - buf_pos) as usize;
-            let head = &buf[i..(i + HEAD).min(buf_len)];
-            let maybe = elsewhere || head.first().is_some_and(|&b| at0[b as usize]) || head.get(4).is_some_and(|&b| at4[b as usize]);
-            // Plusieurs types peuvent convenir (un CR3 est aussi un MP4, un CR2 un TIFF) :
-            // le plus précis, celui dont la signature est la plus longue ; à égalité, le premier de la table.
-            let hit = if maybe { best_match(&carvers, head) } else { None };
-            let Some(&(ftype, carver)) = hit else {
-                pos += align;
-                continue;
-            };
-            if let Some(&len) = known.get(&pos) {
-                // Déjà dans le catalogue (fichier effacé dont l'entrée subsiste) :
-                // on passe par-dessus plutôt que d'en faire un doublon.
-                report.known += 1;
-                pos = (pos + len).next_multiple_of(align).max(pos + align);
-                continue;
-            }
-            let max = if ftype.max_size > 0 { ftype.max_size } else { DEFAULT_MAX };
-            let errors_before = src.read_errors();
-            let mut reader = Reader::new(src, pos, (end - pos).min(max), cancel);
-            let found = carver(&mut reader);
-            if reader.cancelled {
-                return Err(CarveError::Cancelled);
-            }
-            if let Some(e) = reader.error.take() {
-                return Err(CarveError::Io(e));
-            }
-            let Some(f) = found.filter(|f| f.len > 0 && f.len <= end - pos) else {
-                report.rejected += 1;
-                pos += align;
-                continue;
-            };
-            let mut flags = f.level.flags();
-            if src.read_errors() != errors_before && f.level != Reliability::Verified {
-                flags |= F_CARVE_UNREADABLE;
-            }
-            match f.level {
-                Reliability::Verified => report.verified += 1,
-                Reliability::Consistent => report.consistent += 1,
-                Reliability::Partial => report.partial += 1,
-            }
-            let ext = f.ext.or(ftype.exts.first().copied()).unwrap_or("bin");
-            let suffix = if f.level == Reliability::Partial { "_partiel" } else { "" };
-            // Nommé d'après sa position dans le volume : reproductible d'une analyse à l'autre.
-            let mut node = Node::dir(ROOT, format!("f{pos:012X}{suffix}.{ext}"), Status::Carved);
-            node.is_dir = false;
-            node.size = f.len;
-            node.flags = flags;
-            node.data = DataLoc::Runs(Arc::from(vec![Run { offset: pos, len: f.len, sparse: false }]));
-            nodes.push(node);
-            pos = (pos + f.len).next_multiple_of(align);
+    // Arrêté en route (à la demande, ou par une erreur de lecture) : ce qui est
+    // déjà retrouvé est rendu, et le bilan dit jusqu'où le balayage est allé.
+    let mut balayes = 0u64;
+    let fin = b.balayer(crate::limits::threads(), &mut suivi, &mut |done| {
+        balayes = done;
+        progress(done, total);
+    });
+    let zones::Suivi { mut report, mut nodes, .. } = suivi;
+    match fin {
+        Ok(()) => progress(total, total),
+        Err(e) => {
+            report.scanned = balayes;
+            report.stopped = Some(Stop { total, cause: if matches!(e, CarveError::Cancelled) { None } else { Some(e.to_string()) } });
         }
-        done += range.len;
     }
-    progress(total, total);
+    // Ceux que leur pied a fait retrouver commencent avant les précédents.
+    nodes.sort_by_key(debut);
     Ok(Carved { nodes, report })
+}
+
+fn debut(n: &Node) -> u64 {
+    match &n.data {
+        DataLoc::Runs(r) => r.first().map_or(0, |r| r.offset),
+        _ => 0,
+    }
+}
+
+/// Le nœud d'un fichier retrouvé, nommé d'après sa position dans le volume :
+/// reproductible d'une analyse à l'autre.
+fn noeud(t: &Trouve, flags: u32) -> Node {
+    let level = t.found.level;
+    let fin = match NOMS_PROPRES.iter().find(|(nom, _)| *nom == t.ftype.name) {
+        Some((_, nom)) => nom.to_string(),
+        None => format!(".{}", extension(t)),
+    };
+    let mut node = Node::dir(ROOT, format!("f{:012X}{}{fin}", t.start, level.suffix()), Status::Carved);
+    node.is_dir = false;
+    node.size = t.found.len;
+    node.flags = flags | level.flags();
+    node.data = DataLoc::Runs(Arc::from(vec![Run { offset: t.start, len: t.found.len, sparse: false }]));
+    node
+}
+
+/// Formats sans signature, dont le type ne se relit pas dans l'en-tête : le
+/// fichier retrouvé porte, après sa position, le nom que ces fichiers ont
+/// d'ordinaire, et c'est lui qui le rappelle (voir `sans_signature`).
+const NOMS_PROPRES: &[(&str, &str)] = &[
+    ("Journal de connexions (utmp, wtmp, btmp)", "_wtmp"),
+    ("Corbeille Windows XP (INFO2)", "_INFO2"),
+    ("Journal des modifications ($UsnJrnl)", "_UsnJrnl"),
+    (p2p::KAD_NOEUDS, "_nodes.dat"),
+    (p2p::PREFERENCES, "_preferences.dat"),
+    (p2p::LIMEWIRE, "_downloads.dat"),
+    (p2p::DELUGE_ETAT, "_torrents.state"),
+];
+
+/// Type d'un fichier carvé que son contenu seul ne redonnerait pas.
+pub(crate) fn sans_signature(node: &Node) -> Option<&'static FileType> {
+    if node.status != Status::Carved || node.is_dir {
+        return None;
+    }
+    NOMS_PROPRES.iter().find(|(_, fin)| node.name.ends_with(fin)).and_then(|(nom, _)| by_name(nom))
+}
+
+/// Extension d'un fichier retrouvé : celle que sa structure désigne, celle de
+/// sa variante, sinon celle de son format.
+fn extension(t: &Trouve) -> &'static str {
+    let own = |t: &'static FileType| t.exts.first().copied();
+    if t.ftype.name.starts_with("Volume ") && !t.ftype.exts.contains(&"luks") {
+        return "img";
+    }
+    t.found
+        .ext
+        .filter(|_| t.ftype.base.is_empty() || t.ftype.exts.is_empty() || t.found.ext.is_some_and(|e| t.ftype.exts.contains(&e)))
+        .or_else(|| own(t.ftype))
+        .or_else(|| t.ftype.parent().and_then(own))
+        .unwrap_or(match t.ftype.category {
+            Category::Disk => "img",
+            Category::Text => "txt",
+            _ => "bin",
+        })
 }
 
 /// Dossier `$Carving` d'un volume, s'il existe.
 pub fn carved_dir(vol: &Volume) -> Option<u32> {
     vol.catalog.nodes.iter().position(|n| n.parent == ROOT && n.is_dir && n.status == Status::Virtual && n.name == CARVED_DIR).map(|i| i as u32)
-}
-
-/// Lecture déléguée au volume d'origine (fichiers compressés ou chiffrés
-/// d'APFS et de HFS+, mode logique) : son lecteur n'est pas clonable.
-struct Delegate(Arc<Volume>);
-
-impl ExternalData for Delegate {
-    fn read_at(&self, key: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        match &self.0.external {
-            Some(ext) => ext.read_at(key, offset, buf),
-            None => Ok(0),
-        }
-    }
-    fn missing(&self, key: &str, offset: u64, len: u64) -> u64 {
-        self.0.external.as_ref().map_or(len, |ext| ext.missing(key, offset, len))
-    }
 }
 
 /// Copie du volume où les fichiers carvés sont rangés sous `$Carving`, dans un
@@ -508,12 +694,20 @@ impl ExternalData for Delegate {
 pub fn graft(vol: &Arc<Volume>, nodes: Vec<Node>) -> Volume {
     let mut catalog = Catalog { nodes: vol.catalog.nodes.clone(), children: Vec::new() };
     let root = catalog.virtual_dir(CARVED_DIR);
+    // Dossiers déjà là (un carving précédent) ou créés au besoin, cherchés une
+    // seule fois : il peut y avoir des dizaines de milliers de fichiers.
+    let mut dirs: HashMap<&'static str, u32> = HashMap::new();
     for mut node in nodes {
         node.status = Status::Carved;
         let folder = reliability(&node).map_or("", Reliability::folder);
-        let dir = match catalog.nodes.iter().position(|n| n.parent == root && n.is_dir && n.name == folder) {
-            Some(i) => i as u32,
-            None => catalog.add(Node::dir(root, folder, Status::Virtual)),
+        let dir = match dirs.get(folder) {
+            Some(&d) => d,
+            None => {
+                let there = catalog.nodes.iter().position(|n| n.parent == root && n.is_dir && n.name == folder);
+                let d = there.map_or_else(|| catalog.add(Node::dir(root, folder, Status::Virtual)), |i| i as u32);
+                dirs.insert(folder, d);
+                d
+            }
         };
         node.parent = dir;
         catalog.add(node);
@@ -532,7 +726,7 @@ pub fn graft(vol: &Arc<Volume>, nodes: Vec<Node>) -> Volume {
         catalog,
         free_runs: vol.free_runs.clone(),
         notes: vol.notes.clone(),
-        external: vol.external.as_ref().map(|_| Box::new(Delegate(vol.clone())) as Box<dyn ExternalData>),
+        external: vol.external.clone(),
         encryption: vol.encryption.clone(),
         container: vol.container.clone(),
         unlock: vol.unlock.clone(),

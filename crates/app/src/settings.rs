@@ -100,6 +100,10 @@ pub struct Settings {
     /// seuil, critères, limite de taille. Absente des réglages d'avant le
     /// 16 décembre 2026 : réglages par défaut.
     pub icones: IconSettings,
+    /// Récupération par carving (onglet « Carving ») : types recherchés,
+    /// alignement, espace balayé. Absente des réglages d'avant le 26 décembre
+    /// 2026 : réglages par défaut.
+    pub carving: crate::carving::CarveSettings,
 }
 
 /// Version du texte de l'avertissement de responsabilité, montré au premier
@@ -149,6 +153,7 @@ impl Default for Settings {
             langue: crate::langue::Langue::default(),
             avertissement: 0,
             icones: IconSettings::default(),
+            carving: crate::carving::CarveSettings::default(),
         }
     }
 }
@@ -171,7 +176,8 @@ impl Settings {
         self.index_max_document_mib = self.index_max_document_mib.clamp(1, 4096);
         self.index_max_binaire_mib = self.index_max_binaire_mib.clamp(1, 65536);
         self.index_min_chaine = self.index_min_chaine.clamp(3, 64);
-        self.icones = self.icones.repaired();
+        self.icones = self.icones.repaired().migrer();
+        self.carving = self.carving.repaired();
         // Chemin relatif ou vide (fichier retouché) : il dépendrait du dossier courant.
         if matches!(&self.temporaires, crate::prive::Emplacement::Dossier(d) if !d.is_absolute()) {
             self.temporaires = crate::prive::Emplacement::default();
@@ -365,6 +371,7 @@ enum Tab {
     Horodatage,
     Videos,
     Icones,
+    Carving,
     ObjetsEnfants,
     Ressources,
     Temporaires,
@@ -373,7 +380,7 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 10] = [Tab::Outils, Tab::Chargement, Tab::Horodatage, Tab::Videos, Tab::Icones, Tab::ObjetsEnfants, Tab::Ressources, Tab::Temporaires, Tab::Automatiques, Tab::Export];
+    const ALL: [Tab; 11] = [Tab::Outils, Tab::Chargement, Tab::Horodatage, Tab::Videos, Tab::Icones, Tab::Carving, Tab::ObjetsEnfants, Tab::Ressources, Tab::Temporaires, Tab::Automatiques, Tab::Export];
 
     fn label(self) -> &'static str {
         match self {
@@ -382,6 +389,7 @@ impl Tab {
             Tab::Horodatage => tr!("Horodatage", "Timestamps"),
             Tab::Videos => tr!("Vidéos", "Videos"),
             Tab::Icones => tr!("Icônes et logos", "Icons and logos"),
+            Tab::Carving => "Carving",
             Tab::ObjetsEnfants => tr!("Analyse des objets enfants", "Child object analysis"),
             Tab::Ressources => tr!("Ressources", "Resources"),
             Tab::Temporaires => tr!("Fichiers temporaires", "Temporary files"),
@@ -471,6 +479,12 @@ impl SettingsWindow {
     pub fn open_icones(&mut self) {
         self.open = true;
         self.tab = Tab::Icones;
+    }
+
+    /// Ouvre la fenêtre sur l'onglet Carving.
+    pub fn open_carving(&mut self) {
+        self.open = true;
+        self.tab = Tab::Carving;
     }
 
     /// Onglet « Icônes et logos » : réglages de la détection, repris d'OView,
@@ -721,6 +735,7 @@ impl SettingsWindow {
             }
                 }
                 Tab::Icones => self.icones_tab(ui, &mut settings.icones, &icones),
+                Tab::Carving => crate::carving::settings_tab(ui, &mut settings.carving),
                 Tab::ObjetsEnfants => children_tab(ui, settings),
                 Tab::Ressources => resources_tab(ui, settings),
                 Tab::Temporaires => self.temporaires_tab(ui, settings, pal),
@@ -1221,9 +1236,9 @@ fn resources_tab(ui: &mut egui::Ui, settings: &mut Settings) {
         trf!(
             "Le poste a {cores} cœur(s) ; automatique : un fil de moins, pour que l'interface garde un cœur, et {} au plus. Les fils des \
              traitements passent après l'interface : elle reste fluide pendant un traitement, même avec un fil par cœur. Plusieurs fils servent à l'identification des types, à la \
-             détection du chiffrement, aux empreintes des fichiers, à la recherche dans le contenu, aux éléments de navigation web et à la \
-             décompression des images AFF4 ; la détection des icônes en emploie 3 au plus (une photo décodée pèse lourd). Un seul fil : \
-             conseillé pour un disque mécanique lu en direct, que des lectures en parallèle ralentissent. S'applique aux traitements lancés ensuite.", "This computer has {cores} core(s); automatic: one thread fewer, so that the interface keeps a core, and {} at most. The tasks' threads give way to the interface: it stays smooth during a task, even with one thread per core. Several threads serve for type identification, encryption detection, file hashes, content search, web browsing artifacts and the decompression of AFF4 images; icon detection uses 3 at most (a decoded photo weighs heavily). A single thread: advised for a mechanical disk read directly, which parallel reads slow down. Applies to the tasks started afterwards.",
+             détection du chiffrement, aux empreintes des fichiers et de l'image, au carving, à l'extraction des objets enfants, à la recherche dans le \
+             contenu, aux éléments de navigation web et à la décompression des images (E01, AFF4…) ; la détection des icônes en emploie 3 au plus (une photo décodée pèse lourd). Un seul fil : \
+             conseillé pour un disque mécanique lu en direct, que des lectures en parallèle ralentissent. S'applique aux traitements lancés ensuite.", "This computer has {cores} core(s); automatic: one thread fewer, so that the interface keeps a core, and {} at most. The tasks' threads give way to the interface: it stays smooth during a task, even with one thread per core. Several threads serve for type identification, encryption detection, file and image hashes, carving, child object extraction, content search, web browsing artifacts and the decompression of images (E01, AFF4…); icon detection uses 3 at most (a decoded photo weighs heavily). A single thread: advised for a mechanical disk read directly, which parallel reads slow down. Applies to the tasks started afterwards.",
             limits::AUTO_MAX_THREADS
         ),
         weak,
@@ -1394,6 +1409,14 @@ mod tests {
             assert!(vus.iter().any(|x| x == attendu), "{attendu} : {vus:?}");
         }
         assert!(vus.iter().any(|x| x.starts_with("7 images mesurée(s) jusqu'ici")), "{vus:?}");
+        // L'onglet Carving : les options de la récupération par carving, ouvertes depuis son menu.
+        w.open = false;
+        w.open_carving();
+        let t = textes(&mut w, &mut s);
+        for attendu in ["Types recherchés", "Alignement des en-têtes", "512 octets", "4096 octets", "Balayer aussi l'espace alloué (fichiers imbriqués dans d'autres)"] {
+            assert!(t.iter().any(|x| x == attendu), "{attendu} : {t:?}");
+        }
+        assert!(s.carving == Default::default() && !t.iter().any(|x| x.starts_with("Aucun type coché")), "{t:?}");
         // Gardés d'un lancement à l'autre, comme les autres réglages.
         assert!(vus.iter().any(|x| x == "Gardés d'un lancement à l'autre.") && !vus.iter().any(|x| x.contains("pour la session")), "{vus:?}");
     }
@@ -1404,7 +1427,7 @@ mod tests {
     #[test]
     fn reglages_des_icones_gardes_et_bornes() {
         let mut s = Settings::default();
-        s.icones.mode = IconMode::Refined;
+        s.icones.mode = IconMode::Threshold;
         s.icones.threshold = 0.6;
         s.icones.criteria.palette = true;
         s.icones.refined_max_side = 2048;
@@ -1412,6 +1435,10 @@ mod tests {
         assert_eq!(relu.repaired().icones, s.icones);
         let ancien: Settings = serde_json::from_str(r#"{"hash_on_open":false}"#).unwrap();
         assert_eq!(ancien.repaired().icones, IconSettings::default());
+        // Les réglages par défaut d'avant le 26 décembre 2026, tels qu'écrits : ceux d'aujourd'hui.
+        let ecrit = r#"{"icones":{"mode":"Threshold","threshold":0.45,"criteria":{"alpha":true,"transparency":true,"frame":false,"margin":false,"palette":false,"flatness":false},"max_side":800,"refined_max_side":800,"refined_unlimited":false}}"#;
+        let ecrit: Settings = serde_json::from_str(ecrit).unwrap();
+        assert!(ecrit.repaired() == Settings::default());
         let retouche: Settings = serde_json::from_str(r#"{"icones":{"threshold":7.0,"max_side":4000000000,"refined_max_side":1}}"#).unwrap();
         let r = retouche.repaired().icones;
         assert_eq!((r.threshold, r.max_side, r.refined_max_side), (0.85, icon_detect::DEFAULT_MAX_SIDE, *icon_detect::MAX_SIDE_RANGE.start()));

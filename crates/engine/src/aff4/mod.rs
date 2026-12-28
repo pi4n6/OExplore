@@ -449,22 +449,15 @@ impl Container {
         }
         out
     }
-
-    /// Volume qui déclare porter l'objet (`aff4:stored`), s'il est chargé.
-    pub fn stored_in(&self, urn: &str) -> Option<&Arc<Volume>> {
-        let v = get_iri(&self.graph, urn, &["stored"])?;
-        self.volumes.iter().find(|x| x.urn == v)
-    }
-
-    pub fn files(&self) -> Vec<PathBuf> {
-        self.volumes.iter().map(|v| v.path.clone()).collect()
-    }
 }
 
 /// Flux AFF4 vu comme une source du moteur.
 pub struct Aff4Source(pub StreamRef);
 
 impl ImageSource for Aff4Source {
+    fn decode_unit(&self) -> Option<u64> {
+        self.0.decode_unit()
+    }
     fn len(&self) -> u64 {
         self.0.len()
     }
@@ -1019,6 +1012,7 @@ impl Unlock for Aff4Unlock {
                 FsScan { catalog: cat, label: String::new(), cluster_size: 0, free_runs: Vec::new(), notes: vec![tr!("Aucun système de fichiers reconnu dans l'image déchiffrée : elle reste consultable en hexadécimal.", "No file system recognized in the decrypted image: it remains viewable in hexadecimal.").into()], external: None, encryption: None }
             };
             scan.notes.insert(0, trf!("Image {image} du conteneur déchiffré.", "Image {image} of the decrypted container."));
+            enc.clear_source = true;
             scan.encryption = Some(enc);
             *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(verify::Aff4Verifier::new(inner.clone(), Some((image, stream_urn)), logical)));
             return Ok(Unlocked { scan, source: Some(disk), fs: Some(fs) });
@@ -1026,7 +1020,7 @@ impl Unlock for Aff4Unlock {
         let (catalog, external, notes, label) = logical::catalog(&inner, &logical);
         *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(verify::Aff4Verifier::new(inner.clone(), None, logical)));
         Ok(Unlocked {
-            scan: FsScan { catalog, label, cluster_size: 0, free_runs: Vec::new(), notes, external: Some(Box::new(external)), encryption: Some(enc) },
+            scan: FsScan { catalog, label, cluster_size: 0, free_runs: Vec::new(), notes, external: Some(Arc::new(external)), encryption: Some(enc) },
             source: None,
             fs: Some(FsKind::Aff4Logical),
         })

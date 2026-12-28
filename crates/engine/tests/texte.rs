@@ -9,8 +9,20 @@ use std::sync::{Arc, Mutex};
 
 use oexplore_engine::catalog::Volume;
 use oexplore_engine::index::{requete, Ecrivain, Index, Prepare};
-use oexplore_engine::texte::{self, Aucun, Etat, Issue, Options};
+use oexplore_engine::texte::{self, Etat, Issue, Options};
 use oexplore_engine::{open_logical, sig};
+
+/// Aucun extracteur externe.
+struct Aucun;
+
+impl texte::Externe for Aucun {
+    fn prend(&self, _: &Arc<Volume>, _: u32, _: &sig::Ident) -> Option<Result<texte::Lecture, String>> {
+        None
+    }
+    fn extraire(&self, _: &Arc<Volume>, _: u32, _: &sig::Ident, _: Option<&[u8]>, _: &AtomicBool, _: &mut dyn FnMut(String, String)) -> Result<(), String> {
+        Ok(())
+    }
+}
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("oexplore-texte-{name}-{}", std::process::id()));

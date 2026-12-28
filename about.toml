@@ -19,6 +19,8 @@ accepted = [
     "CC0-1.0",
     "Unicode-3.0",
     "Unlicense",
+    # Décodeur bzip2 (crate libbz2-rs-sys), comme dans deny.toml.
+    "bzip2-1.0.6",
     # Polices par défaut d'egui (crate epaint_default_fonts), comme dans deny.toml.
     "OFL-1.1",
     "Ubuntu-font-1.0",

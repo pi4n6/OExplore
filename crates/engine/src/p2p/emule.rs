@@ -973,6 +973,19 @@ pub fn deviner(d: &[u8], nom: &str) -> Result<Fiche, String> {
 pub(crate) mod verif {
     use super::*;
 
+    /// L'un des `.met`, quand la taille du fichier n'est pas connue.
+    pub fn sans_taille(d: &[u8]) -> bool {
+        let n = |at: usize| d.get(at..at + 4).map_or(0, |b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        known(d) || part_met(d) || server(d) || amis(d) || recherches(d) && n(1) != 1
+            || {
+                let taille = 5 + n(1).saturating_mul(if d.first() == Some(&0x12) { 119 } else { 38 });
+                clients(&d[..d.len().min(taille as usize)], taille)
+            }
+            // Téléchargements annulés : aucune balise, donc un octet nul tous les 17.
+            || n(6) > 0 && annules(d, 10 + n(6) * 17) && d[10..].chunks_exact(17).take(n(6) as usize).all(|c| c[16] == 0 && c[..16] != [0; 16])
+            || (1..=100_000).contains(&n(21)) && d.first() == Some(&0x02) && d[1..21] != [0; 20]
+    }
+
     /// Premier enregistrement d'un known.met, et ses balises de nom et de taille.
     pub fn known(d: &[u8]) -> bool {
         if !matches!(d.first(), Some(0x0E | 0x0F)) {
@@ -1171,5 +1184,134 @@ pub(crate) mod verif {
             Ok(t.id == 0x01 && t.str().is_some())
         })()
         .unwrap_or(false)
+    }
+}
+
+// --------------------------------------------------------- étendue (carving)
+
+/// Octets qu'occupe un `.met` ou une collection au début de `d`, d'après sa
+/// seule structure. Sinon : vrai si la lecture est allée jusqu'au bout de `d`
+/// (il peut en manquer), faux si la structure ne tient pas. Ces formats
+/// comptent leurs enregistrements : la fin du dernier est celle du fichier.
+pub fn etendue(d: &[u8]) -> Result<usize, bool> {
+    type Marche = fn(&mut R) -> Result<(), String>;
+    let marches: &[Marche] = match d.first().copied().unwrap_or(0) {
+        0x01 | 0x02 if d.get(1..4) == Some(&[0, 0, 0]) => &[|r| {
+            r.p = 4;
+            let nb = r.u32()?;
+            tags(r, nb)?;
+            for _ in 0..compte(r)? {
+                let nb = r.u32()?;
+                tags(r, nb)?;
+            }
+            Ok(())
+        }],
+        // known2 : ensembles à la suite, sans leur nombre ; jusqu'à la rupture.
+        0x02 => &[|r| {
+            let mut bon = 1;
+            r.p = 1;
+            while let (Ok(h), Ok(n)) = (r.prendre(20).map(|h| h.iter().any(|&b| b != 0)), r.u32()) {
+                if !h || n == 0 || r.prendre(n as usize * 20).is_err() {
+                    break;
+                }
+                bon = r.p;
+            }
+            r.p = bon;
+            if bon == 1 { Err(String::new()) } else { Ok(()) }
+        }],
+        0x11 | 0x12 => &[|r| {
+            let taille = if r.d[0] == 0x12 { 119 } else { 38 };
+            let n = compte(r)? as usize;
+            r.prendre(n.checked_mul(taille).ok_or_else(String::new)?).map(|_| ())
+        }],
+        _ => &[
+            // Fichiers connus.
+            |r| {
+                for _ in 0..compte(r)? {
+                    r.u32()?;
+                    jeu_md4(r)?;
+                    let nb = r.u32()?;
+                    tags(r, nb)?;
+                }
+                Ok(())
+            },
+            // Téléchargement en cours.
+            |r| {
+                r.u32()?;
+                jeu_md4(r)?;
+                let nb = r.u32()?;
+                if nb == 0 {
+                    return Err(String::new());
+                }
+                tags(r, nb).map(|_| ())
+            },
+            // Serveurs.
+            |r| {
+                for _ in 0..compte(r)? {
+                    r.prendre(6)?;
+                    let nb = r.u32()?;
+                    tags(r, nb)?;
+                }
+                Ok(())
+            },
+            // Amis.
+            |r| {
+                for _ in 0..compte(r)? {
+                    r.prendre(16 + 6 + 8)?;
+                    let nb = r.u32()?;
+                    tags(r, nb)?;
+                }
+                Ok(())
+            },
+            // Recherches enregistrées.
+            |r| {
+                if r.u8()? != 1 {
+                    return Err(String::new());
+                }
+                let n = r.u16()?;
+                for _ in 0..n {
+                    r.prendre(6)?;
+                    for _ in 0..3 {
+                        r.chaine()?;
+                    }
+                    for _ in 0..r.u32()? {
+                        r.prendre(22)?;
+                        let nb = r.u32()?;
+                        tags(r, nb)?;
+                    }
+                }
+                if n == 0 { Err(String::new()) } else { Ok(()) }
+            },
+            // Téléchargements annulés.
+            |r| {
+                if r.d[0] == 0x0F {
+                    r.prendre(5)?;
+                }
+                for _ in 0..compte(r)? {
+                    r.hash16()?;
+                    let nb = r.u8()?;
+                    tags(r, u32::from(nb))?;
+                }
+                Ok(())
+            },
+        ],
+    };
+    let mut loin = false;
+    for m in marches {
+        let mut r = R::new(d);
+        r.p = 1;
+        if m(&mut r).is_ok() {
+            return Ok(r.p);
+        }
+        loin |= 2 * r.p > d.len();
+    }
+    Err(loin)
+}
+
+/// Nombre d'enregistrements ; un fichier vide ne se distingue de rien.
+fn compte(r: &mut R) -> Result<u32, String> {
+    match r.u32()? {
+        0 => Err(String::new()),
+        n => Ok(n),
     }
 }

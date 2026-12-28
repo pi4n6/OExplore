@@ -58,7 +58,7 @@ pub mod plist;
 mod snss;
 mod urls;
 
-pub use locate::{browser_folder, folder_browser, in_user_area, name_kind, survey, Origin, Survey};
+pub use locate::{browser_folder, folder_browser, name_kind, survey, Origin, Survey};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -238,12 +238,6 @@ impl Store {
         Store::CookiesTxt,
         Store::NamedFile,
     ];
-
-    /// Un fichier, de type connu de la table des signatures : ni un dossier
-    /// de cache, ni un fichier retrouvé à son seul nom.
-    pub fn is_file_type(self) -> bool {
-        !matches!(self, Store::ChromiumCache | Store::FirefoxCache | Store::NamedFile)
-    }
 
     /// Base SQLite : les fichiers rangés dans ses cellules s'extraient comme d'une autre base.
     pub fn is_sqlite(self) -> bool {
@@ -1049,14 +1043,6 @@ fn absorb(out: &mut Extract, notes: Vec<String>) {
     }
 }
 
-/// « https://exemple.fr/chemin » → « exemple.fr ».
-pub fn host_of(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    let rest = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
-    rest
-}
-
 /// Octets d'une image reconnue à sa signature (PNG, JPEG, ICO, GIF…).
 fn is_image(b: &[u8]) -> bool {
     sig::identify(&b[..b.len().min(4096)], "").category == Category::Image
@@ -1160,6 +1146,5 @@ mod tests {
         assert_eq!(pr_time(1_700_000_000_000_000), Some(1_700_000_000));
         assert_eq!(cocoa_time(700_000_000.5), Some(1_678_307_200));
         assert_eq!(webkit_time(0), None);
-        assert_eq!(host_of("https://user@exemple.fr:8080/a?b"), "exemple.fr:8080");
     }
 }

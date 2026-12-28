@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use super::sniff::{base64_decode, base64_start, embedded_type, ext_of, MIN_FILE, PEEK};
 use super::{Child, ChildData, Listing, ENTRY_MAX, MAX_CHILDREN};
-use crate::catalog::{be16, be32, le32, printable_name, slice, utf16le, NodeSource, Volume};
+use crate::catalog::{be16, be32, le32, printable_name, slice, utf16le, NodeSource, Volume, F_RAW_AREA};
 use crate::source::{read_vec, ImageSource};
 
 pub(crate) const MAGIC: &[u8] = b"SQLite format 3\x00";
@@ -1175,11 +1175,12 @@ pub fn scan(main: &dyn ImageSource, wal: Option<&dyn ImageSource>, cancel: &Atom
     }
     let (pages, blocks) = free_space(&pg, cancel);
     let (np, nb): (u64, u64) = (pages.iter().map(|s| s.1).sum(), blocks.iter().map(|s| s.1).sum());
-    if np > 0 {
-        children.push(Child::file(vec!["$Espace libre".into(), "pages_libres.bin".into()], np, ChildData::Slice(pages)));
-    }
-    if nb > 0 {
-        children.push(Child::file(vec!["$Espace libre".into(), "blocs_libres.bin".into()], nb, ChildData::Slice(blocks)));
+    for (nom, taille, segments) in [("pages_libres.bin", np, pages), ("blocs_libres.bin", nb, blocks)] {
+        if taille > 0 {
+            let mut zone = Child::file(vec!["$Espace libre".into(), nom.into()], taille, ChildData::Slice(segments));
+            zone.flags = F_RAW_AREA;
+            children.push(zone);
+        }
     }
     let format = if pg.wal.is_some() { tr!("SQLite (avec journal WAL)", "SQLite (with WAL journal)") } else { "SQLite" };
     Ok(Listing { format, children, notes: notes.finish() })

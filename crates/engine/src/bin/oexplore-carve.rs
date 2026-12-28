@@ -31,8 +31,13 @@ use oexplore_engine::{csv, export, open_evidence};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    const USAGE: &str = "usage : oexplore-carve <image | périphérique> [partition] [dossier d'export]";
+    if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let Some(path) = args.get(1) else {
-        eprintln!("usage : oexplore-carve <image | périphérique> [partition] [dossier d'export]");
+        eprintln!("{USAGE}");
         std::process::exit(2);
     };
     let only = args.get(2).and_then(|s| s.parse::<usize>().ok());
@@ -55,6 +60,8 @@ fn main() -> anyhow::Result<()> {
     ];
     let mut manifest = format!("{}{}", csv::BOM, csv::line(&header));
     let (mut written, mut incomplete, mut failed) = (0usize, 0usize, 0usize);
+    // Balayage arrêté par une erreur de lecture : ses résultats sont incomplets.
+    let mut stopped = false;
     for v in 0..ev.volumes.len() {
         if only.is_some_and(|n| n != v + 1) {
             continue;
@@ -68,6 +75,7 @@ fn main() -> anyhow::Result<()> {
             }
         };
         println!("Partition {} : {}", v + 1, out.report.summary());
+        stopped |= out.report.stopped.is_some();
         let first = vol.catalog.nodes.len() as u32;
         ev = carve::with_carved(&ev, v, out.nodes);
         let vol = &ev.volumes[v];
@@ -118,7 +126,7 @@ fn main() -> anyhow::Result<()> {
     for level in carve::Reliability::ALL {
         println!("{} — {}", level.label(), level.explain());
     }
-    if incomplete > 0 || failed > 0 {
+    if incomplete > 0 || failed > 0 || stopped {
         std::process::exit(3);
     }
     Ok(())

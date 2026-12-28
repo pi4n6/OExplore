@@ -1,4 +1,9 @@
-//! Fenêtre principale : menus, arbre, onglets, propriétés, aperçu, barre d'état.
+//! Fenêtre principale : arbre, onglets, propriétés, aperçu, barre d'état. Les
+//! menus, la réception des résultats et le manuel ont leur propre fichier.
+
+mod manuel;
+mod menus;
+mod reception;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -10,7 +15,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use eframe::egui::{self, RichText};
 use egui_dock::{DockArea, DockState, Style};
 use oexplore_engine::browser;
-use oexplore_engine::carve::CarveOptions;
 use oexplore_engine::catalog::{fmt_size, DataLoc, F_ARCHIVE_ENCRYPTED, F_EMBEDDED, ROOT};
 use oexplore_engine::container;
 use oexplore_engine::hash::Hashes;
@@ -452,8 +456,8 @@ impl Shared {
             Some(ev) => {
                 let vol = &ev.volumes[key.0 as usize];
                 let node = vol.node(key.1);
-                let ident = if node.is_dir { Ident::default() } else { sig::identify_by_name(&node.name, &node.ext()) };
-                if browser::candidate_name(&node.name) {
+                let ident = if node.is_dir || node.is_raw_area() || node.is_symlink() { Ident::default() } else { sig::identify_by_name(&node.name, &node.ext()) };
+                if browser::candidate_name(&node.name) && !node.is_symlink() {
                     browser::refine(ident, &vol.catalog.path(key.1), &[])
                 } else {
                     ident
@@ -596,8 +600,6 @@ pub struct App {
     /// Une étape des traitements automatiques est en train d'être lancée :
     /// elle seule passe pendant l'enchaînement.
     auto_launching: bool,
-    /// Fenêtre des options du carving.
-    carve_dialog: CarveDialog,
     /// Fenêtre des jeux d'empreintes.
     hashsets_open: bool,
     /// Affaire à appliquer quand la preuve qu'elle désigne sera ouverte.
@@ -614,6 +616,14 @@ pub struct App {
     /// Rattachement en cours : son traitement, et s'il s'agit du chargement
     /// (sinon d'un nouvel essai des résultats en attente).
     affaire_job: Option<(u64, bool)>,
+    /// Numéros de l'affaire enregistrée ou chargée, pour le titre de la fenêtre.
+    affaire_numeros: Option<crate::titre::Numeros>,
+    /// Ceux de l'affaire en cours de chargement : pris une fois sa preuve reconnue.
+    affaire_numeros_lus: Option<crate::titre::Numeros>,
+    /// Fenêtre « Enregistrer l'affaire » ouverte ; vrai dedans : vient de l'être (le curseur va au premier champ).
+    affaire_fenetre: Option<bool>,
+    /// Titre donné à la fenêtre du programme.
+    titre: String,
     /// La preuve a encore changé pendant un nouvel essai : en refaire un.
     affaire_retry: bool,
     /// Fichier de l'affaire en cours (chargée ou enregistrée) : proposé à l'enregistrement.
@@ -673,23 +683,6 @@ struct TagDialog {
     nom: String,
     /// Le champ prend le clavier à l'ouverture.
     focus: bool,
-}
-
-/// Fenêtre des options du carving.
-struct CarveDialog {
-    open: bool,
-    volumes: Vec<usize>,
-    /// Types cochés, dans l'ordre de `carve::supported()`.
-    types: Vec<bool>,
-    align: u32,
-    include_allocated: bool,
-}
-
-impl Default for CarveDialog {
-    fn default() -> CarveDialog {
-        let d = CarveOptions::default();
-        CarveDialog { open: false, volumes: Vec::new(), types: vec![true; oexplore_engine::carve::supported().len()], align: d.align, include_allocated: d.include_allocated }
-    }
 }
 
 /// Ce qu'il faut présenter quand un traitement se termine.
@@ -859,13 +852,16 @@ impl App {
             balise_manage: ManageWindow::default(),
             auto: None,
             auto_launching: false,
-            carve_dialog: CarveDialog::default(),
             hashsets_open: false,
             pending_affaire: None,
             runs: affaire::Runs::default(),
             run_jobs: HashMap::new(),
             affaire_pending: affaire::Items::default(),
             affaire_job: None,
+            affaire_numeros: None,
+            affaire_numeros_lus: None,
+            affaire_fenetre: None,
+            titre: String::new(),
             affaire_retry: false,
             affaire_path: None,
             browser_reports: Vec::new(),
@@ -941,6 +937,8 @@ impl App {
         self.settings.langue = langue;
         crate::langue::appliquer(langue);
         self.settings_window.langue_changee();
+        // La fiche du volume affichée (panneau Propriétés) est refaite dans la nouvelle langue.
+        self.place_cache = None;
         self.log(trf!("Langue de l'interface : {}.", "Interface language: {}.", langue.nom()));
     }
 
@@ -1082,6 +1080,17 @@ impl App {
                 fmt_size(limit)
             ));
             self.show_log = true;
+        }
+    }
+
+    /// Titre de la fenêtre : numéros de l'affaire, sinon chemin de la preuve
+    /// ouverte (le dossier demandé, pour un dossier lu en bas niveau).
+    fn titrer(&mut self, ctx: &egui::Context) {
+        let chemin = self.sh.ev.as_ref().map(|ev| ev.focus.as_ref().map_or(&ev.path, |f| &f.path).display().to_string());
+        let titre = crate::titre::fenetre(self.affaire_numeros.as_ref(), chemin.as_deref());
+        if titre != self.titre {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(titre.clone()));
+            self.titre = titre;
         }
     }
 
@@ -1434,6 +1443,9 @@ impl App {
         self.run_jobs.clear();
         self.affaire_pending = affaire::Items::default();
         self.affaire_job = None;
+        self.affaire_numeros = None;
+        self.affaire_numeros_lus = None;
+        self.affaire_fenetre = None;
         self.affaire_retry = false;
         self.affaire_path = None;
         self.browser_reports.clear();
@@ -1930,8 +1942,15 @@ impl App {
         }
     }
 
+    /// Balaie ces volumes, avec les options de Réglages > Paramètres > Carving.
     fn start_carve(&mut self, volumes: Vec<usize>) -> Started {
         let Some(ev) = self.sh.ev.clone() else { return Started::Refused };
+        // Une liste de types vide voudrait dire « tous » pour le moteur.
+        if !self.settings.carving.lancable() {
+            self.log(tr!("Carving : aucun type n'est coché dans Réglages > Paramètres > Carving.", "Carving: no type is checked in Settings > Preferences > Carving.").to_string());
+            self.show_log = true;
+            return Started::Refused;
+        }
         if !self.may_start("Carving") {
             return Started::Refused;
         }
@@ -1957,24 +1976,15 @@ impl App {
                 targets.push(target);
             }
         }
-        let all = oexplore_engine::carve::supported();
-        let types: Vec<_> = all.iter().zip(&self.carve_dialog.types).filter(|(_, on)| **on).map(|(t, _)| *t).collect();
-        let names: Vec<&str> = if types.len() == all.len() { vec![tr!("tous", "all")] } else { types.iter().map(|t| t.name).collect() };
-        let options = CarveOptions { types, align: self.carve_dialog.align, include_allocated: self.carve_dialog.include_allocated };
-        self.log(trf!(
-                "Carving lancé sur {} volume(s) : types {}, alignement {} octets, espace alloué {} ; la preuve est lue, jamais modifiée.", "Carving started on {} volume(s): types {}, alignment {} bytes, allocated space {}; the evidence is read, never modified.",
-                targets.len(),
-                names.join(", "),
-                options.align,
-                if options.include_allocated { tr!("compris", "included") } else { tr!("exclu", "excluded") }
-            ));
+        let (options, detail) = (self.settings.carving.options(), self.settings.carving.detail());
+        self.log(trf!("Carving lancé sur {} volume(s) : {detail} ; la preuve est lue, jamais modifiée.", "Carving started on {} volume(s): {detail}; the evidence is read, never modified.", targets.len()));
         let job = self.new_job(JobKind::Carve, "Carving");
         let places: Vec<String> = targets.iter().map(|&v| ev.volumes[v].place()).collect();
         self.run_started(
             RunKind::Carving,
             job.id,
             places.join(", "),
-            trf!("types {}, alignement {} octets, espace alloué {}", "types {}, alignment {} bytes, allocated space {}", names.join(", "), options.align, if options.include_allocated { tr!("compris", "included") } else { tr!("exclu", "excluded") }),
+            detail,
         );
         let id = job.id;
         jobs::spawn_carve(self.sh.bus.clone(), job, ev, targets, options);
@@ -2407,8 +2417,8 @@ impl App {
                 if !ev.has_raw_image() {
                     return Launch::Skipped(tr!("pas d'image brute à balayer (mode logique, ou conteneur de fichiers logiques)", "no raw image to scan (logical mode, or logical file container)").into());
                 }
-                if !self.carve_dialog.types.iter().any(|t| *t) {
-                    return Launch::Skipped(tr!("aucun type n'est coché dans la fenêtre du carving", "no type is checked in the carving window").into());
+                if !self.settings.carving.lancable() {
+                    return Launch::Skipped(tr!("aucun type n'est coché dans Réglages > Paramètres > Carving", "no type is checked in Settings > Preferences > Carving").into());
                 }
                 let volumes = emprise.volumes_entiers(&ev);
                 if volumes.is_empty() {
@@ -2937,8 +2947,12 @@ impl App {
             }
             Report::Known(items) => {
                 let mut flagged = Vec::new();
-                let (mut known, mut unhashed) = (0usize, 0usize);
+                let (mut known, mut unhashed, mut incomplets) = (0usize, 0usize, 0usize);
                 for k in &items {
+                    if self.sh.hashes.get(k).is_some_and(|h| !h.complete()) {
+                        incomplets += 1;
+                        continue;
+                    }
                     match self.sh.hashes.get(k).map(|h| self.sh.hashsets.lookup(h)) {
                         Some(Some((ListKind::Flagged, _))) => flagged.push(*k),
                         Some(Some((ListKind::Known, _))) => known += 1,
@@ -2947,9 +2961,10 @@ impl App {
                     }
                 }
                 self.log(trf!(
-                    "Jeux d'empreintes : {} fichier(s) À SIGNALER, {known} connu(s){}.", "Hash sets: {} file(s) NOTABLE, {known} known{}.",
+                    "Jeux d'empreintes : {} fichier(s) À SIGNALER, {known} connu(s){}{}.", "Hash sets: {} file(s) NOTABLE, {known} known{}{}.",
                     flagged.len(),
-                    if unhashed > 0 { trf!(", {unhashed} sans empreinte (illisibles)", ", {unhashed} without hash (unreadable)") } else { String::new() }
+                    if unhashed > 0 { trf!(", {unhashed} sans empreinte (illisibles)", ", {unhashed} without hash (unreadable)") } else { String::new() },
+                    if incomplets > 0 { trf!(", {incomplets} à l'empreinte incomplète (octets non lus), NON COMPARÉ(S)", ", {incomplets} with an incomplete hash (bytes not read), NOT COMPARED") } else { String::new() }
                 ));
                 self.show_log = true;
                 if flagged.is_empty() {
@@ -3014,559 +3029,6 @@ impl App {
     fn active_tab(&mut self) -> Option<&mut Tab> {
         let id = self.sh.active_tab?;
         self.dock.iter_all_tabs_mut().map(|(_, t)| t).find(|t| t.id == id)
-    }
-
-    fn receive(&mut self, ctx: &egui::Context) {
-        while let Ok(msg) = self.rx.try_recv() {
-            // Résultat calculé pour une preuve fermée depuis : écarté.
-            let msg = match msg {
-                Msg::DeLaPreuve { preuve, msg } if preuve == self.sh.bus.preuve => *msg,
-                Msg::DeLaPreuve { msg, .. } => {
-                    if msg.est_un_traitement() && self.ecartes_dits != Some(self.sh.bus.preuve) {
-                        self.ecartes_dits = Some(self.sh.bus.preuve);
-                        self.log(tr!(
-                            "Résultats d'un traitement de la preuve fermée, arrivés après sa fermeture : écartés, ils ne valent pas pour la preuve ouverte depuis.",
-                            "Results of a task on the closed evidence, received after it was closed: discarded, they do not apply to the evidence opened since."
-                        ));
-                    }
-                    continue;
-                }
-                msg => msg,
-            };
-            match msg {
-                Msg::Opened(id, _) if self.opening != Some(id) => {
-                    // Ouverture annulée entre-temps : son résultat est écarté.
-                    self.log(tr!("Résultat d'une ouverture annulée : écarté.", "Result of a canceled opening: discarded."));
-                }
-                Msg::Opened(_, Ok(ev)) => {
-                    self.opening = None;
-                    let aff4_logical = ev.format == oexplore_engine::source::ImageFormat::Aff4Logical;
-                    let files: usize = ev.volumes.iter().map(|v| v.catalog.nodes.len() - 1).sum();
-                    self.log(trf!(
-                        "{} : {}, {}, {} ; {} volume(s), {files} élément(s).", "{}: {}, {}, {}; {} volume(s), {files} item(s).",
-                        if ev.is_logical() { tr!("Dossier ouvert", "Folder opened") } else if ev.is_live() { tr!("Support ouvert", "Medium opened") } else { tr!("Image ouverte", "Image opened") },
-                        ev.format.label(),
-                        fmt_size(ev.source.len()),
-                        ev.scheme.label(),
-                        ev.volumes.len()
-                    ));
-                    for w in &ev.warnings {
-                        self.log(trf!("ATTENTION : {w}", "WARNING: {w}"));
-                        self.show_log = true;
-                    }
-                    if let Some(e) = &ev.disk_encryption {
-                        self.log(trf!("Chiffrement détecté sur le disque : {}. {}", "Encryption detected on the disk: {}. {}", e.kind.label(), e.summary));
-                    }
-                    for v in ev.volumes.iter().filter(|v| v.encryption.is_some()) {
-                        let e = v.encryption.as_ref().unwrap();
-                        let what = if e.certain { tr!("Chiffrement détecté", "Encryption detected") } else { tr!("Chiffrement présumé (sans signature)", "Presumed encryption (no signature)") };
-                        self.log(trf!("{what}, {} : {}. {}", "{what}, {}: {}. {}", v.place(), e.kind.label(), e.summary));
-                        if v.is_locked() {
-                            self.log(trf!(
-                                "{} : déverrouillable ici ({}) : clic droit sur le volume dans l'arbre, ou menu Traitements.", "{}: can be unlocked here ({}): right-click the volume in the tree, or Processing menu.",
-                                v.place(),
-                                v.unlock.as_ref().map(|u| u.prompt().to_lowercase()).unwrap_or_default()
-                            ));
-                        }
-                        self.show_log = true;
-                    }
-                    self.sh.meta = ev.volumes.iter().map(|v| vec![Meta::default(); v.catalog.nodes.len()]).collect();
-                    self.sh.meta_version += 1;
-                    if ev.is_logical() {
-                        self.log(
-                            tr!("Mode logique : les fichiers sont lus par le système d'exploitation, en lecture seule, et déchiffrés s'il y a lieu. \
-                             Ils peuvent changer pendant l'analyse. Les fichiers effacés, l'espace non alloué et le carving ne sont pas disponibles.", "Logical mode: files are read by the operating system, read-only, and decrypted where applicable. They may change during the analysis. Deleted files, unallocated space and carving are not available."),
-                        );
-                        for note in ev.volumes.iter().flat_map(|v| v.notes.iter().skip(1)) {
-                            self.log(note.clone());
-                            self.show_log = true;
-                        }
-                    } else if ev.is_live() {
-                        self.log(
-                            tr!("Lecture directe d'un support du poste, sous le système de fichiers et en lecture seule. \
-                             S'il est monté, son contenu peut changer pendant l'analyse, et ses empreintes ne sont pas reproductibles.", "Direct reading of a medium of this computer, below the file system and read-only. If it is mounted, its content may change during the analysis, and its hashes are not reproducible."),
-                        );
-                    }
-                    if aff4_logical {
-                        self.log(
-                            tr!("Conteneur AFF4 de fichiers logiques : les fichiers ont été copiés un par un par l'outil d'acquisition. \
-                             Ni fichiers effacés, ni espace non alloué, ni carving ; leurs empreintes stockées se vérifient par Traitements > Empreintes de l'image entière.", "AFF4 logical file container: the files were copied one by one by the acquisition tool. No deleted files, no unallocated space, no carving; their stored hashes are verified with Processing > Whole image hashes."),
-                        );
-                    }
-                    // Premier onglet : un volume lisible, sinon un volume à déverrouiller.
-                    let not_container = |v: &&Arc<oexplore_engine::catalog::Volume>| !v.container.as_ref().is_some_and(|c| c.member.is_none());
-                    let first = ev
-                        .volumes
-                        .iter()
-                        .position(|v| v.catalog.nodes.len() > 1 && not_container(&v))
-                        .or_else(|| ev.volumes.iter().position(|v| v.is_locked()))
-                        .or_else(|| ev.volumes.iter().position(|v| v.catalog.nodes.len() > 1));
-                    // Dossier ouvert en bas niveau : le premier onglet s'ouvre sur lui.
-                    let start = match &ev.focus {
-                        Some(f) => {
-                            let place = ev.volumes[f.volume].catalog.path(f.node);
-                            self.log(trf!("Dossier {} retrouvé sur {} : {}, {place}.", "Folder {} found on {}: {}, {place}.", f.path.display(), ev.path.display(), ev.volumes[f.volume].place()));
-                            Target::Dir(f.volume as u16, f.node)
-                        }
-                        None => first.map_or(Target::Image, |v| Target::Dir(v as u16, ROOT)),
-                    };
-                    // Empreintes au démarrage : image brute qui ne change pas, ou conteneur à vérifier.
-                    let raw = (!ev.is_live() && ev.has_raw_image()) || ev.verifier.is_some();
-                    self.sh.ev = Some(Arc::new(ev));
-                    // Fuseau de la preuve : celui des réglages, si la case « Appliquer automatiquement » est cochée.
-                    if self.settings.fuseau_auto {
-                        self.set_fuseau(Some(self.settings.fuseau.clone()), Origine::Ouverture);
-                    }
-                    self.push_tab(start);
-                    // Seule l'empreinte de l'image peut démarrer d'elle-même (Réglages) : les autres traitements se lancent du menu.
-                    if raw && self.settings.hash_on_open {
-                        self.log(tr!("Empreintes de l'image lancées dès l'ouverture (Réglages > Paramètres) : en arrière-plan, interruptibles.", "Image hashes started on opening (Settings > Preferences): in the background, interruptible."));
-                        self.start_image_hash();
-                    }
-                    self.log(
-                        tr!("Les types affichés sont déduits des extensions (en estompé) tant que \
-                         « Identifier les types par signature » n'a pas été lancé depuis le menu Traitements.", "The types shown are deduced from extensions (dimmed) until “Identify file types by signature” has been run from the Processing menu."),
-                    );
-                    self.start_restore();
-                }
-                Msg::Opened(_, Err(e)) => {
-                    self.opening = None;
-                    self.log(trf!("Ouverture impossible : {e}", "Cannot open: {e}"));
-                    self.error = Some(e);
-                    if self.pending_affaire.take().is_some() {
-                        self.log(tr!("Chargement de l'affaire abandonné : sa preuve n'a pas pu être ouverte.", "Case loading abandoned: its evidence could not be opened."));
-                        self.affaire_path = None;
-                        self.show_log = true;
-                    }
-                }
-                Msg::Idents(batch) => {
-                    for (k, ident) in batch {
-                        if let Some(m) = self.sh.meta.get_mut(k.0 as usize).and_then(|v| v.get_mut(k.1 as usize)) {
-                            m.ident = Some(ident);
-                        }
-                    }
-                    self.sh.meta_version += 1;
-                }
-                Msg::Entropy(batch) => {
-                    for (k, r) in batch {
-                        if let Some(m) = self.sh.meta.get_mut(k.0 as usize).and_then(|v| v.get_mut(k.1 as usize)) {
-                            m.entropy = Some(r);
-                        }
-                    }
-                    self.sh.meta_version += 1;
-                }
-                Msg::Icons(batch) => {
-                    for (k, scan) in batch {
-                        self.icon_work.pending.remove(&k);
-                        if let Some(m) = self.sh.meta.get_mut(k.0 as usize).and_then(|v| v.get_mut(k.1 as usize)) {
-                            m.icon = Some(scan);
-                        }
-                    }
-                    self.sh.meta_version += 1;
-                }
-                Msg::ImageHash(h) => {
-                    let Some(ev) = self.sh.ev.clone() else { continue };
-                    let mut verdicts = Vec::new();
-                    for (algo, ok) in crate::report::hash_verdicts(&ev, &h) {
-                        verdicts.push(if ok { trf!("{algo} conforme à l'empreinte stockée", "{algo} matches the stored hash") } else { trf!("ATTENTION : {algo} DIFFÉRENT de l'empreinte stockée", "WARNING: {algo} DIFFERENT from the stored hash") });
-                    }
-                    if ev.stored_hashes.is_empty() && ev.verifier.is_some() {
-                        verdicts.push(tr!("ce format ne stocke pas d'empreinte de l'image entière : son intégrité est établie par la vérification propre au format", "this format does not store a hash of the whole image: its integrity is established by the format's own verification").into());
-                    } else if ev.stored_hashes.is_empty() {
-                        verdicts.push(tr!("aucune empreinte stockée dans la preuve à comparer", "no hash stored in the evidence to compare").into());
-                    }
-                    if !ev.acquisition_errors.is_empty() {
-                        let n: u64 = ev.acquisition_errors.iter().map(|e| e.1).sum();
-                        verdicts.push(trf!("ATTENTION : {n} secteur(s) illisible(s) à l'acquisition, remplacés dans l'image par le motif prévu par son format", "WARNING: {n} sector(s) unreadable at acquisition, replaced in the image by the pattern its format provides"));
-                    }
-                    if !h.complete() {
-                        verdicts.push(trf!("ATTENTION : empreintes INCOMPLÈTES, {} octet(s) n'ont pas pu être lus", "WARNING: INCOMPLETE hashes, {} byte(s) could not be read", h.missing));
-                    }
-                    let errors = ev.source.read_errors();
-                    if errors > 0 {
-                        let bad = ev.source.bad_sectors();
-                        let list: Vec<String> = bad.iter().take(20).map(|s| s.to_string()).collect();
-                        verdicts.push(trf!(
-                            "ATTENTION : {errors} secteur(s) illisible(s) remplacés par des zéros dans le calcul (LBA : {}{})", "WARNING: {errors} unreadable sector(s) replaced by zeros in the computation (LBA: {}{})",
-                            list.join(", "),
-                            if bad.len() > 20 { trf!(" … ; {} au total", " …; {} in total", bad.len()) } else { String::new() }
-                        ));
-                    }
-                    if ev.is_live() {
-                        verdicts.push(tr!("support lu en direct : empreinte non reproductible s'il est monté", "medium read directly: hash not reproducible if it is mounted").into());
-                    }
-                    self.log(trf!("Empreintes de l'image : MD5 {} · SHA-1 {} · SHA-256 {}. {}.", "Image hashes: MD5 {} · SHA-1 {} · SHA-256 {}. {}.", h.md5, h.sha1, h.sha256, verdicts.join(tr!(" ; ", "; "))));
-                    // Empreintes déjà connues (calculées plus tôt, ou rechargées avec l'affaire) : comparées.
-                    if let Some(old) = self.image_hash.take() {
-                        self.compare_image_hash(&old, &h);
-                    }
-                    self.image_hash = Some(h);
-                    self.show_log = true;
-                }
-                Msg::Integrity(checks) => {
-                    let summary = crate::report::integrity_summary(&checks);
-                    let alert = checks.iter().any(|c| c.outcome == oexplore_engine::source::Outcome::Differente);
-                    self.log(trf!("Vérification d'intégrité du format : {}{summary}.", "Format integrity verification: {}{summary}.", if alert { tr!("ATTENTION, ", "WARNING,") } else { "" }));
-                    for c in checks.iter().filter(|c| c.outcome != oexplore_engine::source::Outcome::Conforme) {
-                        self.log(c.line());
-                    }
-                    self.integrity = Some(checks);
-                    self.show_log = true;
-                }
-                Msg::FileHashes(batch) => {
-                    self.sh.hashes.extend(batch);
-                    self.sh.meta_version += 1;
-                }
-                Msg::Indexed { job, segment, cover } => {
-                    // D'une indexation arrêtée, d'une preuve fermée ou d'un index remplacé depuis : écarté.
-                    if self.sh.contenu.job != Some(job) || self.sh.ev.is_none() {
-                        continue;
-                    }
-                    if let Some((seg, sha)) = segment {
-                        if seg.premier != self.sh.contenu.documents() {
-                            self.log(trf!(
-                                "ATTENTION : segment d'index écarté (documents à partir de {}, l'index en a {}) ; relancez l'indexation.", "WARNING: index segment discarded (documents from {}, the index has {}); run the indexing again.",
-                                seg.premier,
-                                self.sh.contenu.documents()
-                            ));
-                            self.show_log = true;
-                            continue;
-                        }
-                        self.sh.contenu.ajouter(seg, sha);
-                        self.extraits = None;
-                    }
-                    self.sh.contenu.couverture.extend(cover);
-                    self.sh.meta_version += 1;
-                }
-                Msg::ContentQuery { generation, demande, reponse } => {
-                    if self.sh.contenu.recevoir(generation, demande, reponse) {
-                        ctx.request_repaint();
-                    }
-                }
-                Msg::Exif(k, data) => {
-                    self.sh.exif.insert(k, data);
-                }
-                Msg::Thumb(k, img) => self.sh.thumbs.store(ctx, k, img),
-                Msg::ThumbsDropped(keys) => self.sh.thumbs.forget(&keys),
-                Msg::Viewer { tab, serial, loaded } => {
-                    let media = self.sh.media.clone();
-                    if tab == PREVIEW {
-                        self.preview.receive(serial, loaded, ctx, &media);
-                    } else if let Some((_, t)) = self.dock.iter_all_tabs_mut().find(|(_, t)| t.id == tab) {
-                        t.viewer.receive(serial, loaded, ctx, &media);
-                    }
-                }
-                Msg::JobDone(id) => {
-                    self.finish_live(id);
-                    self.run_ended(id);
-                    if self.sh.contenu.job == Some(id) {
-                        self.sh.contenu.job = None;
-                    }
-                    // Rattachement arrêté sans résultat (fil interrompu) : il n'est plus attendu.
-                    if self.affaire_job.is_some_and(|j| j.0 == id) {
-                        self.affaire_job = None;
-                    }
-                    if self.icon_work.job == Some(id) && std::mem::take(&mut self.icon_work.yielded) {
-                        // Arrêté pour laisser la place à un traitement : les images pas encore
-                        // examinées reviennent en file, et l'examen reprendra ensuite.
-                        let limit = self.sh.icons.rule().max_side();
-                        for k in std::mem::take(&mut self.icon_work.running) {
-                            if self.sh.meta(k).icon.is_none_or(|s| s.needs(limit)) {
-                                self.icon_work.queue.push(k);
-                            } else {
-                                self.icon_work.pending.remove(&k);
-                            }
-                        }
-                        self.icon_work.job = None;
-                    } else if self.icon_work.job == Some(id) {
-                        // Arrêté par l'utilisateur : les onglets ne le relancent plus d'eux-mêmes.
-                        let stopped = self.jobs.iter().any(|j| j.id == id && j.cancel.load(Ordering::Relaxed));
-                        self.icon_work.paused |= stopped;
-                        // Les images restées sans résultat pourront être redemandées ;
-                        // un arrêt vide aussi la file d'attente.
-                        let mut dropped = std::mem::take(&mut self.icon_work.running);
-                        if stopped {
-                            dropped.append(&mut self.icon_work.queue);
-                        }
-                        for k in dropped {
-                            self.icon_work.pending.remove(&k);
-                        }
-                        self.icon_work.job = None;
-                        if self.icon_work.queue.is_empty() || stopped {
-                            self.icon_report();
-                        }
-                    }
-                    // Une étape des traitements automatiques : la suivante partira dès que plus rien ne tourne.
-                    self.auto_job_done(id);
-                    self.jobs.retain(|j| j.id != id);
-                    if self.unlock.job == Some(id) {
-                        self.unlock.job = None;
-                    }
-                    if let Some(i) = self.reports.iter().position(|r| r.0 == id) {
-                        let (_, report) = self.reports.remove(i);
-                        self.finish(report);
-                    }
-                }
-                Msg::Carved { base, ev, open } => {
-                    // Résultat d'une image fermée entre-temps : ignoré.
-                    if self.sh.ev.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &base)) {
-                        for (v, vol) in ev.volumes.iter().enumerate() {
-                            if let Some(m) = self.sh.meta.get_mut(v) {
-                                m.resize(vol.catalog.nodes.len(), Meta::default());
-                            }
-                        }
-                        self.sh.ev = Some(Arc::new(ev));
-                        self.sh.meta_version += 1;
-                        self.show_log = true;
-                        if let Some((v, dir)) = open {
-                            self.push_tab(Target::Dir(v, dir));
-                        }
-                        // Des conteneurs de l'affaire attendaient peut-être ces fichiers carvés.
-                        self.retry_pending();
-                    }
-                }
-                Msg::Expanded { base, ev, open } => {
-                    // Preuve fermée ou remplacée entre-temps : le résultat est écarté.
-                    if !self.sh.ev.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &base)) {
-                        self.log(tr!("Extraction terminée après un changement de la preuve affichée : relancez-la.", "Extraction finished after the displayed evidence changed: run it again."));
-                        continue;
-                    }
-                    for (v, vol) in ev.volumes.iter().enumerate() {
-                        if let Some(m) = self.sh.meta.get_mut(v) {
-                            m.resize(vol.catalog.nodes.len(), Meta::default());
-                        }
-                    }
-                    self.sh.ev = Some(ev);
-                    self.sh.meta_version += 1;
-                    if let Some(k) = open {
-                        let has = self.sh.ev.as_ref().is_some_and(|e| !e.volumes[k.0 as usize].catalog.children(k.1).is_empty());
-                        if has {
-                            match self.active_tab() {
-                                Some(tab) => tab.navigate(Target::Dir(k.0, k.1)),
-                                None => self.push_tab(Target::Dir(k.0, k.1)),
-                            }
-                        } else if let Some(tab) = self.active_tab() {
-                            // Rien à extraire : le double-clic ouvre le fichier lui-même, comme pour un fichier ordinaire.
-                            tab.show_single();
-                        }
-                    }
-                    // Des résultats de l'affaire attendaient peut-être ces objets enfants.
-                    self.retry_pending();
-                }
-                Msg::ArchivesOuvertes { base, ouvertes } => {
-                    // Une extraction a pu remplacer la preuve entre-temps (elle ne fait qu'ajouter
-                    // des objets : les clés restent valables) ; une autre preuve ouverte, non.
-                    if !self.sh.ev.as_ref().is_some_and(|cur| cur.path == base.path) {
-                        continue;
-                    }
-                    let opened: BTreeSet<Key> = ouvertes.into_iter().filter(|k| self.archives_scellees.contains(k)).collect();
-                    if opened.is_empty() {
-                        continue;
-                    }
-                    self.archives_scellees.retain(|k| !opened.contains(k));
-                    let files = self.descendants(&opened);
-                    if self.running_treatment().is_none() {
-                        self.log(trf!(
-                            "Archives chiffrées : {} archive(s) au contenu chiffré désormais lisible(s) ; identification de leurs {} fichier(s).", "Encrypted archives: {} archive(s) with encrypted content now readable; identifying their {} file(s).",
-                            opened.len(),
-                            files.len()
-                        ));
-                        self.start_idents_on(Some(files), tr!("fichiers des archives au contenu chiffré désormais lisibles", "files of archives with encrypted content now readable").into());
-                    } else {
-                        self.log(trf!(
-                            "Archives chiffrées : {} archive(s) au contenu chiffré désormais lisible(s) ; leurs fichiers se lisent, leur type se lira par « Identifier les types par signature ».", "Encrypted archives: {} archive(s) with encrypted content now readable; their files can be read, their type will be read by “Identify file types by signature”.",
-                            opened.len()
-                        ));
-                    }
-                }
-                Msg::NotAContainer(place) => {
-                    // Le double-clic n'était pas une extraction : le bilan précédent et son horodatage restent ceux du menu Analyse.
-                    if let Some(previous) = self.expand_previous.take() {
-                        *self.runs.slot(RunKind::Expand) = previous;
-                    }
-                    self.log(trf!("{place} : aucun objet enfant, ouvert comme un fichier ordinaire.", "{place}: no child object, opened as an ordinary file."));
-                    if let Some(tab) = self.active_tab() {
-                        tab.show_single();
-                    }
-                }
-                Msg::ExpandReport { ev, report } => {
-                    if !self.sh.ev.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &ev)) {
-                        continue;
-                    }
-                    self.merge_unverified(&report.unverified);
-                    let run = self.runs.get(RunKind::Expand).cloned().unwrap_or_default();
-                    let (n, bytes) = (report.unverified.len(), report.unverified.iter().map(|u| u.size).sum::<u64>());
-                    if n > 0 {
-                        self.log(trf!(
-                            "Objets enfants : {n} entrée(s) d'archive ({}) dont le CRC-32 n'a pas été vérifié ; menu Analyse > Objets enfants > Entrées non traitées.", "Child objects: {n} archive entry(ies) ({}) whose CRC-32 has not been verified; Analysis menu > Child objects > Unprocessed entries.",
-                            fmt_size(bytes)
-                        ));
-                    }
-                    // Archives chiffrées qu'aucun mot de passe connu n'a ouvertes.
-                    for e in &report.extracted {
-                        self.archives_verrouillees.remove(&(e.vol as u16, e.node));
-                    }
-                    self.archives_verrouillees.extend(report.locked.iter().map(|&(v, id)| (v as u16, id)));
-                    self.archives_scellees.extend(report.sealed.iter().map(|&(v, id)| (v as u16, id)));
-                    let double_click = !self.expand_tab;
-                    if !report.locked.is_empty() || !report.sealed.is_empty() {
-                        self.log(trf!(
-                            "Archives chiffrées qu'aucun mot de passe connu n'ouvre : {} dont la liste des fichiers est chiffrée, {} au contenu chiffré ; Traitements > Mots de passe des archives…", "Encrypted archives that no known password opens: {} whose file list is encrypted, {} with encrypted content; Processing > Archive passwords…",
-                            report.locked.len(),
-                            report.sealed.len()
-                        ));
-                        // Une archive chiffrée ouverte d'un double-clic : on demande son mot de passe.
-                        if double_click {
-                            self.passwords_window.open = true;
-                        }
-                    }
-                    let details = self.expand_details();
-                    let open = std::mem::take(&mut self.expand_tab);
-                    self.keep_last_children(Arc::new(ChildrenReport { scope: run.portee, debut: run.debut, details, report: (*report).clone() }), open);
-                }
-                Msg::CrcDone { base, ev, results } => self.crc_done(base, ev, results),
-                Msg::Unlocked { base, volume, result } => {
-                    // Preuve fermée, ou remplacée entre-temps (carving) : on ne mélange pas.
-                    if !self.sh.ev.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &base)) {
-                        if result.is_ok() {
-                            self.log(tr!("Déverrouillage terminé après un changement de la preuve affichée : relancez-le.", "Unlocking finished after the displayed evidence changed: run it again."));
-                        }
-                        continue;
-                    }
-                    match result {
-                        Ok(ev) => {
-                            let vol = ev.volumes[volume].clone();
-                            // Le volume verrouillé n'avait que sa racine : aucune clé distribuée ne change de sens.
-                            if let Some(m) = self.sh.meta.get_mut(volume) {
-                                *m = vec![Meta::default(); vol.catalog.nodes.len()];
-                            }
-                            let who = vol.encryption.as_ref().and_then(|e| e.unlocked.clone()).unwrap_or_default();
-                            self.log(trf!("{} déverrouillé ({who}) : {} élément(s). La preuve n'est pas modifiée.", "{} unlocked ({who}): {} item(s). The evidence is not modified.", vol.place(), vol.catalog.nodes.len() - 1));
-                            self.sh.ev = Some(Arc::new(ev));
-                            self.sh.meta_version += 1;
-                            self.unlock = UnlockDialog::default();
-                            match self.active_tab() {
-                                Some(tab) if tab.target == Target::Dir(volume as u16, ROOT) => tab.navigate(Target::Dir(volume as u16, ROOT)),
-                                _ => self.push_tab(Target::Dir(volume as u16, ROOT)),
-                            }
-                            // Des résultats de l'affaire attendaient peut-être ce volume.
-                            self.retry_pending();
-                        }
-                        Err(e) => {
-                            self.log(trf!("Déverrouillage refusé : {e}.", "Unlocking refused: {e}."));
-                            self.unlock.error = Some(format!("{}.", capitalize(&e)));
-                        }
-                    }
-                }
-                Msg::BrowserReport(report) => {
-                    let label = report.title.clone();
-                    if report.sources.is_empty() && report.failures.is_empty() {
-                        self.log(trf!("Éléments de navigation web : aucun fichier de navigateur dans {label}.", "Web browsing artifacts: no browser file in {label}."));
-                        self.show_log = true;
-                        continue;
-                    }
-                    self.log(trf!(
-                        "Éléments de navigation web dans {label} : {} fichier(s) de navigateurs, {} ({} élément(s)){}.", "Web browsing artifacts in {label}: {} browser file(s), {} ({} item(s)){}.",
-                        report.sources.len(),
-                        report.summary(),
-                        report.entries(),
-                        if report.failures.is_empty() { String::new() } else { trf!(" ; {} fichier(s) illisible(s)", "; {} unreadable file(s)", report.failures.len()) }
-                    ));
-                    // Bilan par navigateur : fichiers, éléments de chaque nature, et ce qui manque.
-                    let mut by_browser: Vec<(browser::Browser, usize, usize, Vec<browser::Kind>)> = Vec::new();
-                    for s in &report.sources {
-                        let a = &s.extract.artifact;
-                        let i = match by_browser.iter().position(|x| x.0 == a.browser) {
-                            Some(i) => i,
-                            None => {
-                                by_browser.push((a.browser, 0, 0, Vec::new()));
-                                by_browser.len() - 1
-                            }
-                        };
-                        by_browser[i].1 += 1;
-                        by_browser[i].2 += usize::from(a.origin != browser::Origin::Usual);
-                        by_browser[i].3.extend(s.extract.entries.iter().map(|e| e.kind));
-                    }
-                    by_browser.sort_by_key(|x| x.0);
-                    for (b, files, outside, kinds) in by_browser {
-                        let counts: Vec<String> = [
-                            browser::Kind::Visit,
-                            browser::Kind::Cookie,
-                            browser::Kind::Download,
-                            browser::Kind::Cache,
-                            browser::Kind::Favicon,
-                            browser::Kind::Bookmark,
-                            browser::Kind::Session,
-                            browser::Kind::Search,
-                        ]
-                        .iter()
-                        .map(|&k| {
-                            let n = kinds.iter().filter(|&&x| x == k).count();
-                            format!("{} {n}", k.label().to_lowercase())
-                        })
-                        .collect();
-                        let outside = if outside > 0 { trf!(", dont {outside} hors de l'emplacement habituel", ", of which {outside} outside the usual location") } else { String::new() };
-                        self.log(trf!("  · {} : {files} fichier(s){outside} ; {} élément(s) : {}.", "  · {}: {files} file(s){outside}; {} item(s): {}.", b.label(), kinds.len(), counts.join(", ")));
-                    }
-                    let away: Vec<&crate::browserview::Folder> = report.folders.iter().filter(|f| !f.usual).collect();
-                    if !report.folders.is_empty() {
-                        self.log(trf!(
-                            "Dossiers portant le nom d'un navigateur : {}, dont {} hors de l'emplacement habituel{}", "Folders bearing a browser's name: {}, of which {} outside the usual location{}",
-                            report.folders.len(),
-                            away.len(),
-                            if away.is_empty() { "." } else { " :" }
-                        ));
-                        for f in away.iter().take(20) {
-                            self.log(trf!("  · {} ({}) : {} fichier(s) de navigateur lu(s) sur {}.", "  · {} ({}): {} browser file(s) read out of {}.", f.path, f.browser.label(), f.read, f.files));
-                        }
-                        if away.len() > 20 {
-                            self.log(trf!("  · … et {} autre(s), listés dans l'onglet du résultat.", "  · … and {} other(s), listed in the result tab.", away.len() - 20));
-                        }
-                    }
-                    self.keep_last_results(RunKind::Browser);
-                    self.browser_reports.push(report.clone());
-                    self.push_tab(Target::Browser(report));
-                }
-                Msg::OsReport(report) => {
-                    let flagged = report.sections.iter().flat_map(|s| &s.tables).flat_map(|t| &t.rows).filter(|r| r.mark == oexplore_engine::os::Mark::Notable).count();
-                    self.log(trf!(
-                            "Analyse du système terminée : {} — {}. {} section(s), {} ligne(s), {flagged} signalée(s){}.", "System analysis finished: {} — {}. {} section(s), {} row(s), {flagged} flagged{}.",
-                            report.install.title,
-                            report.title,
-                            report.sections.len(),
-                            report.rows(),
-                            if report.cancelled { tr!(" ; interrompue à la demande, donc incomplète", "; interrupted on request, hence incomplete") } else { "" }
-                        ));
-                    for n in &report.notes {
-                        self.log(format!("  · {n}"));
-                    }
-                    self.keep_last_results(RunKind::Os);
-                    self.os_reports.push(report.clone());
-                    self.push_tab(Target::Os(report));
-                }
-                Msg::AffaireRead(id, path, result) => self.affaire_read(id, path, result),
-                Msg::AffaireRestored { id, base, restored } => self.affaire_restored(id, base, *restored),
-                Msg::AffaireSaved { path, sha256, summary, evidence } => {
-                    self.log(trf!("Affaire enregistrée : {} ({summary}). SHA-256 du fichier : {sha256}.", "Case saved: {} ({summary}). SHA-256 of the file: {sha256}.", path.display()));
-                    // Proposé au prochain enregistrement, si la même preuve est toujours ouverte.
-                    if self.sh.ev.as_ref().is_some_and(|ev| ev.path == evidence) {
-                        self.affaire_path = Some(path);
-                    }
-                    self.show_log = true;
-                }
-                Msg::Log(m) => self.log(m),
-                Msg::Refused { reason } => {
-                    self.log(trf!("Écriture refusée : {reason}", "Write refused: {reason}"));
-                    self.refused = Some(reason);
-                }
-                Msg::Notice(message) => {
-                    self.log(message);
-                    self.show_log = true;
-                }
-                // Déjà ouverte avant ce `match` : `Bus::send` n'enveloppe qu'une fois.
-                Msg::DeLaPreuve { .. } => {}
-            }
-        }
     }
 
     fn run_actions(&mut self) {
@@ -3816,73 +3278,6 @@ impl App {
         }
     }
 
-    /// Fenêtre des options du carving.
-    fn carve_window(&mut self, ctx: &egui::Context) {
-        if !self.carve_dialog.open {
-            return;
-        }
-        let (mut open, mut run) = (true, false);
-        let all = oexplore_engine::carve::supported();
-        let d = &mut self.carve_dialog;
-        egui::Window::new(tr!("Récupérer par carving", "Recover by carving")).open(&mut open).collapsible(false).resizable(false).default_width(460.0).show(ctx, |ui| {
-            ui.label(trf!("{} volume(s). La preuve est lue, jamais modifiée.", "{} volume(s). The evidence is read, never modified.", d.volumes.len()));
-            ui.separator();
-            ui.label(tr!("Types recherchés", "Types searched"));
-            ui.horizontal(|ui| {
-                if ui.small_button(tr!("Tous", "All")).clicked() {
-                    d.types.iter_mut().for_each(|t| *t = true);
-                }
-                if ui.small_button(tr!("Aucun", "None")).clicked() {
-                    d.types.iter_mut().for_each(|t| *t = false);
-                }
-            });
-            // Par catégorie, comme la liste des formats reconnus : chacune se coche d'un coup.
-            egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
-                for cat in Category::ALL {
-                    let idx: Vec<usize> = all.iter().enumerate().filter(|(_, t)| t.category == cat).map(|(i, _)| i).collect();
-                    if idx.is_empty() {
-                        continue;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.strong(cat.label());
-                        let on = idx.iter().all(|&i| d.types[i]);
-                        if ui.small_button(if on { tr!("aucun", "none") } else { tr!("tous", "all") }).clicked() {
-                            idx.iter().for_each(|&i| d.types[i] = !on);
-                        }
-                    });
-                    egui::Grid::new(("types_carving", cat.label())).num_columns(3).show(ui, |ui| {
-                        for (k, &i) in idx.iter().enumerate() {
-                            ui.checkbox(&mut d.types[i], all[i].name);
-                            if k % 3 == 2 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(tr!("Alignement des en-têtes", "Header alignment"));
-                for a in [512u32, 4096] {
-                    ui.radio_value(&mut d.align, a, trf!("{a} octets", "{a} bytes"));
-                }
-            });
-            ui.weak(tr!("512 retrouve aussi les fichiers d'un ancien formatage ; 4096 est plus rapide sur un volume à clusters de 4 Kio.", "512 also finds files from an old formatting; 4096 is faster on a volume with 4 KiB clusters."));
-            ui.checkbox(&mut d.include_allocated, tr!("Balayer aussi l'espace alloué (fichiers imbriqués dans d'autres)", "Also scan allocated space (files nested in others)"));
-            ui.weak(tr!("Sans cette case, seul l'espace non alloué est balayé.", "Without this box, only unallocated space is scanned."));
-            ui.add_space(4.0);
-            run = ui.add_enabled(d.types.iter().any(|t| *t), egui::Button::new(tr!("Lancer le carving", "Start carving"))).clicked();
-        });
-        if run {
-            self.carve_dialog.open = false;
-            let volumes = self.carve_dialog.volumes.clone();
-            self.start_carve(volumes);
-        } else if !open {
-            self.carve_dialog.open = false;
-        }
-    }
-
     /// Fenêtre des jeux d'empreintes : import des listes, comparaison.
     fn hashsets_window(&mut self, ctx: &egui::Context) {
         if !self.hashsets_open {
@@ -3956,7 +3351,8 @@ impl App {
     }
 
     /// Enregistre l'affaire : le dernier traitement de chaque catégorie et ses
-    /// résultats. Construite et écrite en arrière-plan ; l'interface reste libre.
+    /// résultats. Une fenêtre demande d'abord ses numéros (`affaire_window`).
+    /// Construite et écrite en arrière-plan ; l'interface reste libre.
     fn save_affaire(&mut self) {
         if self.sh.ev.is_none() || self.refuse_save_while_loading() {
             return;
@@ -3966,6 +3362,53 @@ impl App {
             self.show_log = true;
             return;
         }
+        self.affaire_fenetre = Some(true);
+    }
+
+    /// Fenêtre « Enregistrer l'affaire » : n° de procédure et n° d'affaire,
+    /// les mêmes que ceux de la fenêtre du rapport, puis le choix du fichier.
+    fn affaire_window(&mut self, ctx: &egui::Context) {
+        let Some(vient_d_ouvrir) = self.affaire_fenetre else { return };
+        self.affaire_fenetre = Some(false);
+        let (mut open, mut suite, mut annuler) = (true, false, false);
+        let faible = self.sh.pal.weak;
+        egui::Window::new(tr!("Enregistrer l'affaire", "Save the case")).open(&mut open).collapsible(false).resizable(false).default_width(460.0).show(ctx, |ui| {
+            egui::Grid::new("affaire_numeros").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                let mut champ = |ui: &mut egui::Ui, libelle: &str, valeur: &mut String, premier: bool| {
+                    ui.label(libelle);
+                    let r = ui.add(egui::TextEdit::singleline(valeur).desired_width(300.0).hint_text(tr!("texte libre", "free text")));
+                    if premier && vient_d_ouvrir {
+                        r.request_focus();
+                    }
+                    suite |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.end_row();
+                };
+                champ(ui, tr!("N° de procédure (PV)", "Procedure no."), &mut self.rapport.procedure, true);
+                champ(ui, tr!("N° de l'affaire", "Case no."), &mut self.rapport.affaire, false);
+            });
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr!("Gardés dans le fichier de l'affaire, montrés dans le titre de la fenêtre et repris par le rapport d'examen. Ils peuvent rester vides.", "Kept in the case file, shown in the window title and reused by the examination report. They may be left empty.")).small().color(faible),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                suite |= ui.button(tr!("Choisir où l'enregistrer…", "Choose where to save it…")).clicked();
+                annuler = ui.button(tr!("Annuler", "Cancel")).clicked();
+            });
+        });
+        if suite {
+            self.affaire_fenetre = None;
+            self.choisir_fichier_affaire();
+        } else if !open || annuler {
+            self.affaire_fenetre = None;
+        }
+    }
+
+    /// Demande le fichier de l'affaire, et l'enregistre.
+    fn choisir_fichier_affaire(&mut self) {
         let default = tr!("affaire_oexplore.json", "oexplore_case.json").to_string();
         let mut dialog = rfd::FileDialog::new().set_title(tr!("Enregistrer l'affaire", "Save the case")).add_filter(tr!("Affaire OExplore", "OExplore case"), &["json"]);
         match &self.affaire_path {
@@ -4042,6 +3485,7 @@ impl App {
             contenu: self.sh.contenu.couverture.iter().map(|(k, c)| (*k, c.clone())).collect(),
             index: self.sh.contenu.index.clone().map(|i| (i, self.sh.contenu.shas.clone())),
             fuseau: self.fuseau_preuve.as_ref().map(|x| x.0.clone()),
+            numeros: crate::titre::Numeros::new(&self.rapport.procedure, &self.rapport.affaire),
         };
         if self.sh.contenu.job.is_some() {
             self.log(tr!("Indexation du contenu en cours : l'affaire garde les segments déjà écrits ; enregistrez de nouveau une fois l'indexation finie.", "Content indexing running: the case keeps the segments already written; save again once the indexing is finished."));
@@ -4142,6 +3586,7 @@ impl App {
         let (Some(a), Some(ev)) = (self.pending_affaire.take(), self.sh.ev.clone()) else { return };
         // Le fuseau de l'affaire attend qu'elle soit reconnue comme celle de la preuve.
         self.affaire_horodatage = a.horodatage.clone();
+        self.affaire_numeros_lus = Some(a.numeros());
         self.log(tr!("Affaire : contrôle de la preuve, puis rétablissement des résultats…", "Case: checking the evidence, then restoring the results…"));
         let job = self.new_job(JobKind::AffaireLoad, tr!("Chargement de l'affaire", "Loading the case"));
         self.affaire_job = Some((job.id, true));
@@ -4185,7 +3630,11 @@ impl App {
                 n[1] += 1;
             }
         }
+        let ev = self.sh.ev.clone();
         for (k, i) in f.idents {
+            // Affaire enregistrée quand une zone brute (espace non alloué…) prenait encore le type de ses premiers octets.
+            let brute = ev.as_ref().and_then(|e| e.volumes.get(k.0 as usize)?.catalog.nodes.get(k.1 as usize)).is_some_and(|n| n.is_raw_area());
+            let i = if brute { Ident::default() } else { i };
             if let Some(m) = self.sh.meta.get_mut(k.0 as usize).and_then(|v| v.get_mut(k.1 as usize)).filter(|m| m.ident.is_none()) {
                 m.ident = Some(i);
                 n[2] += 1;
@@ -4228,6 +3677,7 @@ impl App {
         let Some((_, initial)) = self.affaire_job.filter(|j| j.0 == id) else { return };
         self.affaire_job = None;
         let horodatage = if initial { self.affaire_horodatage.take() } else { None };
+        let numeros = if initial { self.affaire_numeros_lus.take() } else { None };
         let same = self.sh.ev.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &base));
         if initial {
             self.show_log = true;
@@ -4267,6 +3717,12 @@ impl App {
         }
         if let Some(h) = horodatage {
             self.restore_fuseau(h);
+        }
+        // Les numéros de l'affaire remplacent ceux de la session, même vides :
+        // ceux d'une autre affaire ne doivent pas passer dans celle-ci.
+        if let Some(n) = numeros {
+            (self.rapport.procedure, self.rapport.affaire) = (n.procedure.clone(), n.affaire.clone());
+            self.affaire_numeros = Some(n);
         }
         let (carved, expanded, children) = (r.carved, r.expanded, r.children);
         self.merge_unverified(&r.unverified);
@@ -4632,6 +4088,7 @@ impl App {
         let ctx = crate::rapport::Contexte {
             image_hash: self.image_hash.clone(),
             integrity: self.integrity.clone(),
+            runs: self.runs.clone(),
             horloge: self.sh.horloge.clone(),
             passwords: self.sh.passwords.clone(),
             media: self.sh.media.clone(),
@@ -4639,851 +4096,6 @@ impl App {
         };
         let job = self.new_job(JobKind::Export, tr!("Rapport d'examen", "Examination report"));
         crate::rapport::spawn(self.sh.bus.clone(), job, ev, demande, elements, ctx);
-    }
-
-    fn menus(&mut self, ui: &mut egui::Ui) {
-        let has_image = self.sh.ev.is_some();
-        let can_open = self.can_open();
-        let why_not = tr!("Une seule preuve à la fois : fermez d'abord ce qui est ouvert (menu Fichier).", "One evidence at a time: first close what is open (File menu).");
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button(tr!("Fichier", "File"), |ui| {
-                if ui.add_enabled(can_open, egui::Button::new(tr!("Ouvrir une image…", "Open image…"))).on_disabled_hover_text(why_not).clicked() {
-                    ui.close();
-                    self.pick_image();
-                }
-                if ui
-                    .add_enabled(can_open, egui::Button::new(tr!("Ouvrir un disque ou un volume du poste…", "Open a disk or volume of this computer…")))
-                    .on_hover_text(tr!("Lit en direct un disque ou un volume, sous le système de fichiers et en lecture seule", "Reads a disk or volume directly, below the file system and read-only"))
-                    .on_disabled_hover_text(why_not)
-                    .clicked()
-                {
-                    ui.close();
-                    self.devices.show(ui.ctx());
-                }
-                if ui
-                    .add_enabled(can_open, egui::Button::new(tr!("Ouvrir un dossier en bas niveau…", "Open a folder at low level…")))
-                    .on_hover_text(tr!("Lit le volume qui porte le dossier sous le système de fichiers : fichiers cachés, système et effacés compris", "Reads the volume holding the folder below the file system: hidden, system and deleted files included"))
-                    .on_disabled_hover_text(why_not)
-                    .clicked()
-                {
-                    ui.close();
-                    self.pick_folder();
-                }
-                if ui
-                    .add_enabled(can_open, egui::Button::new(tr!("Ouvrir un dossier en mode logique…", "Open a folder in logical mode…")))
-                    .on_hover_text(tr!("Lit les fichiers à travers le système : fonctionne sur un disque chiffré déverrouillé (FileVault, BitLocker), mais sans fichiers effacés ni espace non alloué", "Reads the files through the system: works on an unlocked encrypted disk (FileVault, BitLocker), but without deleted files or unallocated space"))
-                    .on_disabled_hover_text(why_not)
-                    .clicked()
-                {
-                    ui.close();
-                    self.pick_logical();
-                }
-                if ui.add_enabled(has_image, egui::Button::new(self.close_label())).clicked() {
-                    self.close_image();
-                    ui.close();
-                }
-                ui.separator();
-                // Les éléments sélectionnés dans la liste de l'onglet actif, fichiers
-                // et dossiers (un dossier avec tout son contenu).
-                let selection = has_image && self.active_tab_ref().is_some_and(|t| t.has_selection());
-                let rien = tr!("Sélectionnez d'abord des fichiers ou des dossiers dans la liste de l'onglet actif", "First select files or folders in the active tab's list");
-                if ui
-                    .add_enabled(selection, egui::Button::new(tr!("Exporter les éléments sélectionnés…", "Export selected items…")))
-                    .on_hover_text(if self.settings.export_empreinte {
-                        tr!("Copie les fichiers et dossiers sélectionnés (un dossier avec tout son contenu) dans le dossier choisi, à plat ou avec l'arborescence, avec un CSV des colonnes affichées dans l'onglet et le SHA-256 de chaque copie (Réglages > Paramètres > Export)", "Copies the selected files and folders (a folder with all its content) into the chosen folder, flat or with the tree structure, with a CSV of the columns shown in the tab and the SHA-256 of each copy (Settings > Preferences > Export)")
-                    } else {
-                        tr!("Copie les fichiers et dossiers sélectionnés (un dossier avec tout son contenu) dans le dossier choisi, à plat ou avec l'arborescence, avec un CSV des colonnes affichées dans l'onglet (sans empreinte : Réglages > Paramètres > Export)", "Copies the selected files and folders (a folder with all its content) into the chosen folder, flat or with the tree structure, with a CSV of the columns shown in the tab (without hash: Settings > Preferences > Export)")
-                    })
-                    .on_disabled_hover_text(rien)
-                    .clicked()
-                {
-                    ui.close();
-                    let items = self.active_items();
-                    self.ouvrir_export(items, false);
-                }
-                if ui
-                    .add_enabled(selection, egui::Button::new(tr!("Exporter la liste des éléments sélectionnés…", "Export the list of selected items…")))
-                    .on_hover_text(if self.settings.export_empreinte {
-                        tr!("CSV des éléments sélectionnés dans l'onglet actif (un dossier avec tout son contenu) : les colonnes affichées dans l'onglet, et le SHA-256 de chaque fichier (Réglages > Paramètres > Export) ; ou bodyfile (TSK, mactime). Rien n'est copié", "CSV of the items selected in the active tab (a folder with all its content): the columns shown in the tab, and the SHA-256 of each file (Settings > Preferences > Export); or bodyfile (TSK, mactime). Nothing is copied")
-                    } else {
-                        tr!("CSV des éléments sélectionnés dans l'onglet actif (un dossier avec tout son contenu) : les colonnes affichées dans l'onglet (sans empreinte : Réglages > Paramètres > Export) ; ou bodyfile (TSK, mactime). Rien n'est copié", "CSV of the items selected in the active tab (a folder with all its content): the columns shown in the tab (without hash: Settings > Preferences > Export); or bodyfile (TSK, mactime). Nothing is copied")
-                    })
-                    .on_disabled_hover_text(rien)
-                    .clicked()
-                {
-                    ui.close();
-                    let items = self.active_items();
-                    self.export_listing(items);
-                }
-                if ui
-                    .add_enabled(has_image, egui::Button::new(tr!("Rapport d'examen…", "Examination report…")))
-                    .on_hover_text(tr!("Un dossier avec le rapport (PDF ou HTML) des seuls éléments balisés, rangés par balise, et la copie de leurs fichiers", "A folder with the report (PDF or HTML) of the tagged items only, grouped by tag, and a copy of their files"))
-                    .clicked()
-                {
-                    ui.close();
-                    self.rapport.ouvrir(&self.rapport_prefs);
-                }
-                ui.separator();
-                let loading = self.affaire_job.is_some_and(|j| j.1);
-                if ui
-                    .add_enabled(has_image && !loading, egui::Button::new(tr!("Enregistrer l'affaire…", "Save case…")))
-                    .on_hover_text(
-                        tr!("Le dernier traitement de chaque catégorie et ses résultats : empreintes des fichiers et de l'image, \
-                         vérification des signatures, entropie, balises, fichiers carvés, analyses du système. \
-                         Pour tout retrouver à la prochaine session sans refaire les traitements", "The last task of each category and its results: file and image hashes, signature verification, entropy, tags, carved files, system analyses. To find everything again at the next session without redoing the tasks"),
-                    )
-                    .on_disabled_hover_text(if loading { tr!("Chargement de l'affaire en cours : attendez qu'il soit fini", "Case loading in progress: wait for it to finish") } else { tr!("Aucune preuve ouverte", "No evidence open") })
-                    .clicked()
-                {
-                    ui.close();
-                    self.save_affaire();
-                }
-                if ui
-                    .add_enabled(can_open, egui::Button::new(tr!("Charger l'affaire…", "Load case…")))
-                    .on_hover_text(tr!("Rouvre la preuve de l'affaire, contrôle que c'est bien elle, puis rétablit tous ses résultats. Relit aussi les anciens dossiers d'examen", "Reopens the case's evidence, checks that it is indeed the same, then restores all its results. Also reads old examination folders"))
-                    .on_disabled_hover_text(why_not)
-                    .clicked()
-                {
-                    ui.close();
-                    self.load_affaire();
-                }
-                ui.separator();
-                if ui.button(tr!("Quitter", "Quit")).clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            ui.menu_button(tr!("Traitements", "Processing"), |ui| {
-                let tab_label = self.scope_label(Scope::Tab);
-                let sel_label = self.scope_label(Scope::Selection);
-                // Un seul traitement à la fois : tant qu'un traitement tourne,
-                // les autres ne se lancent pas (le menu le dit et les grise).
-                let running = self.running_treatment().map(|j| j.label());
-                let auto_status = self.auto.as_ref().map(|c| c.status());
-                let free = running.is_none() && auto_status.is_none();
-                if let Some(status) = &auto_status {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        trf!("Traitements automatiques en cours : {status}. Les autres traitements attendent qu'ils finissent.", "Automatic processing running: {status}. The other tasks wait for it to finish."),
-                    );
-                    if ui.button(tr!("Arrêter les traitements automatiques", "Stop automatic processing")).on_hover_text(tr!("Interrompt l'étape en cours ; les suivantes ne sont pas lancées", "Interrupts the current step; the following ones are not started")).clicked() {
-                        self.stop_auto();
-                        ui.close();
-                    }
-                    ui.separator();
-                } else if let Some(label) = &running {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        trf!("« {label} » en cours : un seul traitement à la fois. Attendez qu'il finisse, ou arrêtez-le (« Arrêter », dans la barre d'état).", "“{label}” running: one task at a time. Wait for it to finish, or stop it (“Stop”, in the status bar)."),
-                    );
-                    ui.separator();
-                }
-                ui.add_enabled_ui(has_image, |ui| {
-                    // Toute la chaîne d'un coup, dans l'ordre réglé, sur la portée choisie ; elle attend la fin d'un traitement en cours.
-                    let steps = &self.settings.auto_steps;
-                    let (can_auto, order) = (self.auto.is_none() && !steps.is_empty(), auto::order_text(steps));
-                    let off = if steps.is_empty() {
-                        tr!("Aucune étape n'est réglée : Réglages > Paramètres > Traitements automatiques.", "No step is set: Settings > Preferences > Automatic processing.")
-                    } else {
-                        tr!("Les traitements automatiques sont déjà en cours.", "Automatic processing is already running.")
-                    };
-                    let mut auto_scope: Option<Scope> = None;
-                    ui.add_enabled_ui(can_auto, |ui| {
-                        ui.menu_button(tr!("Lancer les traitements automatiques", "Run automatic processing"), |ui| {
-                            for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &tr!("toute l'image", "the whole image").to_string())] {
-                                if ui.button(trf!("Sur : {label}", "On: {label}")).clicked() {
-                                    auto_scope = Some(scope);
-                                    ui.close();
-                                }
-                            }
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(trf!(
-                                        "Chaque étape dès que la précédente est finie, dans l'ordre réglé (Réglages > Paramètres > Traitements automatiques) : {order}. \
-                                         Chacune porte sur la portée choisie, revue à chaque étape pour y compter ce que les précédentes ont ajouté ; le carving et \
-                                         l'analyse du système, qui portent sur des volumes entiers, ne s'appliquent qu'aux volumes qu'elle couvre en entier. \
-                                         Si un traitement tourne, la première étape attend qu'il finisse.", "Each step as soon as the previous one is finished, in the set order (Settings > Preferences > Automatic processing): {order}. Each one covers the chosen scope, reviewed at each step to count what the previous ones added; carving and system analysis, which cover whole volumes, only apply to the volumes it covers in full. If a task is running, the first step waits for it to finish."
-                                    ))
-                                    .small()
-                                    .weak(),
-                                )
-                                .wrap(),
-                            );
-                        })
-                        .response
-                        .on_disabled_hover_text(off);
-                    });
-                    if let Some(scope) = auto_scope {
-                        self.start_auto(scope);
-                    }
-                    ui.separator();
-                    ui.add_enabled_ui(free, |ui| {
-                    let mut idents_scope: Option<Scope> = None;
-                    ui.menu_button(tr!("Identifier les types par signature", "Identify file types by signature"), |ui| {
-                        for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &tr!("toute l'image", "the whole image").to_string())] {
-                            if ui.button(trf!("Sur : {label}", "On: {label}")).clicked() {
-                                idents_scope = Some(scope);
-                                ui.close();
-                            }
-                        }
-                        ui.weak(tr!("Lit l'en-tête de chaque fichier. Rien ne se lance de soi-même : d'ici là, le type affiché est déduit de l'extension.", "Reads the header of each file. Nothing starts by itself: until then, the type shown is deduced from the extension."));
-                    });
-                    if let Some(scope) = idents_scope {
-                        self.start_idents_scope(scope);
-                    }
-                    if ui
-                        .button(tr!("Extraire les objets enfants des conteneurs…", "Extract child objects from containers…"))
-                        .on_hover_text(tr!("Archives, images disque, disques virtuels et disques bruts (ISO, DMG, VHD, VHDX, VMDK, QCOW2, VDI, .dd, .raw), fichiers OLE, flux compressés, courriels, bases de données : leur contenu est rangé sous eux dans l'arborescence, sans rien écrire", "Archives, disk images, virtual disks and raw disks (ISO, DMG, VHD, VHDX, VMDK, QCOW2, VDI, .dd, .raw), OLE files, compressed streams, emails, databases: their content is placed under them in the tree, without writing anything"))
-                        .clicked()
-                    {
-                        self.expand.open = true;
-                        ui.close();
-                    }
-                    if ui
-                        .button(tr!("Mots de passe des archives…", "Archive passwords…"))
-                        .on_hover_text(tr!("Archives 7-Zip et ZIP chiffrées : les mots de passe essayés, gardés en mémoire le temps de la session", "Encrypted 7-Zip and ZIP archives: the passwords tried, kept in memory for the session"))
-                        .clicked()
-                    {
-                        self.passwords_window.open = true;
-                        ui.close();
-                    }
-                    if ui
-                        .button(tr!("Indexer le contenu…", "Index the content…"))
-                        .on_hover_text(
-                            tr!("Extrait une fois le texte des fichiers (textes, documents, PDF, courriels, bases SQLite, chaînes des fichiers binaires) et le range dans un index : \
-                             le filtre « Recherche dans le contenu » des onglets y cherche ensuite en un instant. Enregistré avec l'affaire.", "Extracts the text of the files once (texts, documents, PDF, emails, SQLite databases, strings of binary files) and stores it in an index: the tabs' “Content search” filter then searches it in an instant. Saved with the case."),
-                        )
-                        .clicked()
-                    {
-                        self.index_dialog.open = true;
-                        ui.close();
-                    }
-                    // Éléments de navigation web : historique, favoris, favicons, téléchargements, cookies.
-                    let mut nav_scope: Option<Scope> = None;
-                    ui.menu_button(tr!("Extraire les éléments de navigation web", "Extract web browsing artifacts"), |ui| {
-                        for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &tr!("toute l'image", "the whole image").to_string())] {
-                            if ui.button(trf!("Sur : {label}", "On: {label}")).clicked() {
-                                nav_scope = Some(scope);
-                                ui.close();
-                            }
-                        }
-                        ui.weak(tr!("Historique, cookies, téléchargements, cache, favicons, favoris, onglets ouverts et recherches : Chrome, Edge, Brave, Opera, Vivaldi, DuckDuckGo, Samsung Internet, Firefox, Tor, Safari, Internet Explorer. Cherchés aux emplacements habituels, dans tout dossier qui porte le nom d'un navigateur (copies, sauvegardes) et parmi les fichiers au nom évocateur. Le résultat s'ouvre dans un onglet, avec un bilan par navigateur.", "History, cookies, downloads, cache, favicons, bookmarks, open tabs and searches: Chrome, Edge, Brave, Opera, Vivaldi, DuckDuckGo, Samsung Internet, Firefox, Tor, Safari, Internet Explorer. Searched in the usual locations, in any folder bearing a browser's name (copies, backups) and among files with a telling name. The result opens in a tab, with a summary per browser."));
-                    });
-                    // Analyse du système d'exploitation : un onglet par installation reconnue, et un pour
-                    // les volumes sans système (disque de données, clé USB…), analysés quand même.
-                    let installs = self.os_installs();
-                    let mut os_launch: Option<Vec<oexplore_engine::os::Install>> = None;
-                    let os_menu = ui.menu_button(tr!("Analyser l'OS", "Analyze the OS"), |ui| {
-                        if installs.is_empty() {
-                            ui.weak(tr!("Rien à analyser : aucun volume dont les fichiers sont lisibles (système de fichiers inconnu, volume chiffré encore verrouillé).", "Nothing to analyze: no volume whose files are readable (unknown file system, encrypted volume still locked)."));
-                        }
-                        for inst in &installs {
-                            let mut b = ui.button(&inst.title);
-                            if inst.kind == oexplore_engine::os::OsKind::Aucun {
-                                b = b.on_hover_text(
-                                    tr!("Aucun système installé n'est reconnu sur ces volumes : les artefacts qu'un système laisse sur tout volume qu'il utilise y sont cherchés partout, à toute profondeur.", "No installed system is recognized on these volumes: the artifacts a system leaves on any volume it uses are searched for everywhere, at any depth."),
-                                );
-                            }
-                            if b.clicked() {
-                                os_launch = Some(vec![inst.clone()]);
-                                ui.close();
-                            }
-                        }
-                        if installs.len() > 1 {
-                            ui.separator();
-                            let label = if installs.iter().any(|i| i.kind == oexplore_engine::os::OsKind::Aucun) {
-                                trf!("Tout : systèmes reconnus et volumes sans système ({})", "Everything: recognized systems and volumes without a system ({})", installs.len())
-                            } else {
-                                trf!("Tous les systèmes reconnus ({})", "All recognized systems ({})", installs.len())
-                            };
-                            if ui.button(label).clicked() {
-                                os_launch = Some(installs.clone());
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        ui.weak(tr!("Analyse forensique du système installé, dans un onglet : identification, comptes, exécution de programmes, fichiers et dossiers récents, réseau, périphériques, persistance, journaux. Windows : registre (SAM, SYSTEM, SOFTWARE, NTUSER, UsrClass, Amcache), Prefetch, LNK, Jump Lists, ShellBags, SRUM, $LogFile, $J, journaux d'événements, corbeille, tâches planifiées. Linux : comptes, wtmp/btmp, auth.log, historiques, cron, systemd, paquets, SSH. macOS : comptes, KnowledgeC, quarantaine, TCC, LaunchAgents, Wi-Fi, FSEvents.", "Forensic analysis of the installed system, in a tab: identification, accounts, program execution, recent files and folders, network, devices, persistence, logs. Windows: registry (SAM, SYSTEM, SOFTWARE, NTUSER, UsrClass, Amcache), Prefetch, LNK, Jump Lists, ShellBags, SRUM, $LogFile, $J, event logs, recycle bin, scheduled tasks. Linux: accounts, wtmp/btmp, auth.log, histories, cron, systemd, packages, SSH. macOS: accounts, KnowledgeC, quarantine, TCC, LaunchAgents, Wi-Fi, FSEvents."));
-                        ui.weak(tr!("« Sans système reconnu » : les volumes qu'aucun système installé n'utilise (disque de données, clé USB, sauvegarde, partition de démarrage). Les traces des systèmes qui s'en sont servis y sont cherchées dans tout le volume : corbeilles, raccourcis et Jump Lists, Prefetch et journaux d'événements copiés, profils (NTUSER.DAT, UsrClass.dat, PowerShell), $LogFile et $J, marques de provenance, historiques, SSH, FSEvents ; puis l'inventaire des artefacts de tous les systèmes.", "“No recognized system”: the volumes that no installed system uses (data disk, USB stick, backup, boot partition). Traces of the systems that used them are searched for throughout the volume: recycle bins, shortcuts and Jump Lists, copied Prefetch and event logs, profiles (NTUSER.DAT, UsrClass.dat, PowerShell), $LogFile and $J, provenance marks, histories, SSH, FSEvents; then the inventory of the artifacts of all systems."));
-                    });
-                    if installs.is_empty() {
-                        os_menu.response.on_hover_text(tr!("Aucun volume dont les fichiers sont lisibles : rien à analyser", "No volume whose files are readable: nothing to analyze"));
-                    }
-                    if let Some(list) = os_launch {
-                        self.start_os(list);
-                    }
-                    if let Some(scope) = nav_scope {
-                        let (items, label) = self.scope(scope);
-                        if items.is_empty() {
-                            self.log(trf!("Éléments de navigation web : rien à traiter ({label}).", "Web browsing artifacts: nothing to process ({label})."));
-                            self.show_log = true;
-                        } else {
-                            self.start_browser(items, label);
-                        }
-                    }
-                    // Chaque traitement se lance sur l'onglet actif, la sélection ou toute l'image.
-                    let mut launch: Option<(bool, Scope)> = None;
-                    for (entropy, title) in [(true, tr!("Détecter les fichiers chiffrés (entropie)", "Detect encrypted files (entropy)")), (false, tr!("Calculer les empreintes des fichiers", "Compute file hashes"))] {
-                        ui.menu_button(title, |ui| {
-                            for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &tr!("toute l'image", "the whole image").to_string())] {
-                                if ui.button(trf!("Sur : {label}", "On: {label}")).clicked() {
-                                    launch = Some((entropy, scope));
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                    if let Some((entropy, scope)) = launch {
-                        let (items, label) = self.scope(scope);
-                        if items.is_empty() {
-                            self.log(trf!("Rien à traiter ({label}).", "Nothing to process ({label})."));
-                            self.show_log = true;
-                        } else if entropy {
-                            self.start_entropy(items, true, label);
-                        } else if self.start_hashes(items, &label) == Started::Nothing {
-                            self.log(trf!("Empreintes déjà calculées pour : {label}.", "Hashes already computed for: {label}."));
-                            self.show_log = true;
-                        }
-                    }
-                    // Tri des icônes et logos : l'examen des images, sur la portée choisie.
-                    let mut icons_scope: Option<Scope> = None;
-                    ui.menu_button(tr!("Détecter les icônes et logos", "Detect icons and logos"), |ui| {
-                        for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &tr!("toute l'image", "the whole image").to_string())] {
-                            if ui.button(trf!("Sur : {label}", "On: {label}")).clicked() {
-                                icons_scope = Some(scope);
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        if ui.button(tr!("Réglages de la détection…", "Detection settings…")).on_hover_text(tr!("Réglages > Paramètres > Icônes et logos", "Settings > Preferences > Icons and logos")).clicked() {
-                            self.settings_window.open_icones();
-                            ui.close();
-                        }
-                        ui.weak(tr!("Ensuite, la case « Icônes et logos » du filtre Type, sous « Images » cochée (panneau de gauche), ne montre qu'elles, ou les écarte à « - ».", "Then the Type filter's “Icons and logos” box, under “Images” when checked (left panel), shows only them, or sets them aside at “-”."));
-                    });
-                    if let Some(scope) = icons_scope {
-                        let (items, label) = self.scope(scope);
-                        let images: Vec<Key> = items.into_iter().filter(|&k| self.sh.ident(k).category == Category::Image).collect();
-                        if images.is_empty() {
-                            self.log(trf!("Détection des icônes : aucune image dans {label}.", "Icon detection: no image in {label}."));
-                            self.show_log = true;
-                        } else if let Some(why) = self.start_refusal(tr!("Détection des icônes", "Icon detection")) {
-                            self.log(why);
-                            self.show_log = true;
-                        } else {
-                            self.log(trf!("Détection des icônes lancée sur {} image(s) de : {label}.", "Icon detection started on {} image(s) of: {label}.", images.len()));
-                            self.request_icons(images, IconAsk::Report);
-                        }
-                    }
-                    let raw = self.sh.ev.as_ref().is_some_and(|ev| ev.has_raw_image() || ev.verifier.is_some());
-                    if ui.add_enabled(raw, egui::Button::new(tr!("Empreintes de l'image entière", "Whole image hashes"))).on_disabled_hover_text(tr!("Mode logique : pas d'image brute à hacher. Les empreintes des fichiers restent disponibles.", "Logical mode: no raw image to hash. File hashes remain available.")).on_hover_text(tr!("MD5, SHA-1 et SHA-256 du flux brut de l'image, comparés aux empreintes stockées (MD5, SHA-1, SHA-256) s'il y en a. Pour un conteneur AFF4, vérification de l'arbre d'empreintes qu'il stocke (flux, blocs, carte, image), des empreintes de ses fichiers logiques et des CRC de ses segments", "MD5, SHA-1 and SHA-256 of the image's raw stream, compared with the stored hashes (MD5, SHA-1, SHA-256) if any. For an AFF4 container, verification of the hash tree it stores (stream, blocks, map, image), of the hashes of its logical files and of the CRCs of its segments")).clicked() {
-                        self.start_image_hash();
-                        ui.close();
-                    }
-                    });
-                    if ui.button(tr!("Jeux d'empreintes (connus, à signaler)…", "Hash sets (known, notable)…")).on_hover_text(tr!("Importer des listes d'empreintes (NSRL, fichiers recherchés) et les comparer aux fichiers", "Import hash lists (NSRL, files sought) and compare them with the files")).clicked() {
-                        self.hashsets_open = true;
-                        ui.close();
-                    }
-                });
-                // Volumes chiffrés qu'un mot de passe peut ouvrir (FileVault, LUKS).
-                let locked: Vec<(usize, String)> = self.sh.ev.as_ref().map_or(Vec::new(), |ev| ev.volumes.iter().enumerate().filter(|(_, v)| v.is_locked()).map(|(i, v)| (i, v.title())).collect());
-                ui.add_enabled_ui(!locked.is_empty() && free, |ui| {
-                    let _ = ui.menu_button(tr!("Déverrouiller un volume chiffré", "Unlock an encrypted volume"), |ui| {
-                        for (i, title) in &locked {
-                            if ui.button(title).clicked() {
-                                self.sh.actions.push(Action::Unlock(*i));
-                                ui.close();
-                            }
-                        }
-                    })
-                    .response
-                    .on_disabled_hover_text(tr!("Aucun volume verrouillé qu'un mot de passe puisse ouvrir (FileVault sur APFS, LUKS).", "No locked volume that a password can open (FileVault on APFS, LUKS)."));
-                });
-                ui.separator();
-                let raw = self.sh.ev.as_ref().is_some_and(|ev| ev.has_raw_image());
-                ui.add_enabled_ui(has_image && raw && free, |ui| {
-                    ui.menu_button(tr!("Récupérer par carving", "Recover by carving"), |ui| {
-                        let active = self.sh.active_tab.and_then(|id| self.dock.iter_all_tabs().map(|(_, t)| t).find(|t| t.id == id));
-                        let current = active.and_then(|t| match &t.target {
-                            Target::Dir(v, _) | Target::File(v, _) => Some(*v as usize),
-                            _ => None,
-                        });
-                        let count = self.sh.ev.as_ref().map_or(0, |ev| ev.volumes.len());
-                        if ui.add_enabled(current.is_some(), egui::Button::new(tr!("Sur : le volume de l'onglet actif…", "On: the active tab's volume…"))).clicked() {
-                            self.carve_dialog.volumes = current.into_iter().collect();
-                            self.carve_dialog.open = true;
-                            ui.close();
-                        }
-                        // Les volumes où se trouve la sélection (à défaut, ce qui est choisi dans le panneau de gauche).
-                        let (selection, sel_label) = self.emprise(Scope::Selection);
-                        let sel_vols = self.sh.ev.as_ref().map_or_else(Vec::new, |ev| selection.volumes(ev));
-                        let sel_title = match sel_vols.as_slice() {
-                            [] => tr!("Sur : les volumes de la sélection…", "On: the volumes of the selection…").to_string(),
-                            [v] => trf!("Sur : le volume de la sélection ({})…", "On: the volume of the selection ({})…", self.sh.ev.as_ref().map_or_else(String::new, |ev| ev.volumes[*v].place())),
-                            v => trf!("Sur : les {} volumes de la sélection…", "On: the {} volumes of the selection…", v.len()),
-                        };
-                        if ui
-                            .add_enabled(!sel_vols.is_empty(), egui::Button::new(sel_title))
-                            .on_hover_text(trf!("Chaque volume où se trouve {sel_label}, en entier : le carving balaie l'espace libre d'un volume", "Each volume where {sel_label} is, in full: carving scans a volume's free space"))
-                            .on_disabled_hover_text(tr!("Rien n'est sélectionné, ni dans la liste ni dans le panneau de gauche", "Nothing is selected, neither in the list nor in the left panel"))
-                            .clicked()
-                        {
-                            self.carve_dialog.volumes = sel_vols;
-                            self.carve_dialog.open = true;
-                            ui.close();
-                        }
-                        if ui.button(tr!("Sur : tous les volumes…", "On: all volumes…")).clicked() {
-                            self.carve_dialog.volumes = (0..count).collect();
-                            self.carve_dialog.open = true;
-                            ui.close();
-                        }
-                        ui.weak(tr!("Fichiers rangés dans « $Carving », par fiabilité. Pour APFS, l'espace libre du conteneur.", "Files placed in “$Carving”, by reliability. For APFS, the container's free space."));
-                    });
-                });
-            });
-            ui.menu_button(tr!("Analyse", "Analysis"), |ui| {
-                ui.weak(tr!("Dernier traitement lancé de chaque sorte : un clic rouvre son résultat, déjà calculé. Un nouveau lancement remplace le précédent.", "Last task started of each kind: a click reopens its result, already computed. A new run replaces the previous one."));
-                ui.separator();
-                if self.analysis_item(ui, tr!("Analyse de l'OS", "OS analysis"), RunKind::Os, (!self.os_reports.is_empty()).then_some(self.os_debut.as_str())) {
-                    self.open_last(RunKind::Os);
-                    ui.close();
-                }
-                if self.analysis_item(ui, tr!("Éléments de navigation web", "Web browsing artifacts"), RunKind::Browser, (!self.browser_reports.is_empty()).then_some(self.nav_debut.as_str())) {
-                    self.open_last(RunKind::Browser);
-                    ui.close();
-                }
-                let title = match self.children_last.as_ref().map(|c| c.debut.as_str()).or(self.runs.get(RunKind::Expand).map(|r| r.debut.as_str())) {
-                    Some(d) => trf!("Objets enfants · lancée le {}", "Child objects · started on {}", when(d)),
-                    None => tr!("Objets enfants · aucune analyse lancée", "Child objects · no analysis started").to_string(),
-                };
-                ui.menu_button(title, |ui| {
-                    if self.analysis_item(ui, tr!("Ouvrir le bilan de l'extraction", "Open the extraction summary"), RunKind::Expand, self.children_last.as_ref().map(|c| c.debut.as_str())) {
-                        self.open_last(RunKind::Expand);
-                        ui.close();
-                    }
-                    let waiting = self.sh.crc_waiting;
-                    if ui
-                        .add_enabled(has_image, egui::Button::new(trf!("Analyse des entrées non traitées ({waiting})…", "Analysis of unprocessed entries ({waiting})…")))
-                        .on_hover_text(tr!("Entrées d'archive dont le CRC-32 n'a pas été vérifié à l'extraction : choisir celles à traiter", "Archive entries whose CRC-32 was not verified at extraction: choose those to process"))
-                        .on_disabled_hover_text(tr!("Aucune preuve ouverte.", "No evidence open."))
-                        .clicked()
-                    {
-                        self.crc_window.open = true;
-                        ui.close();
-                    }
-                });
-            });
-            ui.menu_button(tr!("Balises", "Tags"), |ui| {
-                let none = tr!("Aucune preuve ouverte.", "No evidence open.");
-                if ui
-                    .add_enabled(has_image, egui::Button::new(tr!("Ajouter une balise…", "Add a tag…")))
-                    .on_hover_text(tr!("Crée une balise et, si vous le voulez, la pose sur les éléments sélectionnés de l'onglet actif, fichiers ou dossiers", "Creates a tag and, if you wish, applies it to the selected items of the active tab, files or folders"))
-                    .on_disabled_hover_text(none)
-                    .clicked()
-                {
-                    let n = self.active_items().len();
-                    self.balise_add.show(n);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(has_image, egui::Button::new(tr!("Gérer les balises…", "Manage tags…")))
-                    .on_hover_text(tr!("Toutes les balises, avec leur nombre d'éléments : les afficher, les poser sur la sélection ou l'en retirer, les renommer, les supprimer", "All tags, with their item counts: show them, apply them to the selection or remove them from it, rename them, delete them"))
-                    .on_disabled_hover_text(none)
-                    .clicked()
-                {
-                    self.balise_manage.show();
-                    ui.close();
-                }
-                if has_image {
-                    let count = self.sh.balises().len();
-                    let tagged = self.sh.tags.values().filter(|b| !b.is_empty()).count();
-                    ui.separator();
-                    ui.weak(trf!("{count} balise(s), {tagged} élément(s) balisé(s)", "{count} tag(s), {tagged} tagged item(s)"))
-                        .on_hover_text(tr!("Ctrl+1 à Ctrl+9 posent les neuf premières balises (par ordre alphabétique) sur la sélection de l'onglet actif, fichiers et dossiers.", "Ctrl+1 to Ctrl+9 apply the first nine tags (in alphabetical order) to the active tab's selection, files and folders."));
-                }
-            });
-            ui.menu_button(tr!("Affichage", "View"), |ui| {
-                ui.checkbox(&mut self.show_left, tr!("Panneau de gauche (arborescence et filtres)", "Left panel (tree and filters)"));
-                ui.checkbox(&mut self.show_props, tr!("Panneau Propriétés", "Properties panel"));
-                ui.checkbox(&mut self.show_preview, tr!("Panneau Aperçu", "Preview panel"));
-                ui.checkbox(&mut self.show_log, tr!("Journal", "Log"));
-                if ui.checkbox(&mut self.dark, tr!("Thème sombre", "Dark theme")).changed() {
-                    theme::apply(ui.ctx(), self.dark);
-                    self.sh.pal = theme::palette(self.dark);
-                }
-            });
-            ui.menu_button(tr!("Réglages", "Settings"), |ui| {
-                if ui
-                    .button(tr!("Paramètres…", "Preferences…"))
-                    .on_hover_text(tr!("Outils externes (ffmpeg, libmpv), examen, fuseau horaire (Horodatage), vidéos, objets enfants, ressources, traitements automatiques", "External tools (ffmpeg, libmpv), examination, time zone (Timestamps), videos, child objects, resources, automatic processing"))
-                    .clicked()
-                {
-                    self.settings_window.open = true;
-                    ui.close();
-                }
-            });
-            ui.menu_button(tr!("Aide", "Help"), |ui| {
-                if ui.button(tr!("Manuel", "Manual")).clicked() {
-                    self.show_manual = true;
-                    ui.close();
-                }
-                if ui.button(tr!("À propos d'OExplore", "About OExplore")).clicked() {
-                    self.show_about = true;
-                    ui.close();
-                }
-                ui.separator();
-                // Chaque langue est nommée dans sa propre langue : on la
-                // reconnaît quelle que soit celle de l'interface.
-                ui.menu_button(tr!("Langue", "Language"), |ui| {
-                    for langue in Langue::TOUTES {
-                        if ui.radio(self.settings.langue == langue, langue.nom()).clicked() {
-                            self.changer_langue(langue);
-                            ui.close();
-                        }
-                    }
-                });
-            });
-        });
-    }
-
-    /// Fenêtre Aide > Manuel : ce que le logiciel prend en charge, et comment s'en servir.
-    fn manual_window(&mut self, ctx: &egui::Context) {
-        if !self.show_manual {
-            return;
-        }
-        let carving = oexplore_engine::carve::supported().iter().map(|t| oexplore_engine::sig::type_label(t.name)).collect::<Vec<_>>().join(", ");
-        egui::Window::new(tr!("Manuel d'OExplore", "OExplore manual"))
-            .open(&mut self.show_manual)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(620.0)
-            .default_height(560.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    let section = |ui: &mut egui::Ui, title: &str, lines: &[&str]| {
-                        ui.add_space(8.0);
-                        ui.strong(title);
-                        for l in lines {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("•");
-                                ui.label(*l);
-                            });
-                        }
-                    };
-                    ui.label(
-                        tr!("OExplore est une visionneuse forensique : elle ouvre une preuve numérique en lecture seule, \
-                         en parcourt les partitions et les fichiers, y compris effacés, et aide à les analyser sans jamais rien modifier.", "OExplore is a forensic viewer: it opens digital evidence read-only, browses its partitions and files, deleted ones included, and helps analyze them without ever modifying anything."),
-                    );
-                    section(
-                        ui,
-                        tr!("Ce qui peut être ouvert (menu Fichier)", "What can be opened (File menu)"),
-                        &[
-                            tr!("Image disque : dd / brut (y compris segmentée en .001, .002…), E01 (EnCase), AFF4, ISO, DMG non compressé.", "Disk image: dd / raw (including split into .001, .002…), E01 (EnCase), AFF4, ISO, uncompressed DMG."),
-                            tr!("AFF4 : standard 1.0 et suivants (Evimetry, pyaff4, c-aff4, Magnet, WinPmem…), images antérieures au standard (Evimetry 1.x-2.1, .af4), conteneur en dossier. Une image répartie sur plusieurs fichiers est reconstituée à partir des autres fichiers du même dossier ; s'il en manque un, l'ouverture est refusée plutôt que de montrer des zéros. Compressions zlib, deflate, snappy, LZ4 ou aucune ; toute autre est refusée. Les zones illisibles (UnreadableData) sont des erreurs d'acquisition, les zones non acquises (UnknownData) sont signalées. Les conteneurs de fichiers logiques (AFF4-L) s'ouvrent comme une arborescence ; un conteneur chiffré par mot de passe se déverrouille comme un volume chiffré.", "AFF4: standard 1.0 and later (Evimetry, pyaff4, c-aff4, Magnet, WinPmem…), pre-standard images (Evimetry 1.x-2.1, .af4), folder container. An image spread over several files is rebuilt from the other files in the same folder; if one is missing, opening is refused rather than showing zeros. zlib, deflate, snappy, LZ4 or no compression; any other is refused. Unreadable areas (UnreadableData) are acquisition errors, unacquired areas (UnknownData) are flagged. Logical file containers (AFF4-L) open as a tree; a password-encrypted container is unlocked like an encrypted volume."),
-                            tr!("Disques virtuels : VHD (fixe et dynamique), VHDX, VMDK (clairsemé, plat, streamOptimized, en plusieurs fichiers), QCOW2 (versions 2 et 3, grappes compressées zlib ou zstd comprises) et VDI (VirtualBox, dynamique ou fixe), lus tels que la machine virtuelle les voyait. Un disque de différenciation (instantané) dépend de son parent : il est refusé, c'est le parent qu'il faut ouvrir. Une grappe compressée abîmée se lit comme des zéros, comptés comme secteurs illisibles.", "Virtual disks: VHD (fixed and dynamic), VHDX, VMDK (sparse, flat, streamOptimized, in several files), QCOW2 (versions 2 and 3, zlib or zstd compressed clusters included) and VDI (VirtualBox, dynamic or fixed), read as the virtual machine saw them. A differencing disk (snapshot) depends on its parent: it is refused, it is the parent that must be opened. A damaged compressed cluster reads as zeros, counted as unreadable sectors."),
-                            tr!("Images disque Apple (DMG compressés, UDIF) : blocs zlib, bzip2, ADC, LZFSE, LZMA, bruts ou nuls, lus comme le disque qu'ils décrivent. Un bloc abîmé se lit comme des zéros, comptés comme secteurs illisibles. Un DMG chiffré est refusé, avec la raison.", "Apple disk images (compressed DMG, UDIF): zlib, bzip2, ADC, LZFSE, LZMA, raw or zero blocks, read as the disk they describe. A damaged block reads as zeros, counted as unreadable sectors. An encrypted DMG is refused, with the reason."),
-                            tr!("CD, DVD et images ISO : ISO 9660, avec Joliet (noms Unicode) et Rock Ridge (noms longs, droits, liens, dates POSIX, répertoires profonds relocalisés) ; l'image d'amorçage El Torito est exposée. Une image hybride (ISO et HFS+ ou MBR) montre ses partitions et le volume ISO 9660.", "CDs, DVDs and ISO images: ISO 9660, with Joliet (Unicode names) and Rock Ridge (long names, permissions, links, POSIX dates, relocated deep directories); the El Torito boot image is exposed. A hybrid image (ISO and HFS+ or MBR) shows its partitions and the ISO 9660 volume."),
-                            tr!("Dès l'ouverture, les anomalies de l'image sont signalées dans le journal et dans le rapport : image ou partition tronquée (plus courte que ce que déclarent la table de partitions ou le système de fichiers), série de segments incomplète (segment manquant au milieu d'une image brute, segments manquants à la fin d'un E01 : la fin absente est lue comme des zéros, comptés), secteurs que l'outil d'acquisition n'a pas pu lire (E01, AFF4), zones non acquises (AFF4). Une ouverture longue s'interrompt avec le bouton « Arrêter » de la barre d'état.", "From opening, the image's anomalies are reported in the log and in the report: truncated image or partition (shorter than what the partition table or file system declares), incomplete segment series (segment missing in the middle of a raw image, segments missing at the end of an E01: the absent end is read as zeros, counted), sectors the acquisition tool could not read (E01, AFF4), unacquired areas (AFF4). A long opening is interrupted with the status bar's “Stop” button."),
-                            tr!("Disque ou volume du poste : lu en direct, sous le système de fichiers et en lecture seule. Un secteur illisible, et même toute une zone abîmée, est lu comme des zéros, compté et situé, tant que le support répond ailleurs ; un support qui ne répond plus (retiré, accès refusé) arrête la lecture.", "Disk or volume of this computer: read directly, below the file system and read-only. An unreadable sector, and even a whole damaged area, is read as zeros, counted and located, as long as the medium responds elsewhere; a medium that no longer responds (removed, access denied) stops the reading."),
-                            tr!("Dossier en bas niveau : le volume qui porte le dossier est lu directement ; fichiers cachés, système et effacés compris.", "Folder at low level: the volume holding the folder is read directly; hidden, system and deleted files included."),
-                            tr!("Dossier en mode logique : les fichiers sont lus à travers le système d'exploitation. C'est la voie pour un disque chiffré déverrouillé (BitLocker, FileVault sur HFS+), mais sans fichiers effacés, sans espace non alloué et sans carving. Le parcours peut mettre à jour des dates d'accès sur le support : une fenêtre le rappelle avant l'ouverture.", "Folder in logical mode: files are read through the operating system. This is the way for an unlocked encrypted disk (BitLocker, FileVault on HFS+), but without deleted files, unallocated space or carving. Browsing may update access dates on the medium: a window reminds you of this before opening."),
-                            tr!("Le support examiné est protégé : OExplore refuse d'écrire (exports, affaire, rapport, listes) dans le dossier lu en mode logique, sur un volume du disque lu en direct ou sur une autre partition du même disque physique (et partout où il ne peut pas vérifier que la destination est ailleurs), ou sur l'un des fichiers de la preuve (segments .002 ou .E02, extents d'un VMDK, volumes d'un AFF4 réparti compris). Un lien symbolique est suivi jusqu'à ce qu'il désigne. Une écriture sur le même volume que le dossier examiné, hors de lui, est permise et notée au journal de la session. Ses propres réglages, OExplore ne les enregistre pas tant que la preuve ouverte porte leur dossier (triage du poste lui-même) : le journal le dit. Ses dossiers de travail (index, copies ouvertes avec le logiciel par défaut) sont créés privés, sous un nom tiré au hasard, dans le dossier des fichiers temporaires (à côté d'OExplore par défaut, voir Paramètres), que la garde vérifie avant chaque création. oexplore-cli et oexplore-carve appliquent la même règle.", "The examined medium is protected: OExplore refuses to write (exports, case, report, lists) into the folder read in logical mode, onto a volume of the disk read directly or onto another partition of the same physical disk (and wherever it cannot verify that the destination is elsewhere), or onto one of the evidence files (.002 or .E02 segments, extents of a VMDK, volumes of a split AFF4 included). A symbolic link is followed to what it points to. A write on the same volume as the examined folder, outside it, is allowed and noted in the session log. OExplore does not save its own settings while the open evidence holds their folder (triage of the computer itself): the log says so. Its working folders (index, copies opened with the default application) are created private, under a random name, in the temporary files folder (next to OExplore by default, see Preferences), which the guard checks before each creation. oexplore-cli and oexplore-carve apply the same rule."),
-                            tr!("Une seule preuve à la fois : pour en ouvrir une autre, fermez d'abord celle qui est ouverte.", "One evidence at a time: to open another, first close the one that is open."),
-                            tr!("Une image peut aussi être déposée sur la fenêtre, ou passée en argument au lancement.", "An image can also be dropped onto the window, or passed as an argument at launch."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Partitions et systèmes de fichiers", "Partitions and file systems"),
-                        &[
-                            tr!("Tables de partitions : MBR (avec partitions logiques), GPT et table Apple (APM). Les sommes de contrôle (CRC32) de l'en-tête et du tableau des entrées d'une GPT sont vérifiées, et la table comparée à sa copie de secours, en fin de disque : une table principale abîmée ou effacée est remplacée par sa copie de secours, une partition qui ne figure que dans celle-ci est ajoutée, et tout écart est noté. Une copie de secours restée derrière un MBR (reste d'une ancienne table) est signalée.", "Partition tables: MBR (with logical partitions), GPT and Apple table (APM). The checksums (CRC32) of a GPT's header and entry array are verified, and the table is compared with its backup copy, at the end of the disk: a damaged or erased primary table is replaced by its backup copy, a partition that only appears in the latter is added, and any discrepancy is noted. A backup copy left behind an MBR (remnant of an old table) is reported."),
-                            tr!("Systèmes de fichiers parcourus : NTFS, FAT12/16/32, exFAT, ext2/3/4, HFS+ et HFSX, APFS.", "File systems browsed: NTFS, FAT12/16/32, exFAT, ext2/3/4, HFS+ and HFSX, APFS."),
-                            tr!("APFS : tous les volumes d'un conteneur sont lus (Macintosh HD, Data, Preboot, Recovery, VM…), chacun comme un volume à part, sous leur partition. L'espace libre, commun aux volumes, est rattaché à l'entrée « conteneur APFS ».", "APFS: all volumes of a container are read (Macintosh HD, Data, Preboot, Recovery, VM…), each as a separate volume, under their partition. The free space, shared by the volumes, is attached to the “APFS container” entry."),
-                            tr!("APFS : les instantanés d'un volume (sauvegardes locales Time Machine, mises à jour de macOS…) sont parcourus chacun en entier, dans le dossier « $Instantanés » du volume. Ce qu'un instantané garde et que le volume n'a plus est marqué « Effacé », avec son contenu intact.", "APFS: a volume's snapshots (local Time Machine backups, macOS updates…) are each browsed in full, in the volume's “$Instantanés” folder (snapshots). What a snapshot keeps and the volume no longer has is marked “Deleted”, with its content intact."),
-                            tr!("HFS+ journalisé : un disque débranché ou un Mac arrêté sans démontage laisse des transactions en attente dans le journal. Elles sont rejouées en mémoire, comme macOS le ferait au montage, sans rien écrire sur la preuve ; les notes du volume le signalent.", "Journaled HFS+: a disk unplugged or a Mac shut down without unmounting leaves pending transactions in the journal. They are replayed in memory, as macOS would do on mounting, without writing anything to the evidence; the volume's notes say so."),
-                            tr!("Fichiers compressés par macOS (zlib, LZVN, LZFSE) : décompressés à la lecture, sur APFS comme sur HFS+. Fichiers compressés par NTFS (LZNT1) : décompressés à la lecture, comme le ferait Windows. Fichiers compressés par Windows 10 et 11 (WOF, CompactOS : XPRESS, LZX) : décompressés à la lecture ; seuls ceux de WIMBoot, dont les données sont dans un fichier WIM externe, restent vides.", "Files compressed by macOS (zlib, LZVN, LZFSE): decompressed when read, on APFS as on HFS+. Files compressed by NTFS (LZNT1): decompressed when read, as Windows would. Files compressed by Windows 10 and 11 (WOF, CompactOS: XPRESS, LZX): decompressed when read; only WIMBoot ones, whose data is in an external WIM file, remain empty."),
-                            tr!("NTFS : flux de données alternatifs, liens physiques (chaque nom supplémentaire, marqué « Autre nom »), taille initialisée (au-delà, la suite se lit en zéros, comme sous Windows), noms retrouvés dans l'espace libre des index de dossiers ($I30, sans contenu), enregistrements MFT à l'écriture interrompue (« Métadonnées incohérentes »). Un fichier très fragmenté s'étale sur plusieurs enregistrements : un enregistrement d'extension ne lui est rattaché que s'il lui appartient (même numéro de séquence, même état alloué ou effacé, cité par la liste d'attributs), et chaque fragment est placé à son rang ; un fragment manquant se lit en zéros comptés comme manquants, et le fichier est marqué « Métadonnées incohérentes ». Le journal des modifications ($UsnJrnl:$J : créations, renommages, effacements, avec leur date) est repris dans la chronologie de l'analyse du système et par la commande « usn » de oexplore-cli.", "NTFS: alternate data streams, hard links (each additional name, marked “Other name”), initialized size (beyond it, the rest reads as zeros, as on Windows), names found in the free space of folder indexes ($I30, without content), MFT records with an interrupted write (“Inconsistent metadata”). A highly fragmented file spreads over several records: an extension record is only attached to it if it belongs to it (same sequence number, same allocated or deleted state, cited by the attribute list), and each fragment is placed at its rank; a missing fragment reads as zeros counted as missing, and the file is marked “Inconsistent metadata”. The change journal ($UsnJrnl:$J: creations, renames, deletions, with their date) is included in the system analysis timeline and by oexplore-cli's “usn” command."),
-                            tr!("ext4 : la somme de contrôle de chaque inode est vérifiée quand le volume en porte ; un inode vivant dont la somme est fausse (altéré, ou écrit à moitié) est marqué « Métadonnées incohérentes ». Les extents alloués mais jamais écrits se lisent en zéros, comme le fait Linux ; leurs octets restent visibles en vue hexadécimale. FAT : les copies de la table d'allocation sont comparées, une divergence est notée.", "ext4: the checksum of each inode is verified when the volume has them; a live inode whose checksum is wrong (altered, or half-written) is marked “Inconsistent metadata”. Extents allocated but never written read as zeros, as Linux does; their bytes remain visible in hexadecimal view. FAT: the copies of the allocation table are compared, a divergence is noted."),
-                            tr!("Fichiers effacés : NTFS, FAT, exFAT et ext ; HFS+ d'après les nœuds libérés de son catalogue et les copies anciennes que garde son journal ; APFS d'après ses instantanés. Hors instantanés, APFS n'en garde pas d'entrée : le carving sur le conteneur reste la voie.", "Deleted files: NTFS, FAT, exFAT and ext; HFS+ from the freed nodes of its catalog and the old copies its journal keeps; APFS from its snapshots. Outside snapshots, APFS keeps no entry for them: carving on the container remains the way."),
-                            tr!("Propriétaire de chaque fichier : SID Windows sur NTFS (d'après $Secure, ou le descripteur propre au fichier), uid, gid et droits sur ext ; dans les propriétés et l'export de la liste. NTFS : le slack de la MFT (fin inutilisée de chaque enregistrement, restes d'anciens attributs) est réuni dans « $Slack MFT ». ext : attributs étendus (user, security, ACL), listés comme « fichier:attribut ».", "Owner of each file: Windows SID on NTFS (from $Secure, or the file's own descriptor), uid, gid and permissions on ext; in the properties and the list export. NTFS: the MFT slack (unused end of each record, remains of old attributes) is gathered in “$Slack MFT”. ext: extended attributes (user, security, ACL), listed as “file:attribute”."),
-                            tr!("Reconnus sans être parcourus : UDF, XFS, Btrfs, LVM, BitLocker, CoreStorage.", "Recognized without being browsed: UDF, XFS, Btrfs, LVM, BitLocker, CoreStorage."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Volumes chiffrés", "Encrypted volumes"),
-                        &[
-                            tr!("FileVault sur APFS : le volume s'ouvre avec le mot de passe d'un utilisateur autorisé, le mot de passe d'un disque externe chiffré, ou la clé de secours (XXXX-XXXX-…). Clic droit sur le volume verrouillé dans l'arbre, bouton « Déverrouiller » à sa racine, ou menu Traitements.", "FileVault on APFS: the volume opens with the password of an authorized user, the password of an encrypted external disk, or the recovery key (XXXX-XXXX-…). Right-click the locked volume in the tree, “Unlock” button at its root, or Processing menu."),
-                            tr!("LUKS1 et LUKS2 (Linux) : le volume s'ouvre avec sa phrase de passe (PBKDF2 ou Argon2 ; AES en XTS ou en CBC-ESSIV, secteurs de 512 à 4096 octets). Le contenu déchiffré est ensuite parcouru comme un volume ordinaire : fichiers effacés, espace non alloué et carving compris. oexplore-cli : --mdp.", "LUKS1 and LUKS2 (Linux): the volume opens with its passphrase (PBKDF2 or Argon2; AES in XTS or CBC-ESSIV, sectors of 512 to 4096 bytes). The decrypted content is then browsed like an ordinary volume: deleted files, unallocated space and carving included. oexplore-cli: --mdp."),
-                            tr!("Conteneur AFF4 chiffré (pyaff4) : il s'ouvre avec le mot de passe choisi à l'acquisition (PBKDF2-HMAC-SHA256, AES-XTS). Une enveloppe de clé par certificat (clé privée RSA) n'est pas prise en charge.", "Encrypted AFF4 container (pyaff4): it opens with the password chosen at acquisition (PBKDF2-HMAC-SHA256, AES-XTS). A key wrapped by certificate (RSA private key) is not supported."),
-                            tr!("L'indice du mot de passe et la liste des comptes autorisés sont affichés quand le volume les contient.", "The password hint and the list of authorized accounts are shown when the volume contains them."),
-                            tr!("Le secret ne sert qu'à calculer la clé, en mémoire : il n'est ni enregistré ni journalisé, et la preuve n'est pas modifiée.", "The secret only serves to compute the key, in memory: it is neither saved nor logged, and the evidence is not modified."),
-                            tr!("Clé liée au matériel du Mac (puce T2, Apple Silicon sans FileVault), iOS : ne s'ouvre pas hors de l'appareil ; utilisez le mode logique sur la machine déverrouillée.", "Key bound to the Mac's hardware (T2 chip, Apple Silicon without FileVault), iOS: does not open outside the device; use logical mode on the unlocked machine."),
-                            tr!("BitLocker, CoreStorage, VeraCrypt : détectés et décrits (algorithme, protecteurs), non déchiffrés.", "BitLocker, CoreStorage, VeraCrypt: detected and described (algorithm, protectors), not decrypted."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        "Navigation",
-                        &[
-                            tr!("Le panneau de gauche a deux onglets. « Arborescence » montre partitions, volumes et dossiers ; un clic ouvre l'élément dans l'onglet actif. Tout en haut, « Inclure les sous-dossiers » fait lister à l'onglet actif tout le contenu de son dossier, fichiers et sous-dossiers, à toute profondeur : un dossier s'y retrouve par le filtre « Nom » comme un fichier ; la colonne « Emplacement » dit alors où est chaque élément. La case cochée (ou une recherche en cours), l'arbre sélectionne ce dossier et tous ses sous-dossiers, à toute profondeur : on voit ce que la liste couvre. La cocher déplie le dossier dans l'arbre. Chaque onglet garde son propre réglage.", "The left panel has two tabs. “Tree” shows partitions, volumes and folders; a click opens the item in the active tab. At the very top, “Include subfolders” makes the active tab list all the content of its folder, files and subfolders, at any depth: a folder is found there by the “Name” filter like a file; the “Location” column then says where each item is. With the box checked (or a search running), the tree selects this folder and all its subfolders, at any depth: you see what the list covers. Checking it expands the folder in the tree. Each tab keeps its own setting."),
-                            tr!("L'arbre affiche tous les sous-dossiers d'un dossier déplié, sans limite, même par dizaines de milliers ; seules les lignes de la partie visible sont dessinées, ce qui le garde fluide.", "The tree shows all subfolders of an expanded folder, without limit, even by tens of thousands; only the rows of the visible part are drawn, which keeps it smooth."),
-                            tr!("« Filtres » règle la liste de l'onglet actif, avec en tête « Recherche dans le contenu » (les mots du texte indexé, voir plus bas), puis un filtre par colonne de la vue Liste, dans l'ordre des colonnes (dont celui de la colonne « Emplacement »), puis le tri des icônes. « Effacer tous les filtres », tout en haut, les remet tous à zéro. Chaque filtre n'est d'abord qu'une ligne à son nom ; un clic le déroule. Un filtre actif s'écrit en gras, avec à droite ce qu'il retient ; « Effacer ce filtre » le remet à zéro.", "“Filters” sets the active tab's list, with “Content search” first (the words of the indexed text, see below), then one filter per column of the List view, in column order (including that of the “Location” column), then the icon sorting. “Clear all filters”, at the very top, resets them all. Each filter is at first only a line bearing its name; a click expands it. An active filter is written in bold, with what it keeps on the right; “Clear this filter” resets it."),
-                            tr!("Un filtre qui attend un traitement est grisé, « traitement à lancer » à droite, tant que ce traitement n'a rien donné : Recherche dans le contenu (indexation du contenu), Entropie (détection des fichiers chiffrés), MD5 (calcul des empreintes), Jeu d'empreintes (un jeu importé, et les empreintes), Parenté (extraction des objets enfants). Déroulé, il dit lequel et propose le bouton qui le lance ; ses cases restent grisées. Il s'active dès que le résultat arrive, et au chargement d'une affaire où ce traitement avait été fait.", "A filter waiting for a task is grayed out, “task to run” on the right, as long as that task has produced nothing: Content search (content indexing), Entropy (encrypted file detection), MD5 (hash computation), Hash set (an imported set, and the hashes), Lineage (child object extraction). Expanded, it says which and offers the button that starts it; its boxes stay grayed out. It becomes active as soon as the result arrives, and when a case in which that task had been done is loaded."),
-                            tr!("Nom : texte, jokers ou expression régulière, sur le nom ou le chemin complet, et la même recherche dans toute l'image ; « Charger une liste (.txt)… » cherche à la place chaque ligne d'un fichier texte, lue selon le mode choisi (il suffit d'une). Taille : au moins, au plus. Type (signature) : en tête, une case « Dossiers » (le type que la colonne écrit « Dossier »), cochée pour garder les dossiers, à « - » pour ne garder que les fichiers ; avec « Inclure les sous-dossiers », tous ceux du dossier de l'onglet, à toute profondeur (un conteneur, même extrait, est un fichier). Puis une case par catégorie (images, vidéos, audio, documents, courriels, éléments de navigation web, pair à pair…). Comme dans tout filtre, il suffit d'une case cochée : « Dossiers » et « Images » cochées gardent les dossiers et les images ; un type de fichier coché sans « Dossiers » écarte les dossiers. Sous chaque catégorie cochée, une case par extension de ses fichiers, avec leur nombre, toutes vides au départ (toutes retenues) : cocher des extensions ne garde qu'elles, en mettre à « - » les écarte ; « Toutes » les vide de nouveau. Puis type reconnu par la signature, d'après l'extension seule, ou non reconnu. Créé et Modifié : du… au… (2024, 2024-03, 2024-03-15 ou 2024-03-15 14:30), comme la colonne montre les dates : en UTC, ou à l'heure du fuseau appliqué à la preuve (Réglages > Paramètres > Horodatage) ; les dates écrites à l'heure locale (FAT, exFAT, ZIP) sont comparées telles qu'écrites.", "Name: text, wildcards or regular expression, on the name or the full path, and the same search in the whole image; “Load a list (.txt)…” searches instead for each line of a text file, read according to the chosen mode (one is enough). Size: at least, at most. Type (signature): first, a “Folders” box (the type the column writes “Folder”), checked to keep folders, at “-” to keep only files; with “Include subfolders”, all those of the tab's folder, at any depth (a container, even extracted, is a file). Then one box per category (images, videos, audio, documents, emails, web browsing artifacts, peer-to-peer…). As in any filter, one checked box is enough: “Folders” and “Images” checked keep folders and images; a file type checked without “Folders” sets folders aside. Under each checked category, one box per extension of its files, with their count, all empty at first (all kept): checking extensions keeps only them, setting them to “-” sets them aside; “All” empties them again. Then type recognized by signature, from the extension only, or not recognized. Created and Modified: from… to… (2024, 2024-03, 2024-03-15 or 2024-03-15 14:30), as the column shows dates: in UTC, or in the time zone applied to the evidence (Settings > Preferences > Timestamps); dates written in local time (FAT, exFAT, ZIP) are compared as written."),
-                            tr!("État : présent, effacé, orphelin, carving, virtuel. Parenté : aucune, parent (conteneur dont les objets enfants ont été extraits) ou enfant (objet tiré d'un conteneur). Entropie : chiffrés, chaque verdict, conteneur possible, pas encore mesurée ; un bouton lance la mesure sur l'onglet. MD5 : début d'une ou plusieurs empreintes MD5, SHA-1 ou SHA-256 (une liste collée, une par ligne, est acceptée : il suffit d'une), empreinte calculée ou non, case « Doublons » ; un bouton calcule les empreintes de l'onglet. Intégrité : ignoré (tous les fichiers), complet ou incomplet. La colonne du même nom dit, pour chaque fichier, si tout son contenu est dans la preuve, ou combien d'octets manquent ; elle s'établit sans lire le contenu ni calculer d'empreinte, d'après les métadonnées du fichier (taille déclarée plus grande que ce qu'elles décrivent, emplacement perdu) et ce que l'on sait de l'image (données au-delà de sa fin, zones que l'outil d'acquisition n'a pas eues dans une E01 ou un AFF4, extents ou tables absents d'un disque virtuel, blocs compressés abîmés et secteurs illisibles déjà rencontrés). Un fichier carvé dont seul le début a été retrouvé est incomplet. Sur un disque lu en direct, un secteur illisible n'est connu qu'une fois lu. Ce qui manque se lit comme des zéros ; l'empreinte d'un fichier incomplet ne prouve rien du fichier d'origine. Emplacement : chemin du dossier contenant un texte, partition comprise ; la liste descend alors dans les sous-dossiers. Particularités : chaque particularité (cachés, attribut système, flux alternatifs, extension incohérente…).", "Status: present, deleted, orphan, carving, virtual. Lineage: none, parent (container whose child objects have been extracted) or child (object taken from a container). Entropy: encrypted, each verdict, possible container, not yet measured; a button starts the measurement on the tab. MD5: start of one or more MD5, SHA-1 or SHA-256 hashes (a pasted list, one per line, is accepted: one is enough), hash computed or not, “Duplicates” box; a button computes the tab's hashes. Integrity: ignored (all files), complete or incomplete. The column of the same name says, for each file, whether all its content is in the evidence, or how many bytes are missing; it is established without reading the content or computing a hash, from the file's metadata (declared size larger than what they describe, lost location) and what is known of the image (data beyond its end, areas the acquisition tool did not get in an E01 or an AFF4, extents or tables missing from a virtual disk, damaged compressed blocks and unreadable sectors already encountered). A carved file of which only the beginning was found is incomplete. On a disk read directly, an unreadable sector is only known once read. What is missing reads as zeros; the hash of an incomplete file proves nothing about the original file. Location: path of the containing folder containing a text, partition included; the list then goes down into subfolders. Flags: each flag (hidden, system attribute, alternate streams, inconsistent extension…)."),
-                            tr!("Les cases des filtres ont trois états. Vide : la case ne retient rien, tout est affiché. Cochée : seulement ses éléments (« Effacé » coché : les seuls éléments effacés). « Sauf », dessinée « - » : tout sauf ses éléments (« Effacé » à « - » : tout ce qui n'est pas effacé). Un clic passe de vide à cochée, puis à « - », puis de nouveau à vide (Espace de même, la case ayant le clavier) ; un clic droit la met tout de suite à « - », ou la vide si elle l'était. L'en-tête du filtre dit ce qu'il retient : « Effacé ; sauf Virtuel ». Les cases propres au réglage d'un filtre (« Recherche par regex », « Chemin complet », bornes de taille) n'ont que deux états.", "Filter boxes have three states. Empty: the box keeps nothing, everything is shown. Checked: only its items (“Deleted” checked: only deleted items). “Except”, drawn “-”: everything except its items (“Deleted” at “-”: everything that is not deleted). A click goes from empty to checked, then to “-”, then back to empty (Space likewise, when the box has the keyboard); a right-click sets it to “-” at once, or empties it if it was. The filter's header says what it keeps: “Deleted; except Virtual”. Boxes that only set up a filter (“Regex search”, “Full path”, size bounds) have only two states."),
-                            tr!("Les filtres se combinent : un élément doit les satisfaire tous. Dans un même filtre, il suffit d'une des cases cochées, et une seule case à « - » qu'il remplit l'écarte. Un filtre propre aux fichiers (taille, entropie, empreintes, intégrité, contenu, icônes seulement) écarte les dossiers quand il retient quelque chose (une case cochée, une borne, un texte) ; une case à « - » seule les laisse : un dossier n'est ni chiffré, ni un doublon. Dans le filtre Type, c'est la case « Dossiers » qui en décide : cochée, ils restent ; à « - », ils sont écartés ; vide, un type de fichier coché les écarte, un type à « - » seul les laisse. Chaque onglet garde ses propres filtres ; leur nombre est rappelé sur l'onglet « Filtres » et dans la barre de l'onglet.", "Filters combine: an item must satisfy them all. Within one filter, one of the checked boxes is enough, and a single box at “-” that it fills sets it aside. A filter specific to files (size, entropy, hashes, integrity, content, icons only) sets folders aside when it keeps something (a checked box, a bound, a text); a box at “-” alone leaves them: a folder is neither encrypted nor a duplicate. In the Type filter, the “Folders” box decides: checked, they stay; at “-”, they are set aside; empty, a checked file type sets them aside, a type at “-” alone leaves them. Each tab keeps its own filters; their number is shown on the “Filters” tab and in the tab's bar."),
-                            tr!("Chaque partition et chaque dossier de l'arbre indique entre parenthèses le nombre de fichiers qu'il contient, sous-dossiers compris (l'espace non alloué n'est pas compté).", "Each partition and each folder of the tree shows in parentheses the number of files it contains, subfolders included (unallocated space is not counted)."),
-                            tr!("Au clavier, les touches vont au dernier panneau cliqué, l'arbre ou l'onglet : ↑ ↓ passent d'un élément à l'autre (← → aussi dans les vignettes), Maj+flèche étend la sélection, Début, Fin, Page précédente et Page suivante vont plus loin, Entrée ouvre l'élément, Retour arrière remonte au dossier parent.", "With the keyboard, keys go to the last panel clicked, the tree or the tab: ↑ ↓ move from one item to another (← → also in thumbnails), Shift+arrow extends the selection, Home, End, Page Up and Page Down go further, Enter opens the item, Backspace goes up to the parent folder."),
-                            tr!("Dans l'arbre, → déplie un dossier puis descend dans son contenu, ← le replie ou remonte au dossier parent ; chaque ligne atteinte s'ouvre dans l'onglet actif.", "In the tree, → expands a folder then goes down into its content, ← collapses it or goes up to the parent folder; each row reached opens in the active tab."),
-                            tr!("Plusieurs onglets peuvent être ouverts côte à côte.", "Several tabs can be open side by side."),
-                            tr!("Le panneau Propriétés (à droite) détaille le fichier sélectionné : état, taille, dates, emplacement, type, entropie, EXIF et empreintes.", "The Properties panel (on the right) details the selected file: status, size, dates, location, type, entropy, EXIF and hashes."),
-                            tr!("Sans fichier sélectionné dans la liste, le panneau Propriétés décrit ce que désigne l'arborescence de gauche. Le disque (clic sur la première ligne) : format, taille, table de partitions, taille de secteur et nombre de secteurs, géométrie CHS (cylindres, têtes, secteurs par piste), type de support, métadonnées d'acquisition. Un volume : système de fichiers, début et taille (en octets et en secteurs), taille de cluster, espace non alloué, et ce que dit son secteur d'amorçage ou son superbloc (secteurs par cluster, numéro de série, MFT, inodes, groupes de blocs, dates, fonctions activées…). Un dossier : son contenu, direct et complet, ses dates, puis son volume et son disque. Un clic sur un fichier de la liste revient à ses propriétés.", "With no file selected in the list, the Properties panel describes what the left tree designates. The disk (click on the first row): format, size, partition table, sector size and number of sectors, CHS geometry (cylinders, heads, sectors per track), media type, acquisition metadata. A volume: file system, start and size (in bytes and in sectors), cluster size, unallocated space, and what its boot sector or superblock says (sectors per cluster, serial number, MFT, inodes, block groups, dates, enabled features…). A folder: its content, direct and complete, its dates, then its volume and its disk. A click on a file in the list returns to its properties."),
-                            tr!("La géométrie CHS n'est donnée que lue : section « volume » d'un E01, pied d'un VHD, descripteur d'un VMDK, en-tête d'un VDI, adresses CHS d'une table MBR, ou pilote d'un support lu en direct ; chaque valeur dit sa source. Une image brute sans table MBR, ou dont la table ne porte pas d'adresses CHS, n'en a pas : rien n'est alors supposé. La vue de l'image entière et le rapport d'examen reprennent ces renseignements.", "CHS geometry is only given when read: “volume” section of an E01, footer of a VHD, descriptor of a VMDK, header of a VDI, CHS addresses of an MBR table, or driver of a medium read directly; each value states its source. A raw image without an MBR table, or whose table carries no CHS addresses, has none: nothing is then assumed. The whole image view and the examination report include this information."),
-                            tr!("Le panneau Aperçu, au-dessus des Propriétés, montre le fichier sélectionné avec le lecteur adapté à son type ; une vidéo y apparaît d'abord par sa vignette, celle de la vue Icônes (image ou planche de scènes), jusqu'à « Lire » ; sa hauteur se règle en faisant glisser sa bordure, et le menu Affichage le masque.", "The Preview panel, above the Properties, shows the selected file with the viewer suited to its type; a video first appears there as its thumbnail, that of the Icons view (image or contact sheet of scenes), until “Play”; its height is set by dragging its border, and the View menu hides it."),
-                            tr!("Vue Liste : un clic sur le titre d'une colonne trie la liste, un second clic inverse l'ordre ; faire glisser un titre déplace sa colonne. Un clic droit sur les titres, ou le bouton « Colonnes » de la barre d'outils, choisit les colonnes affichées (dont les dates de création et de modification) et leur ordre, pour tous les onglets. « Emplacement » donne le dossier de chaque fichier, volume compris (utile quand la liste mêle plusieurs dossiers : sous-dossiers inclus, recherche, onglet de résultat) ; « Particularités » ses attributs (caché, système, flux alternatif, extension trompeuse…), ou dans un onglet de résultat ce qui l'y a fait figurer. Ces réglages, largeurs comprises, sont retrouvés au lancement suivant.", "List view: a click on a column title sorts the list, a second click reverses the order; dragging a title moves its column. A right-click on the titles, or the toolbar's “Columns” button, chooses the columns shown (including creation and modification dates) and their order, for all tabs. “Location” gives the folder of each file, volume included (useful when the list mixes several folders: subfolders included, search, result tab); “Flags” its attributes (hidden, system, alternate stream, misleading extension…), or in a result tab what made it appear there. These settings, widths included, are restored at the next launch."),
-                            tr!("Vue Liste, clic droit sur une cellule : le menu de l'élément propose en tête « Copier « … » », qui met dans le presse-papiers le texte de cette cellule en entier, tel qu'il s'affiche (nom complet même tronqué à l'écran, date au format et au fuseau du moment, empreinte, balise, emplacement…). Grisé pour une cellule vide.", "List view, right-click on a cell: the item's menu offers first “Copy “…””, which puts the whole text of this cell on the clipboard, as displayed (full name even if truncated on screen, date in the current format and time zone, hash, tag, location…). Grayed out for an empty cell."),
-                            tr!("Dates : en UTC, à la précision du système de fichiers (jusqu'à 100 ns pour NTFS, la nanoseconde pour ext4 et APFS, 2 s pour FAT), le détail en infobulle. Avec un fuseau appliqué à la preuve (Réglages > Paramètres > Horodatage), les dates enregistrées en UTC sont montrées à son heure, suivies de leur décalage (« 2024-03-15 14:30:00 +01:00 » ; « … UTC+01:00 » dans l'infobulle, les propriétés et les exports). Le format des dates (« JJ/MM/AAAA HH:MM:SS »…) se choisit dans le même onglet, et vaut pour toute l'interface ; les filtres de dates se saisissent dans le même ordre. FAT, certaines dates exFAT et ZIP n'enregistrent pas le fuseau : leurs dates sont dites « heure locale du poste d'origine » et montrées telles qu'écrites, jamais converties, avec ou sans fuseau appliqué. Colonnes masquées par défaut : Accédé, Changé (métadonnées), Référence (MFT, inode), SHA-256, Jeu d'empreintes.", "Dates: in UTC, at the file system's precision (up to 100 ns for NTFS, the nanosecond for ext4 and APFS, 2 s for FAT), the detail in a tooltip. With a time zone applied to the evidence (Settings > Preferences > Timestamps), dates recorded in UTC are shown in its time, followed by their offset (“2024-03-15 14:30:00 +01:00”; “… UTC+01:00” in the tooltip, the properties and the exports). The date format (“DD/MM/YYYY HH:MM:SS”…) is chosen in the same tab, and applies to the whole interface; date filters are entered in the same order. FAT, some exFAT dates and ZIP do not record the time zone: their dates are called “local time of the original computer” and shown as written, never converted, with or without a time zone applied. Columns hidden by default: Accessed, Changed (metadata), Reference (MFT, inode), SHA-256, Hash set."),
-                            tr!("Le panneau Propriétés montre aussi, pour NTFS, les quatre dates de $FILE_NAME à côté de celles de $STANDARD_INFORMATION, et signale ce qui évoque une date retouchée (création antérieure à celle de $FILE_NAME, dates sans fraction de seconde). La taille allouée y est donnée : au-delà du contenu, le slack et les zones non écrites se lisent en vue hexadécimale.", "The Properties panel also shows, for NTFS, the four $FILE_NAME dates next to those of $STANDARD_INFORMATION, and flags what suggests a tampered date (creation earlier than that of $FILE_NAME, dates without fractions of a second). The allocated size is given there: beyond the content, the slack and the unwritten areas can be read in hexadecimal view."),
-                            tr!("La colonne « État » distingue fichiers présents, effacés, orphelins, virtuels ; la colonne « Parenté » dit si un élément est un conteneur extrait (Parent), un objet tiré d'un conteneur (Enfant), ou ni l'un ni l'autre (Aucune). La couleur n'est jamais le seul signal.", "The “Status” column distinguishes present, deleted, orphan and virtual files; the “Lineage” column says whether an item is an extracted container (Parent), an object taken from a container (Child), or neither (None). Color is never the only signal."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Aperçu des fichiers", "File preview"),
-                        &[
-                            tr!("Images : JPEG, PNG, GIF, BMP, WebP, TIFF, ICO, HEIF / HEIC (photos d'iPhone et d'appareils récents) et AVIF, avec vignettes. L'AVIF est décodé par OExplore lui-même, pixels identiques à libavif : de 8 à 12 bits, du monochrome au 4:4:4, transparence, grilles, découpe, rotation et miroir compris (pas les images AVIF en couches, rares).", "Images: JPEG, PNG, GIF, BMP, WebP, TIFF, ICO, HEIF / HEIC (photos from iPhones and recent devices) and AVIF, with thumbnails. AVIF is decoded by OExplore itself, pixels identical to libavif: from 8 to 12 bits, from monochrome to 4:4:4, transparency, grids, cropping, rotation and mirroring included (not layered AVIF images, which are rare)."),
-                            tr!("L'orientation enregistrée par l'appareil (EXIF) est appliquée : une photo prise en portrait s'affiche droite. Un damier rend la transparence visible.", "The orientation recorded by the device (EXIF) is applied: a photo taken in portrait displays upright. A checkerboard makes transparency visible."),
-                            tr!("Une image démesurée (plus de 400 millions de pixels) est refusée d'après son seul en-tête, sans être décodée.", "An oversized image (more than 400 million pixels) is refused from its header alone, without being decoded."),
-                            tr!("PDF : rendu page par page.", "PDF: rendered page by page."),
-                            tr!("Audio et vidéo : lecteur intégré si libmpv est installé, sinon vidéo muette par ffmpeg. Réglages > Paramètres dit lesquels ont été trouvés sur le poste. ffmpeg, ffprobe et libmpv sont cherchés d'abord à côté de l'exécutable d'OExplore (son dossier, puis ses sous-dossiers ffmpeg, ffmpeg/bin et mpv), puis là où le système les trouve ; un outil trouvé mais inutilisable est signalé avec la raison.", "Audio and video: built-in player if libmpv is installed, otherwise silent video through ffmpeg. Settings > Preferences says which were found on this computer. ffmpeg, ffprobe and libmpv are searched for first next to the OExplore executable (its folder, then its ffmpeg, ffmpeg/bin and mpv subfolders), then where the system finds them; a tool found but unusable is reported with the reason."),
-                            tr!("Vidéos dans les vues Vignettes et Pages : une planche de plusieurs scènes réparties sur la durée, 6 par défaut, ou une seule image ; voir Réglages > Paramètres. Pour le H.264 (images clés intra, de 8 à 14 bits, du monochrome au 4:4:4 et au RVB, sans perte compris, progressives ou entrelacées), le HEVC (vidéos d'iPhone), le MPEG-1 et le MPEG-2 (DVD, TNT, caméscopes), le MPEG-4 Part 2 (DivX, XviD, anciens téléphones), le H.263 (3GP des téléphones, visioconférence), le Sorenson Spark (anciens FLV), les MPEG-4 de Microsoft (DivX 3), les WMV 7 et 8, le WMV 9 et le VC-1 (images intra des profils simple, principal et avancé, progressives ou entrelacées ; Blu-ray, HD DVD, anciens enregistrements Windows Media), le DV (caméscopes MiniDV, DVCAM, DVCPRO, DVCPRO HD), l'Apple ProRes (montage, 4444 compris), le VP8 et le VP9 (WebM, YouTube ; de 8 à 12 bits, du 4:2:0 au 4:4:4 et au RVB), le Theora (Ogg ; du 4:2:0 au 4:4:4), les RealVideo 1, G2, 8, 9 et 10 (fichiers RealMedia .rm et .rmvb des années 2000, images intra), l'AV1 (YouTube, Netflix, téléphones récents ; de 8 à 12 bits, du monochrome au 4:4:4, grain de film compris), le VP6 (vidéos Flash des années 2000, transparence comprise), le Cinepak (CD-ROM et vidéos des années 1990, palette comprise) et le MJPEG, en MP4, MOV, 3GP (fragmentés compris), MKV, WebM, AVI, MPEG-TS, M2TS, MPEG-PS (DVD, Vidéo CD, caméscopes, enregistreurs Hikvision), FLV, enregistrements Dahua (.dav), WMV/ASF, RealMedia (.rm, .rmvb), MXF (caméras professionnelles), DV brut (.dv), Ogg (.ogv, Theora et VP8), IVF ou en flux brut (.264, .265, .m2v, .m4v), OExplore décode lui-même des images clés, en Rust et dans un processus confiné, sans ffmpeg et même en mode strict ; les images identiques sont omises. Une image entrelacée dont la seconde trame n'est pas intra est complétée par interpolation. Pour les autres vidéos (RealVideo 11, Indeo, WMV 9 aux images intra « X8 » ou à résolution réduite…), ffmpeg est nécessaire.", "Videos in the Thumbnails and Pages views: a contact sheet of several scenes spread over the duration, 6 by default, or a single image; see Settings > Preferences. For H.264 (intra keyframes, from 8 to 14 bits, from monochrome to 4:4:4 and RGB, lossless included, progressive or interlaced), HEVC (iPhone videos), MPEG-1 and MPEG-2 (DVD, DVB-T, camcorders), MPEG-4 Part 2 (DivX, XviD, old phones), H.263 (phone 3GP, videoconferencing), Sorenson Spark (old FLV), Microsoft MPEG-4 (DivX 3), WMV 7 and 8, WMV 9 and VC-1 (intra frames of the simple, main and advanced profiles, progressive or interlaced; Blu-ray, HD DVD, old Windows Media recordings), DV (MiniDV, DVCAM, DVCPRO, DVCPRO HD camcorders), Apple ProRes (editing, 4444 included), VP8 and VP9 (WebM, YouTube; from 8 to 12 bits, from 4:2:0 to 4:4:4 and RGB), Theora (Ogg; from 4:2:0 to 4:4:4), RealVideo 1, G2, 8, 9 and 10 (RealMedia .rm and .rmvb files from the 2000s, intra frames), AV1 (YouTube, Netflix, recent phones; from 8 to 12 bits, from monochrome to 4:4:4, film grain included), VP6 (Flash videos from the 2000s, transparency included), Cinepak (CD-ROMs and videos from the 1990s, palette included) and MJPEG, in MP4, MOV, 3GP (fragmented included), MKV, WebM, AVI, MPEG-TS, M2TS, MPEG-PS (DVD, Video CD, camcorders, Hikvision recorders), FLV, Dahua recordings (.dav), WMV/ASF, RealMedia (.rm, .rmvb), MXF (professional cameras), raw DV (.dv), Ogg (.ogv, Theora and VP8), IVF or as a raw stream (.264, .265, .m2v, .m4v), OExplore decodes keyframes itself, in Rust and in a confined process, without ffmpeg and even in strict mode; identical images are omitted. An interlaced image whose second field is not intra is completed by interpolation. For other videos (RealVideo 11, Indeo, WMV 9 with “X8” intra frames or reduced resolution…), ffmpeg is required."),
-                            tr!("Texte, JSON (mis en forme), HTML (texte extrait ou source, jamais interprété).", "Text, JSON (formatted), HTML (extracted text or source, never interpreted)."),
-                            tr!("Documents bureautiques et archives : voir les deux sections suivantes.", "Office documents and archives: see the next two sections."),
-                            tr!("Vue hexadécimale pour tout fichier, y compris non reconnu. Une ligne d'en-tête nomme les colonnes : pour un fichier, l'offset dans la partition (d'après ses extents ; « creux », « non écrit », ou * quand la ligne passe d'un fragment à un autre), puis l'offset dans le fichier, les données en hexadécimal et en ASCII.", "Hexadecimal view for any file, including unrecognized ones. A header line names the columns: for a file, the offset in the partition (from its extents; “sparse”, “unwritten”, or * when the line passes from one fragment to another), then the offset in the file, the data in hexadecimal and in ASCII."),
-                            tr!("Vues Vignettes et Pages : tout fichier dont le panneau Aperçu montre quelque chose a sa vignette, faite d'après le même contenu. Images (toutes celles que l'Aperçu décode, HEIC compris), PDF (première page) et vidéos ; texte et code (premières lignes, en chasse fixe), HTML (texte extrait, jamais interprété), JSON (mis en forme) ; documents bureautiques (le début du texte avec ses titres, listes et tableaux, la première feuille d'un classeur, la première diapositive d'une présentation) ; conteneurs (premières entrées de l'inventaire ; fichiers rangés dans les cellules d'une base) ; courriels (objet, expéditeur, destinataires et début du message ; premiers messages d'une boîte mbox ; dossiers d'une boîte Outlook) ; éléments de navigation web (les plus récents). Ces vignettes sont des pages dessinées par OExplore, un bandeau de couleur nommant le format ; elles ne portent pas de date. Fichiers audio : la pochette qu'ils portent (MP3, FLAC, M4A, Ogg), sinon une carte de leurs étiquettes (titre, artiste, album, année) et de leur durée, lues sans outil externe ; rien s'ils n'en portent aucune. Le type est vérifié au contenu au moment de faire la vignette : un PNG nommé « .bin » a la sienne, du texte nommé « .jpg » une page de texte. Pas de vignette pour un document lu en entier de plus de 96 Mio (bureautique, base de navigateur, archive sans répertoire central) : l'Aperçu, lui, le montre.", "Thumbnails and Pages views: any file for which the Preview panel shows something has its thumbnail, made from the same content. Images (all those the Preview decodes, HEIC included), PDF (first page) and videos; text and code (first lines, in fixed width), HTML (extracted text, never interpreted), JSON (formatted); office documents (the start of the text with its headings, lists and tables, the first sheet of a workbook, the first slide of a presentation); containers (first entries of the inventory; files stored in the cells of a database); emails (subject, sender, recipients and start of the message; first messages of an mbox mailbox; folders of an Outlook mailbox); web browsing artifacts (the most recent). These thumbnails are pages drawn by OExplore, a colored band naming the format; they bear no date. Audio files: the cover art they carry (MP3, FLAC, M4A, Ogg), otherwise a card of their tags (title, artist, album, year) and their duration, read without an external tool; nothing if they carry none. The type is checked against the content when making the thumbnail: a PNG named “.bin” has its own, text named “.jpg” a page of text. No thumbnail for a document read in full larger than 96 MiB (office, browser database, archive without central directory): the Preview shows it, though."),
-                            tr!("Vues Vignettes et Pages : chaque vignette porte en haut à gauche son numéro dans la liste, qui se poursuit d'une page à l'autre, pour retrouver où l'on s'était arrêté (dans l'ordre de tri et avec les filtres du moment).", "Thumbnails and Pages views: each thumbnail bears in its top left corner its number in the list, which continues from one page to the next, to find where you left off (in the current sort order and with the current filters)."),
-                            tr!("Rien de ce qui vient de la preuve n'est exécuté ni ne déclenche d'accès réseau. ffmpeg et libmpv ne reçoivent le fichier que par le service local d'OExplore : protocoles et formats sont restreints à une liste fermée, si bien qu'une liste de lecture (HLS, DASH), un fichier SDP ou « concat » déguisés en vidéo ne peuvent ouvrir ni connexion vers l'extérieur ni autre fichier ; un OExplore administrateur les lance comme un autre : sous Linux et macOS ils perdent ces droits (compte de l'utilisateur qui a appelé sudo, ou nobody), sous Windows ils les gardent, ce que le journal et Réglages > Paramètres > Outils rappellent. libmpv, qui décode dans OExplore même, a les droits d'OExplore, y compris sur un disque lu en direct. Les lecteurs externes n'écrivent que dans leurs réglages, les dossiers temporaires, l'affichage et le son (Linux). Le service local ne sert que le compte d'OExplore et celui de ses outils (Linux). Le mode strict (Réglages > Paramètres) ne confie rien de la preuve à un outil externe.", "Nothing that comes from the evidence is executed or triggers network access. ffmpeg and libmpv only receive the file through OExplore's local service: protocols and formats are restricted to a closed list, so that a playlist (HLS, DASH), an SDP or “concat” file disguised as a video can open neither an outside connection nor another file; an OExplore running as administrator launches them like any other: on Linux and macOS they lose these rights (account of the user who called sudo, or nobody), on Windows they keep them, which the log and Settings > Preferences > Tools point out. libmpv, which decodes inside OExplore itself, has OExplore's rights, including on a disk read directly. External players only write to their settings, temporary folders, display and sound (Linux). The local service only serves OExplore's account and that of its tools (Linux). Strict mode (Settings > Preferences) entrusts nothing from the evidence to an external tool."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Documents bureautiques", "Office documents"),
-                        &[
-                            tr!("Word : DOCX, DOCM, DOTX et DOC (97-2003, et Word 6/95). Excel : XLSX, XLSM et XLS (97-2003, et 5/95). PowerPoint : PPTX, PPSX et PPT (97-2003). LibreOffice et OpenOffice : ODT, ODS, ODP, ODG. RTF.", "Word: DOCX, DOCM, DOTX and DOC (97-2003, and Word 6/95). Excel: XLSX, XLSM and XLS (97-2003, and 5/95). PowerPoint: PPTX, PPSX and PPT (97-2003). LibreOffice and OpenOffice: ODT, ODS, ODP, ODG. RTF."),
-                            tr!("Vue Fichier : le texte avec ses titres, listes et tableaux ; chaque feuille de calcul avec ses numéros de ligne et ses lettres de colonne, dates et nombres comme dans le tableur ; chaque diapositive avec ses notes du présentateur. Un document de plusieurs parties (feuilles, diapositives) se parcourt partie par partie.", "File view: the text with its headings, lists and tables; each spreadsheet with its row numbers and column letters, dates and numbers as in the spreadsheet application; each slide with its speaker notes. A document of several parts (sheets, slides) is browsed part by part."),
-                            tr!("Propriétés du document : titre, auteur, dernier auteur, dates de création, de modification et d'impression, révision, temps d'édition, application, société, modèle.", "Document properties: title, author, last author, creation, modification and print dates, revision, editing time, application, company, template."),
-                            tr!("Ce qui intéresse l'enquête est signalé : feuilles et diapositives masquées (affichées, marquées « masquée »), diapositives retirées de la présentation mais restées dans le fichier, texte supprimé que garde le suivi des modifications (entre ⟦ ⟧), commentaires avec leur auteur et leur date, en-têtes et pieds de page, notes, macros VBA, objets incorporés.", "What matters to the investigation is flagged: hidden sheets and slides (shown, marked “hidden”), slides removed from the presentation but still in the file, deleted text kept by change tracking (between ⟦ ⟧), comments with their author and date, headers and footers, notes, VBA macros, embedded objects."),
-                            tr!("Rien n'est exécuté : ni macro, ni champ, ni lien externe, ni objet incorporé. Un document protégé par mot de passe est signalé comme chiffré ; son contenu n'est pas affiché.", "Nothing is executed: no macro, field, external link or embedded object. A password-protected document is reported as encrypted; its content is not shown."),
-                            tr!("Les images, parties internes et objets incorporés d'un document sont ses objets enfants : bouton « Extraire les objets enfants » de la vue Fichier.", "A document's images, internal parts and embedded objects are its child objects: “Extract child objects” button of the File view."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Conteneurs et objets enfants", "Containers and child objects"),
-                        &[
-                            tr!("Un conteneur est un fichier qui en porte d'autres : ZIP et ses dérivés (JAR, APK, IPA, EPUB, extensions Chrome et Firefox, et les documents DOCX, XLSX, PPTX, ODT…), 7-Zip, TAR (ancien format compris), gzip, bzip2, XZ, LZMA, lzip, Zstandard, LZ4, Snappy, LZFSE d'Apple, jsonlz4 de Firefox, sauvegardes Android (adb backup), paquets .deb (ar) et RPM, archives cpio, fichiers OLE (Office 97-2003, MSI), messages Outlook (.msg) et EML, boîtes mbox, images de disques et de volumes, et les bases de données qui gardent des fichiers (ci-dessous). Un conteneur se reconnaît à son contenu, comme pour l'identification des types : une image disque ou une archive renommée s'ouvre aussi. Une sauvegarde Android chiffrée garde ses octets tels quels.", "A container is a file that carries others: ZIP and its derivatives (JAR, APK, IPA, EPUB, Chrome and Firefox extensions, and DOCX, XLSX, PPTX, ODT… documents), 7-Zip, TAR (old format included), gzip, bzip2, XZ, LZMA, lzip, Zstandard, LZ4, Snappy, Apple LZFSE, Firefox jsonlz4, Android backups (adb backup), .deb (ar) and RPM packages, cpio archives, OLE files (Office 97-2003, MSI), Outlook (.msg) and EML messages, mbox mailboxes, disk and volume images, and the databases that keep files (below). A container is recognized by its content, as for type identification: a renamed disk image or archive opens too. An encrypted Android backup keeps its bytes as they are."),
-                            tr!("Archives chiffrées, 7-Zip (AES-256) et ZIP (chiffrement traditionnel ZipCrypto, AES de WinZip de 128, 192 ou 256 bits) : leurs mots de passe se donnent dans Traitements > Mots de passe des archives. Chacun est essayé dans l'ordre ; le bon n'est retenu que vérifié sur tout le contenu déchiffré (CRC-32, ou code d'authentification HMAC-SHA1 de l'AES de WinZip), un mauvais ne donne jamais de fausse lecture. Un mot de passe accentué est essayé dans les codages des outils qui chiffrent (UTF-8, pages de code 850 et 437 de l'Explorateur Windows et des outils DOS, Windows-1252). Une archive dont seul le contenu est chiffré est inventoriée sans mot de passe (noms, tailles, dates) ; ses fichiers, marqués « Chiffré dans l'archive » (colonne Particularités), se lisent dès qu'un mot de passe qui convient est donné. Une entrée ZIP altérée après chiffrement ne se lit pas, même avec le bon mot de passe : le message le dit. Une archive 7-Zip dont la liste des fichiers est chiffrée n'a d'objets enfants qu'avec son mot de passe : l'ajouter la rouvre. Les mots de passe sont gardés en mémoire le temps de la session, ni enregistrés ni écrits au journal, où ils n'apparaissent que par leur numéro ; ils servent aussi au chargement d'une affaire, s'ils sont donnés avant. Le chiffrement fort de PKWARE (rare) n'est pas pris en charge : ces entrées gardent leurs octets tels quels.", "Encrypted archives, 7-Zip (AES-256) and ZIP (traditional ZipCrypto encryption, 128, 192 or 256-bit WinZip AES): their passwords are given in Processing > Archive passwords. Each one is tried in order; the right one is only kept once verified on all the decrypted content (CRC-32, or HMAC-SHA1 authentication code of WinZip AES), a wrong one never gives a false reading. A password with accented characters is tried in the encodings of the tools that encrypt (UTF-8, code pages 850 and 437 of Windows Explorer and DOS tools, Windows-1252). An archive whose content alone is encrypted is inventoried without a password (names, sizes, dates); its files, marked “Encrypted in the archive” (Flags column), can be read as soon as a suitable password is given. A ZIP entry altered after encryption cannot be read, even with the right password: the message says so. A 7-Zip archive whose file list is encrypted only has child objects with its password: adding it reopens the archive. Passwords are kept in memory for the session, neither saved nor written to the log, where they only appear by their number; they also serve when loading a case, if given beforehand. PKWARE strong encryption (rare) is not supported: these entries keep their bytes as they are."),
-                            tr!("Bases de données : la recherche des objets enfants les fouille toujours, sans option à cocher. Base SQLite (navigateurs, messageries, applications mobiles, catalogues de photos) : chaque valeur BLOB reconnue à sa signature (image, son, vidéo, PDF, archive, document, liste de propriétés d'Apple, raccourci, certificat…) devient un objet enfant rangé sous le nom de sa table, nommé « rowid_colonne.ext » (pour une table WITHOUT ROWID, le rang de la ligne). Sont aussi retrouvés les fichiers écrits en base64 dans une colonne texte (« data:image/png;base64,… ») et ceux de Core Data (macOS, iOS). Le journal WAL voisin (« nom-wal ») est pris en compte comme le ferait SQLite : une image qui n'est que dans le journal est retrouvée. Cache de miniatures Windows (thumbcache_*.db, iconcache_*.db) : chaque miniature, nommée d'après l'empreinte de son fichier d'origine. Thumbs.db : chaque miniature, au nom du fichier d'origine, sous « Miniatures ». Ces miniatures restent souvent après la suppression du fichier d'origine. Une valeur qui imite l'en-tête d'un artefact du système (ruche, journal d'événements, MFT), d'un disque ou d'un volume n'est pas retenue : une application ne range pas cela dans une cellule.", "Databases: the child object search always searches them, without an option to check. SQLite database (browsers, messaging, mobile applications, photo catalogs): each BLOB value recognized by its signature (image, sound, video, PDF, archive, document, Apple property list, shortcut, certificate…) becomes a child object placed under the name of its table, named “rowid_column.ext” (for a WITHOUT ROWID table, the row's rank). Files written in base64 in a text column (“data:image/png;base64,…”) and Core Data ones (macOS, iOS) are found too. The neighboring WAL journal (“name-wal”) is taken into account as SQLite would: an image that is only in the journal is found. Windows thumbnail cache (thumbcache_*.db, iconcache_*.db): each thumbnail, named after the hash of its original file. Thumbs.db: each thumbnail, with the name of the original file, under “Miniatures” (thumbnails). These thumbnails often remain after the original file is deleted. A value that imitates the header of a system artifact (hive, event log, MFT), a disk or a volume is not kept: an application does not store that in a cell."),
-                            tr!("SQLite : l'espace libre de la base (pages libres, blocs libres des pages et zone entre pointeurs et cellules) est rangé sous elle en « $Espace libre » : la recherche dans le contenu et le carving le parcourent. Les enregistrements effacés ou remplacés y sont aussi reconstitués, table par table, dans « $Enregistrements effacés » (un CSV par table, avec l'origine de chaque ligne) : versions d'avant le journal WAL (fichier principal et trames anciennes du journal), pages libres, zones non allouées, et blocs libres (dont la clé de ligne est perdue). Ce sont des indices à vérifier.", "SQLite: the database's free space (free pages, free blocks of pages and the area between pointers and cells) is placed under it as “$Espace libre” (free space): content search and carving go through it. Deleted or replaced records are also rebuilt there, table by table, in “$Enregistrements effacés” (deleted records; one CSV per table, with the origin of each row): versions from before the WAL journal (main file and old frames of the journal), free pages, unallocated areas, and free blocks (whose row key is lost). These are clues to be verified."),
-                            tr!("Une base s'ouvre dans la vue Fichier sur la liste des fichiers trouvés dans ses cellules (au-delà de 1 Gio, seule l'extraction la parcourt), avec le bouton « Extraire les objets enfants ».", "A database opens in the File view on the list of files found in its cells (beyond 1 GiB, only extraction goes through it), with the “Extract child objects” button."),
-                            tr!("Documents : fouillés par défaut (case de la fenêtre d'extraction). DOCX, XLSX, PPTX, ODT… : toutes leurs parties, images comprises (dossiers media ou Pictures). DOC, XLS, PPT (97-2003) : leurs images sous « Images », JPEG, PNG et TIFF tels quels, DIB en BMP, métafichiers (EMF, WMF, PICT) décompressés. RTF : ses images sous « Images » et ses objets incorporés sous « Objets incorporés » (le fichier d'origine, sous son nom, pour un « Package »).", "Documents: searched by default (box in the extraction window). DOCX, XLSX, PPTX, ODT…: all their parts, images included (media or Pictures folders). DOC, XLS, PPT (97-2003): their images under “Images”, JPEG, PNG and TIFF as they are, DIB as BMP, metafiles (EMF, WMF, PICT) decompressed. RTF: its images under “Images” and its embedded objects under “Objets incorporés” (embedded objects; the original file, under its name, for a “Package”)."),
-                            tr!("PDF : chaque image sous « Images », nommée d'après son numéro d'objet ; les masques de transparence sont marqués « masque ». JPEG et JPEG 2000 sortent tels quels ; les autres images deviennent des TIFF ou des PNG qui enveloppent les octets d'origine, sans les recompresser. Un PDF modifié par ajouts garde ses anciennes révisions : une image remplacée ou retirée est retrouvée (« révision 1 sur 2 »…). Les pièces jointes sortent sous « Pièces jointes », avec leur nom et leurs dates. Un PDF chiffré sans mot de passe d'ouverture (simples restrictions d'impression ou de copie) est déchiffré ; avec un mot de passe, rien n'est extrait et c'est noté. Non pris en charge : JBIG2, couleurs Lab ou DeviceN. Les images JPEG 2000 n'ont pas d'aperçu dans OExplore ; exportez-les.", "PDF: each image under “Images”, named after its object number; transparency masks are marked “mask”. JPEG and JPEG 2000 come out as they are; other images become TIFFs or PNGs that wrap the original bytes, without recompressing them. A PDF modified by incremental updates keeps its old revisions: a replaced or removed image is found (“revision 1 of 2”…). Attachments come out under “Pièces jointes” (attachments), with their name and dates. An encrypted PDF without an opening password (mere print or copy restrictions) is decrypted; with a password, nothing is extracted and it is noted. Not supported: JBIG2, Lab or DeviceN colors. JPEG 2000 images have no preview in OExplore; export them."),
-                            tr!("Ses objets enfants sont rangés sous lui dans l'arborescence, comme dans un dossier, avec l'état « Virtuel » et la parenté « Enfant » ; le conteneur extrait prend la parenté « Parent ». Un conteneur imbriqué déjà extrait est noté « Enfant · parent » et répond aux deux cases du filtre. Cocher « Parent » ou « Enfant » dans le filtre de la colonne (ou y mettre « Aucune » à « - ») fait descendre la liste dans tous les sous-dossiers et dans les conteneurs : tous les objets enfants de l'onglet sont listés. Une archive pas encore extraite a la parenté « Aucune ». Ils se traitent comme tout fichier : type, empreintes, entropie, recherche dans le contenu, aperçu, export.", "Its child objects are placed under it in the tree, as in a folder, with the status “Virtual” and the lineage “Child”; the extracted container takes the lineage “Parent”. A nested container already extracted is noted “Child · parent” and answers both boxes of the filter. Checking “Parent” or “Child” in the column's filter (or setting “None” to “-” there) makes the list go down into all subfolders and into containers: all child objects of the tab are listed. An archive not yet extracted has the lineage “None”. They are handled like any file: type, hashes, entropy, content search, preview, export."),
-                            tr!("Double-cliquer une archive extrait ses objets enfants et l'ouvre ; double-cliquer un conteneur déjà extrait l'ouvre comme un dossier. Dans la vue Fichier, une archive montre d'abord la liste de son contenu, avec le bouton « Extraire les objets enfants ».", "Double-clicking an archive extracts its child objects and opens it; double-clicking an already extracted container opens it as a folder. In the File view, an archive first shows the list of its content, with the “Extract child objects” button."),
-                            tr!("Menu Traitements > « Extraire les objets enfants des conteneurs… » : sur l'onglet, la sélection ou toute l'image, avec ou sans les conteneurs imbriqués (un ZIP dans un TAR dans un gzip…), avec ou sans les documents bureautiques. Clic droit sur un fichier : la même chose pour la sélection.", "Processing menu > “Extract child objects from containers…”: on the tab, the selection or the whole image, with or without nested containers (a ZIP in a TAR in a gzip…), with or without office documents. Right-click on a file: the same for the selection."),
-                            tr!("Messages Outlook : pièces jointes sous leur nom, corps en texte et en HTML, puis la structure OLE brute. Messages EML : pièces jointes. Boîtes mbox : un objet .eml par message, nommé d'après son objet, daté de son envoi, et lui-même extrait si l'option des conteneurs imbriqués est cochée. Les boîtes PST et OST se parcourent dans leur lecteur et ne sont pas extraites.", "Outlook messages: attachments under their name, body as text and as HTML, then the raw OLE structure. EML messages: attachments. mbox mailboxes: one .eml object per message, named after its subject, dated from its sending, and itself extracted if the nested containers option is checked. PST and OST mailboxes are browsed in their viewer and are not extracted."),
-                            tr!("Rien n'est écrit : un objet stocké sans compression pointe directement sur les octets de la preuve, comme un fichier carvé ; un objet compressé est décodé à la lecture, en mémoire. Les dates sont celles que donne le conteneur (pour ZIP, souvent l'heure locale du poste qui l'a créé, sans fuseau).", "Nothing is written: an object stored without compression points directly to the bytes of the evidence, like a carved file; a compressed object is decoded when read, in memory. The dates are those given by the container (for ZIP, often the local time of the computer that created it, without a time zone)."),
-                            tr!("Un objet chiffré (ZIP protégé par mot de passe) ou compressé par une méthode inconnue garde ses octets bruts et le dit : particularité « contenu brut ». Une structure endommagée arrête la lecture du conteneur ; la raison est notée au journal.", "An encrypted object (password-protected ZIP) or one compressed by an unknown method keeps its raw bytes and says so: flag “raw content”. A damaged structure stops the reading of the container; the reason is noted in the log."),
-                            tr!("ZIP : le CRC-32 de chaque entrée est recalculé pendant l'extraction (Réglages > Paramètres > Analyse des objets enfants : traitement automatique, avec un seuil de taille d'entrée modifiable, ou tout traiter) ; un écart est marqué « Somme de contrôle fausse ». Les entrées laissées de côté (au-dessus du seuil, ou traitement automatique décoché) sont listées dans Analyse > Objets enfants > Analyse des entrées non traitées : un tableau où l'on coche celles à vérifier maintenant. Les entrées présentes dans le fichier mais absentes du répertoire central (cachées, ou retirées de l'archive sans être effacées) sont rangées sous « $Hors répertoire central ».", "ZIP: the CRC-32 of each entry is recomputed during extraction (Settings > Preferences > Child object analysis: automatic processing, with an adjustable entry size threshold, or process everything); a mismatch is marked “Wrong checksum”. Entries left aside (above the threshold, or automatic processing unchecked) are listed in Analysis > Child objects > Analysis of unprocessed entries: a table where you check those to verify now. Entries present in the file but absent from the central directory (hidden, or removed from the archive without being erased) are placed under “$Hors répertoire central” (outside the central directory)."),
-                            tr!("Images disque, disques virtuels et disques bruts rangés dans la preuve (un .iso, .dmg, .vhd, .vhdx, .vmdk, .qcow2, .vdi, .dd, .raw ou .img trouvé sur un disque) : ce sont des conteneurs comme les archives. L'arborescence de leur système de fichiers (ISO 9660 avec Joliet et Rock Ridge, HFS+, APFS, FAT, NTFS, ext…) devient celle de leurs objets enfants, sous « Partition N … » quand l'image porte plusieurs volumes. Un DMG ou un disque virtuel est décodé à la lecture, un fichier d'une image se lit en place, sans copie. Le contenu est reconnu à l'intérieur du fichier (descripteur ISO 9660, pied UDIF, signature VHD, VHDX, VMDK, QCOW2 ou VDI) : un .iso ou un .vhd qui n'en est pas un reste un fichier ordinaire. Un disque brut (.dd, .raw, .img, .bin…) n'a pas de signature : il est reconnu à sa table de partitions (MBR, GPT, APM) ou, sans table, au système de fichiers qui occupe tout le fichier ; un fichier du même nom qui n'en porte aucun s'ouvre dans son lecteur. Un disque brut découpé en segments (.001, .002… ou .aa, .ab…) est réassemblé : son premier segment devient le disque entier, les autres restent des fichiers ordinaires ; un segment manquant au milieu de la série est signalé et le disque est lu jusqu'au trou. Un VMDK décrit par un descripteur doit avoir ses extents (fichiers -flat ou -s001) dans le même dossier : seul leur nom est cherché, jamais le chemin que donnerait le descripteur (absolu, autre dossier, partage réseau), ce que les avertissements de l'image disent ; ces extents ne sont pas extraits une seconde fois comme des disques. Un DMG chiffré, un QCOW2 chiffré et un disque de différenciation (dont le contenu dépend d'un disque parent) ne sont pas ouverts : la raison est indiquée. Un VDI chiffré par VirtualBox (sa clé est dans la configuration de la machine, pas dans le fichier) n'est pas reconnu comme tel : lu tel quel, il n'a ni table de partitions ni fichiers lisibles. Seuls les fichiers présents sont repris, pas les effacés.", "Disk images, virtual disks and raw disks stored in the evidence (an .iso, .dmg, .vhd, .vhdx, .vmdk, .qcow2, .vdi, .dd, .raw or .img found on a disk): these are containers like archives. The tree of their file system (ISO 9660 with Joliet and Rock Ridge, HFS+, APFS, FAT, NTFS, ext…) becomes that of their child objects, under “Partition N …” when the image holds several volumes. A DMG or a virtual disk is decoded when read, a file of an image is read in place, without a copy. The content is recognized inside the file (ISO 9660 descriptor, UDIF footer, VHD, VHDX, VMDK, QCOW2 or VDI signature): an .iso or a .vhd that is not one remains an ordinary file. A raw disk (.dd, .raw, .img, .bin…) has no signature: it is recognized by its partition table (MBR, GPT, APM) or, without a table, by the file system that occupies the whole file; a file of the same name that carries neither opens in its viewer. A raw disk split into segments (.001, .002… or .aa, .ab…) is reassembled: its first segment becomes the whole disk, the others remain ordinary files; a segment missing in the middle of the series is reported and the disk is read up to the gap. A VMDK described by a descriptor must have its extents (-flat or -s001 files) in the same folder: only their name is searched for, never the path the descriptor would give (absolute, other folder, network share), which the image's warnings say; these extents are not extracted a second time as disks. An encrypted DMG, an encrypted QCOW2 and a differencing disk (whose content depends on a parent disk) are not opened: the reason is given. A VDI encrypted by VirtualBox (its key is in the machine's configuration, not in the file) is not recognized as such: read as is, it has neither a partition table nor readable files. Only present files are included, not deleted ones."),
-                            tr!("RAR et Cabinet sont reconnus, pas encore extraits.", "RAR and Cabinet are recognized, not yet extracted."),
-                            tr!("Clic droit > « Exporter avec les objets enfants… » copie un conteneur et tout son contenu, ou un dossier, en gardant l'arborescence, avec le manifeste des empreintes.", "Right-click > “Export with child objects…” copies a container and all its content, or a folder, keeping the tree structure, with the hash manifest."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Courriels", "Emails"),
-                        &[
-                            tr!("Formats lus : messages EML, EMLX (Apple Mail) et MSG (Outlook), boîtes mbox (Thunderbird, Apple Mail, exports Google…), boîtes PST et OST d'Outlook, y compris les OST d'Outlook 2013 et suivants.", "Formats read: EML, EMLX (Apple Mail) and MSG (Outlook) messages, mbox mailboxes (Thunderbird, Apple Mail, Google exports…), Outlook PST and OST mailboxes, including OST from Outlook 2013 and later."),
-                            tr!("Reconnus à leur contenu, même sans extension ou sous un autre nom ; la catégorie « Courriels » des filtres les regroupe.", "Recognized by their content, even without an extension or under another name; the filters' “Emails” category groups them."),
-                            tr!("Vue Fichier d'une boîte : les dossiers à gauche, avec leur nombre d'éléments, y compris ceux qu'Outlook cache (dossiers de recherche, rappels…) ; la liste des messages, filtrable par expéditeur ou objet ; le message choisi en dessous. ↑ ↓ parcourent la liste.", "File view of a mailbox: the folders on the left, with their item counts, including those Outlook hides (search folders, reminders…); the list of messages, filterable by sender or subject; the chosen message below. ↑ ↓ browse the list."),
-                            tr!("Pour chaque message : expéditeur, destinataires, dates en UTC, Message-ID, type Outlook (rendez-vous, contact, tâche…), emplacement dans la boîte, en-têtes Internet complets (Received, DKIM…), corps en texte, et source HTML jamais interprétée : ni script ni image distante.", "For each message: sender, recipients, dates in UTC, Message-ID, Outlook type (appointment, contact, task…), location in the mailbox, complete Internet headers (Received, DKIM…), body as text, and HTML source never interpreted: no script or remote image."),
-                            tr!("Pièces jointes : nom, type et taille ; « Exporter… » en enregistre une copie, notée au journal de la session avec son empreinte, le message et la boîte d'origine. Un message joint (transfert, message glissé dans un autre) se lit sur place, sous sa pièce jointe.", "Attachments: name, type and size; “Export…” saves a copy of one, noted in the session log with its hash, the message and the original mailbox. An attached message (forward, message dragged into another) is read in place, under its attachment."),
-                            tr!("Les messages d'une boîte ne sont lus qu'à la demande : une boîte de plusieurs gigaoctets s'ouvre sans être chargée en mémoire.", "The messages of a mailbox are only read on demand: a mailbox of several gigabytes opens without being loaded into memory."),
-                            tr!("Un PST protégé par mot de passe s'ouvre : ce mot de passe n'est qu'un verrou d'Outlook, le contenu n'est pas chiffré. Les messages effacés encore présents dans l'espace libre d'un PST ne sont pas récupérés.", "A password-protected PST opens: this password is only an Outlook lock, the content is not encrypted. Deleted messages still present in the free space of a PST are not recovered."),
-                            tr!("Le panneau Aperçu montre un message, ou le résumé d'une boîte avec un bouton pour l'ouvrir dans un onglet.", "The Preview panel shows a message, or the summary of a mailbox with a button to open it in a tab."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Éléments de navigation web", "Web browsing artifacts"),
-                        &[
-                            tr!("La catégorie « Éléments de navigation web » du filtre Type regroupe les fichiers où les navigateurs gardent les adresses visitées, les favoris, les favicons, les téléchargements, les cookies, le cache et les onglets. Ils sont reconnus à leur emplacement (un historique Chrome s'appelle « History », sans extension), dès l'ouverture, puis confirmés par leur signature quand « Identifier les types par signature » est lancé. Cette identification les reconnaît aussi à leur contenu (tables des bases SQLite, JSON décompressé des sessions de Firefox, signature « SNSS » des sessions de Chromium, favoris exportés en HTML, cookies.txt) : une copie renommée ou déplacée hors du profil est alors lue comme à sa place, le navigateur et l'utilisateur se déduisant de ce que le chemin en dit encore.", "The Type filter's “Web browsing artifacts” category groups the files where browsers keep visited addresses, bookmarks, favicons, downloads, cookies, cache and tabs. They are recognized by their location (a Chrome history is called “History”, without an extension), from opening, then confirmed by their signature when “Identify file types by signature” is run. This identification also recognizes them by their content (SQLite database tables, decompressed JSON of Firefox sessions, “SNSS” signature of Chromium sessions, bookmarks exported as HTML, cookies.txt): a copy renamed or moved out of the profile is then read as if in its place, the browser and the user being deduced from what the path still says about them."),
-                            tr!("Où l'extraction cherche, pour chaque navigateur : (1) ses emplacements habituels ; (2) tout dossier de la portée (onglet, sélection ou toute l'image) qui porte son nom, où qu'il soit — « Chrome », « Google Chrome », « Sauvegarde Firefox », « firefox_ancien », « Opera GX Stable », « BraveSoftware », « com.android.chrome », dérivés compris (Yandex, LibreWolf, Waterfox…) : chaque fichier qu'il contient est examiné et reconnu à son contenu, et le dossier nomme le navigateur quand le format ne dit que la famille (une copie de History dans « Sauvegardes/Vivaldi » est rendue à Vivaldi) ; (3) les fichiers au nom évocateur (« bookmarks », « favoris », « historique », « cookies », « téléchargements », « onglets », « session », « cache »…) : lus selon leur format s'il est connu, sinon leurs adresses (http, https, ftp, file, en ASCII, UTF-8 ou UTF-16) sont relevées, s'il en contient. Sont écartés de cette dernière piste les historiques des interpréteurs (.bash_history…), les caches d'icônes de Windows, les programmes, images, médias, archives et codes sources, et les dossiers de logiciels installés (Program Files, /usr/share, node_modules…).", "Where the extraction searches, for each browser: (1) its usual locations; (2) any folder of the scope (tab, selection or whole image) bearing its name, wherever it is — “Chrome”, “Google Chrome”, “Firefox Backup”, “firefox_old”, “Opera GX Stable”, “BraveSoftware”, “com.android.chrome”, derivatives included (Yandex, LibreWolf, Waterfox…): each file it contains is examined and recognized by its content, and the folder names the browser when the format only says the family (a copy of History in “Backups/Vivaldi” is attributed to Vivaldi); (3) files with a telling name (“bookmarks”, “favorites”, “history”, “cookies”, “downloads”, “tabs”, “session”, “cache”…, also in French): read according to their format if it is known, otherwise their addresses (http, https, ftp, file, in ASCII, UTF-8 or UTF-16) are collected, if they contain any. Excluded from this last track are interpreter histories (.bash_history…), Windows icon caches, programs, images, media, archives and source code, and folders of installed software (Program Files, /usr/share, node_modules…)."),
-                            tr!("Téléphones : Chrome, Samsung Internet, Brave et Firefox sous Android (dossiers de données des applications, /data/data/…), Safari sous iOS (/private/var/mobile/Library/Safari).", "Phones: Chrome, Samsung Internet, Brave and Firefox on Android (application data folders, /data/data/…), Safari on iOS (/private/var/mobile/Library/Safari)."),
-                            tr!("Chromium et dérivés — Chrome, Edge, Brave, Opera, Opera GX, Vivaldi, et DuckDuckGo sous Windows (WebView2) : History (visites, téléchargements, recherches), Favicons, Cookies (ou Network/Cookies), Bookmarks (et Bookmarks.bak, Bookmarks.msbak d'Edge), Top Sites, Shortcuts ; onglets ouverts et récemment fermés (Sessions/Session_… et Sessions/Tabs_…, ou Current Session, Last Session, Current Tabs, Last Tabs des anciennes versions : chaque page de chaque onglet, la page affichée, les onglets et fenêtres fermés, avec leurs dates) ; cache (Cache/Cache_Data par blocs ou « simple », Code Cache, caches des service workers : adresse de chaque objet, date, en-têtes de la réponse, fichier qui en porte le contenu, et les entrées libérées encore lisibles du cache par blocs), dans le dossier du profil : « …/User Data/Default » ou « …/Profile 1 » (Windows : AppData/Local ; Opera : AppData/Roaming/Opera Software/Opera Stable ; DuckDuckGo : AppData/Local/Packages/DuckDuckGo.DesktopBrowser_…/LocalState/EBWebView ; macOS : Library/Application Support, et Library/Caches pour le cache ; Linux : .config, et .cache pour le cache).", "Chromium and derivatives — Chrome, Edge, Brave, Opera, Opera GX, Vivaldi, and DuckDuckGo on Windows (WebView2): History (visits, downloads, searches), Favicons, Cookies (or Network/Cookies), Bookmarks (and Bookmarks.bak, Edge's Bookmarks.msbak), Top Sites, Shortcuts; open and recently closed tabs (Sessions/Session_… and Sessions/Tabs_…, or Current Session, Last Session, Current Tabs, Last Tabs of old versions: each page of each tab, the page displayed, closed tabs and windows, with their dates); cache (Cache/Cache_Data in blocks or “simple”, Code Cache, service worker caches: address of each object, date, response headers, file carrying its content, and the freed entries of the block cache still readable), in the profile folder: “…/User Data/Default” or “…/Profile 1” (Windows: AppData/Local; Opera: AppData/Roaming/Opera Software/Opera Stable; DuckDuckGo: AppData/Local/Packages/DuckDuckGo.DesktopBrowser_…/LocalState/EBWebView; macOS: Library/Application Support, and Library/Caches for the cache; Linux: .config, and .cache for the cache)."),
-                            tr!("Firefox et Tor Browser : places.sqlite (visites, favoris, téléchargements, saisies de la barre d'adresse), favicons.sqlite, cookies.sqlite, downloads.sqlite des anciennes versions, sessions (sessionstore.jsonlz4, sessionstore-backups/recovery.jsonlz4…) et sauvegardes des favoris (bookmarkbackups). Cache : cache2/entries de chaque profil (AppData/Local/Mozilla/Firefox/Profiles, Library/Caches/Firefox/Profiles, .cache/mozilla/firefox), avec l'adresse, les dates de récupération, le nombre de récupérations, les en-têtes de la réponse, le site de premier niveau d'une entrée partitionnée et la navigation privée, et les entrées condamnées (cache2/doomed) en attente d'effacement. Profils : AppData/Roaming/Mozilla/Firefox/Profiles, Library/Application Support/Firefox/Profiles, .mozilla/firefox ; Tor : Browser/TorBrowser/Data/Browser/profile.default, ou TorBrowser-Data sous macOS. Tor ne garde d'historique que si l'utilisateur l'a activé ; ses cookies sont isolés par site (attribut « firstPartyDomain »).", "Firefox and Tor Browser: places.sqlite (visits, bookmarks, downloads, address bar entries), favicons.sqlite, cookies.sqlite, downloads.sqlite of old versions, sessions (sessionstore.jsonlz4, sessionstore-backups/recovery.jsonlz4…) and bookmark backups (bookmarkbackups). Cache: cache2/entries of each profile (AppData/Local/Mozilla/Firefox/Profiles, Library/Caches/Firefox/Profiles, .cache/mozilla/firefox), with the address, the fetch dates, the fetch count, the response headers, the top-level site of a partitioned entry and private browsing, and the doomed entries (cache2/doomed) waiting to be erased. Profiles: AppData/Roaming/Mozilla/Firefox/Profiles, Library/Application Support/Firefox/Profiles, .mozilla/firefox; Tor: Browser/TorBrowser/Data/Browser/profile.default, or TorBrowser-Data on macOS. Tor only keeps a history if the user enabled it; its cookies are isolated per site (“firstPartyDomain” attribute)."),
-                            tr!("Safari : Library/Safari/History.db (visites, redirections, visites synchronisées par iCloud, et adresses effacées par l'utilisateur, dont il ne reste que la trace), History.plist des anciennes versions, Bookmarks.plist (favoris et liste de lecture), Downloads.plist, Favicon Cache/favicons.db avec ses images, Cookies.binarycookies (Library/Containers/com.apple.Safari/Data/Library/Cookies, ou Library/Cookies avant macOS 10.14) ; onglets : LastSession.plist (ouverts à la dernière fermeture), RecentlyClosedTabs.plist (fermés récemment), SafariTabs.db (onglets et groupes d'onglets, macOS 13 et iOS 16 et suivants), BrowserState.db (iOS), CloudTabs.db (onglets ouverts sur les autres appareils, par iCloud) ; cache : Library/Caches/com.apple.Safari/Cache.db (adresses, dates, type du contenu, fichier de fsCachedData qui le porte). DuckDuckGo sous macOS : ses bases Core Data (Library/Containers/com.duckduckgo.macos.browser) ; leurs adresses et titres sont chiffrés par l'application, seuls les dates et les compteurs se lisent.", "Safari: Library/Safari/History.db (visits, redirects, visits synchronized by iCloud, and addresses erased by the user, of which only the trace remains), History.plist of old versions, Bookmarks.plist (bookmarks and reading list), Downloads.plist, Favicon Cache/favicons.db with its images, Cookies.binarycookies (Library/Containers/com.apple.Safari/Data/Library/Cookies, or Library/Cookies before macOS 10.14); tabs: LastSession.plist (open at the last closing), RecentlyClosedTabs.plist (recently closed), SafariTabs.db (tabs and tab groups, macOS 13 and iOS 16 and later), BrowserState.db (iOS), CloudTabs.db (tabs open on the other devices, through iCloud); cache: Library/Caches/com.apple.Safari/Cache.db (addresses, dates, content type, fsCachedData file carrying it). DuckDuckGo on macOS: its Core Data databases (Library/Containers/com.duckduckgo.macos.browser); their addresses and titles are encrypted by the application, only dates and counters can be read."),
-                            tr!("Internet Explorer et Edge d'avant Chromium : WebCacheV01.dat (AppData/Local/Microsoft/Windows/WebCache : historique, cookies, téléchargements, cache, et cookies d'Edge ancien), index.dat d'IE 4 à 9 (History.IE5, Content.IE5, Cookies, IEDownloadHistory), cookies en fichiers texte (Cookies, INetCookies), favoris en raccourcis .url (dossier Favoris), spartan.edb (favoris d'Edge ancien, y compris ceux marqués supprimés), onglets gardés pour la restauration (AppData/Local/Microsoft/Internet Explorer/Recovery/Active et Last Active : leurs adresses sont relevées).", "Internet Explorer and pre-Chromium Edge: WebCacheV01.dat (AppData/Local/Microsoft/Windows/WebCache: history, cookies, downloads, cache, and old Edge cookies), index.dat of IE 4 to 9 (History.IE5, Content.IE5, Cookies, IEDownloadHistory), cookies as text files (Cookies, INetCookies), favorites as .url shortcuts (Favorites folder), spartan.edb (old Edge favorites, including those marked deleted), tabs kept for restoring (AppData/Local/Microsoft/Internet Explorer/Recovery/Active and Last Active: their addresses are collected)."),
-                            tr!("Formats communs à tous les navigateurs, reconnus à leur contenu où qu'ils soient : favoris exportés en HTML au format Netscape (« Exporter les favoris » de Chrome, Edge, Firefox, Safari…, avec dossiers, dates, mots-clés, étiquettes et icônes incorporées) ; cookies au format Netscape (cookies.txt d'extensions, de curl, de wget). Le navigateur se déduit alors du dossier, ou du nom du fichier (« chrome_favoris.html »).", "Formats common to all browsers, recognized by their content wherever they are: bookmarks exported as HTML in Netscape format (“Export bookmarks” of Chrome, Edge, Firefox, Safari…, with folders, dates, keywords, tags and embedded icons); cookies in Netscape format (cookies.txt from extensions, curl, wget). The browser is then deduced from the folder, or from the file name (“chrome_bookmarks.html”)."),
-                            tr!("Vue Fichier d'un de ces fichiers : la liste de ses éléments, avec pour chacun la date (UTC), la nature (historique, favori, téléchargement, cookie, favicon, recherche, onglet de session, cache), l'adresse et le titre ou le nom ; les favicons sont affichés. Filtres par nature et par texte, tri par colonne (un clic sur son titre), ↑ ↓ pour parcourir. L'élément choisi est détaillé dessous : tous ses champs (transition, durée, page d'origine, taille et état d'un téléchargement, valeur, expiration et drapeaux d'un cookie, dossier d'un favori…), avec un bouton pour ouvrir le fichier source.", "File view of one of these files: the list of its items, with for each the date (UTC), the kind (history, bookmark, download, cookie, favicon, search, session tab, cache), the address and the title or name; favicons are displayed. Filters by kind and by text, sorting by column (a click on its title), ↑ ↓ to browse. The chosen item is detailed below: all its fields (transition, duration, referring page, size and state of a download, value, expiry and flags of a cookie, folder of a bookmark…), with a button to open the source file."),
-                            tr!("Menu Traitements > « Extraire les éléments de navigation web » : sur l'onglet, la sélection ou toute l'image, tous les fichiers de navigateurs sont lus et leurs éléments rassemblés dans un onglet, tous navigateurs et utilisateurs confondus, avec les colonnes Navigateur et Trouvé, et des filtres par nature, par navigateur et par provenance : une chronologie de la navigation. En tête, le « Bilan par navigateur » compte, pour chacun, l'historique, les cookies, les téléchargements, le cache, les favicons, les favoris, les onglets et les recherches trouvés (« — » : rien de cette nature), et les fichiers lus hors de l'emplacement habituel ; un clic sur un nombre filtre la liste. Dessous, la liste des dossiers portant le nom d'un navigateur, ceux hors de l'emplacement habituel d'abord, chacun avec ce qu'il a donné et un bouton pour l'ouvrir. Le journal reprend ce bilan.", "Processing menu > “Extract web browsing artifacts”: on the tab, the selection or the whole image, all browser files are read and their items gathered in a tab, all browsers and users together, with the Browser and Found columns, and filters by kind, by browser and by provenance: a browsing timeline. At the top, the “Summary by browser” counts, for each, the history, cookies, downloads, cache, favicons, bookmarks, tabs and searches found (“—”: nothing of this kind), and the files read outside the usual location; a click on a number filters the list. Below, the list of folders bearing a browser's name, those outside the usual location first, each with what it gave and a button to open it. The log repeats this summary."),
-                            tr!("Provenance (colonne « Trouvé », détail de l'élément, export CSV) : « habituel » (emplacement habituel du navigateur, dans le dossier d'un utilisateur) ; « copie » (dans un dossier qui porte le nom du navigateur, ailleurs : copie, sauvegarde, profil portable) ; « déplacé » (ailleurs, reconnu à son nom ou à son contenu : fichier déplacé ou renommé) ; « nom » (retenu pour son nom, adresses relevées). Les remarques du fichier disent dans quel dossier il a été trouvé, et si le nom de ce dossier contredit le format du fichier.", "Provenance (“Found” column, item detail, CSV export): “usual” (usual location of the browser, in a user's folder); “copy” (in a folder bearing the browser's name, elsewhere: copy, backup, portable profile); “moved” (elsewhere, recognized by its name or its content: file moved or renamed); “name” (kept for its name, addresses collected). The file's remarks say in which folder it was found, and whether that folder's name contradicts the file's format."),
-                            tr!("« Exporter la liste (CSV)… » enregistre les éléments affichés (filtres appliqués) avec tous leurs champs et leur fichier source ; l'export est noté au journal de la session, avec son empreinte.", "“Export the list (CSV)…” saves the displayed items (filters applied) with all their fields and their source file; the export is noted in the session log, with its hash."),
-                            tr!("Rien n'est ouvert ni chargé depuis Internet, et rien n'est déchiffré : les valeurs des cookies de Chromium, chiffrées par le système du poste (DPAPI sous Windows, trousseau sous macOS), sont signalées comme telles, leurs domaines, noms et dates restant lisibles. Le journal WAL d'une base SQLite est pris en compte ; les enregistrements effacés sont reconstitués par « Extraire les objets enfants » (dossier « $Enregistrements effacés » de la base). Une base ESE fermée sans soin (WebCacheV01.dat d'un poste éteint brutalement) peut ne pas montrer ses dernières écritures, restées dans les journaux .log voisins. L'historique journalier d'IE (MSHist…) est à l'heure locale du poste. Le contenu des objets en cache n'est pas extrait par ce traitement : le fichier qui le porte est nommé (f_00012a, …_0, entries/…, fsCachedData/…), pour l'ouvrir. Ne sont pas lus : les sessions chiffrées (sessions SNSS de version 2 ou 4, état « SessionState » des onglets de Safari récents), les onglets de Chrome sous Android (app_tabs), les caches de shaders (GPUCache). Les adresses relevées dans un fichier au nom évocateur sont celles qu'il contient, sans titre ni date.", "Nothing is opened or loaded from the Internet, and nothing is decrypted: the values of Chromium cookies, encrypted by the computer's system (DPAPI on Windows, keychain on macOS), are reported as such, their domains, names and dates remaining readable. The WAL journal of an SQLite database is taken into account; deleted records are rebuilt by “Extract child objects” (the database's “$Enregistrements effacés” folder). An ESE database closed carelessly (WebCacheV01.dat of a computer switched off abruptly) may not show its last writes, left in the neighboring .log journals. IE's daily history (MSHist…) is in the computer's local time. The content of cached objects is not extracted by this task: the file carrying it is named (f_00012a, …_0, entries/…, fsCachedData/…), so you can open it. Not read: encrypted sessions (SNSS sessions of version 2 or 4, “SessionState” state of recent Safari tabs), Chrome tabs on Android (app_tabs), shader caches (GPUCache). The addresses collected in a file with a telling name are those it contains, without title or date."),
-                            tr!("Les bases SQLite des navigateurs restent des bases : « Extraire les objets enfants » en sort aussi les images rangées dans leurs cellules (favicons, miniatures).", "Browser SQLite databases remain databases: “Extract child objects” also takes out of them the images stored in their cells (favicons, thumbnails)."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Pair à pair (P2P)", "Peer-to-peer (P2P)"),
-                        &[
-                            tr!("La catégorie « Pair à pair (P2P) » du filtre Type regroupe les fichiers des logiciels de partage : torrents ; reprises et réglages des clients BitTorrent (resume.dat et settings.dat de uTorrent et BitTorrent, .fastresume de qBittorrent et des clients fondés sur libtorrent, torrents.fastresume et torrents.state de Deluge, .resume et settings.json de Transmission, sessions de rTorrent, réglages de Vuze) ; fichiers d'eMule et d'aMule (known.met, NNN.part.met, server.met, clients.met, emfriends.met, cancelled.met, StoredSearches.met, known2_64.met, preferences.dat, preferences.ini, AC_SearchStrings.dat, shareddir.dat…) et du réseau Kademlia (nodes.dat, preferencesKad.dat, index) ; collections eMule et listes de liens eD2k ou magnet ; fichiers de Shareaza, d'Ares Galaxy, de LimeWire et FrostWire, de DC++ (file d'attente, liste de fichiers partagés).",
-                             "The Type filter's “Peer-to-peer (P2P)” category groups the files of sharing software: torrents; resume data and settings of BitTorrent clients (uTorrent and BitTorrent resume.dat and settings.dat, .fastresume of qBittorrent and libtorrent-based clients, Deluge torrents.fastresume and torrents.state, Transmission .resume and settings.json, rTorrent sessions, Vuze settings); eMule and aMule files (known.met, NNN.part.met, server.met, clients.met, emfriends.met, cancelled.met, StoredSearches.met, known2_64.met, preferences.dat, preferences.ini, AC_SearchStrings.dat, shareddir.dat…) and Kademlia network files (nodes.dat, preferencesKad.dat, indexes); eMule collections and lists of eD2k or magnet links; Shareaza, Ares Galaxy, LimeWire and FrostWire, DC++ files (download queue, shared file list)."),
-                            tr!("Ils sont reconnus à leur contenu (syntaxe bencode et clés des torrents et des reprises, structure des .met d'eMule), même renommés ; un nom trop répandu (settings.dat, nodes.dat, downloads.dat, preferences.dat, settings.json) ne suffit pas : il faut aussi le contenu qui va avec.",
-                             "They are recognized by their content (bencode syntax and keys of torrents and resume data, structure of eMule .met files), even renamed; a name that is too common (settings.dat, nodes.dat, downloads.dat, preferences.dat, settings.json) is not enough: the matching content is required too."),
-                            tr!("Fichiers en cours de téléchargement (.!ut, .!bt, .!qB, .bc!, .az!, .!sync, .partial, .dctmp, .part, ___ARESTRA___…) : ils gardent le type de leur contenu quand celui-ci est reconnu (une vidéo dont le début est arrivé reste une vidéo, sans « extension incohérente ») et répondent alors à la fois à leur catégorie et à « Pair à pair ». Dans la vue Fichier, une ligne le rappelle au-dessus du lecteur.",
-                             "Files being downloaded (.!ut, .!bt, .!qB, .bc!, .az!, .!sync, .partial, .dctmp, .part, ___ARESTRA___…): they keep the type of their content when it is recognized (a video whose beginning has arrived remains a video, without “inconsistent extension”) and then answer both their category and “Peer-to-peer”. In the File view, a line recalls it above the viewer."),
-                            tr!("Vue Fichier (et panneau Aperçu) : un résumé, puis un onglet par tableau, triable (clic sur le titre d'une colonne), filtrable, avec tous les champs de la ligne choisie et « Copier le tableau » (à coller dans un tableur). Torrent : nom, empreinte d'info calculée (v1 et v2), lien magnet recomposé, fichiers, trackers par niveau, sources web, nœuds DHT, date et logiciel de création, commentaire. Reprises : dossier d'enregistrement, dates d'ajout et de fin, volumes téléchargés et envoyés, temps de partage, pièces reçues, étiquettes, trackers, et les pairs connus (adresses IP). known.met : chaque fichier partagé ou téléchargé, avec son empreinte eD2k et son lien, la date du fichier, le dernier partage, les demandes et le volume envoyé. NNN.part.met : le nom réel du fichier attendu, ce qui manque encore (zones, avancement, parties complètes) et la présence du fichier de données à côté. server.met, clients.met, emfriends.met, nodes.dat : serveurs, crédits par client, amis, contacts Kademlia. Un fichier bencodé montre aussi l'arbre complet de ses valeurs.",
-                             "File view (and Preview panel): a summary, then one tab per table, sortable (click on a column title), filterable, with all the fields of the chosen row and “Copy the table” (to paste into a spreadsheet). Torrent: name, computed info hash (v1 and v2), rebuilt magnet link, files, trackers by tier, web seeds, DHT nodes, creation date and software, comment. Resume data: save folder, dates added and completed, data downloaded and uploaded, seeding time, pieces received, labels, trackers, and known peers (IP addresses). known.met: each file shared or downloaded, with its eD2k hash and link, file date, last shared, requests and data uploaded. NNN.part.met: the real name of the expected file, what is still missing (ranges, progress, complete parts) and the presence of the data file alongside. server.met, clients.met, emfriends.met, nodes.dat: servers, credits per client, friends, Kademlia contacts. A bencoded file also shows the full tree of its values."),
-                            tr!("Téléchargement incomplet sans format reconnu : le fichier attendu, le logiciel (d'après l'extension), la part des blocs entièrement nuls (parties pas encore reçues, le plus souvent) et, pour un NNN.part d'eMule, ce que dit le NNN.part.met d'à côté. Les dates sont en UTC, ou à l'heure du fuseau appliqué à la preuve.",
-                             "Incomplete download without a recognized format: the expected file, the software (from the extension), the share of entirely zero blocks (parts not received yet, most often) and, for an eMule NNN.part, what the NNN.part.met alongside says. Dates are in UTC, or in the time zone applied to the evidence."),
-                            tr!("Rien n'est contacté : trackers, serveurs, pairs et liens restent du texte. « Ouvrir avec le logiciel par défaut » un torrent ou une collection eMule demande confirmation : un client de partage se mettrait à télécharger et à partager, et le poste d'examen rejoindrait les autres pairs. Ares Galaxy (chiffré), LimeWire, Shareaza et l'état de Deluge ne sont montrés que par leurs chaînes lisibles ; les index de Kademlia contiennent ce que d'autres clients ont publié, pas ce que l'utilisateur a partagé.",
-                             "Nothing is contacted: trackers, servers, peers and links remain text. “Open with the default application” on a torrent or an eMule collection asks for confirmation: a sharing client would start downloading and sharing, and the examination workstation would join the other peers. Ares Galaxy (encrypted), LimeWire, Shareaza and Deluge state are only shown by their readable strings; Kademlia indexes contain what other clients published, not what the user shared."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Analyse du système d'exploitation", "Operating system analysis"),
-                        &[
-                            tr!("Menu Traitements > « Analyser l'OS » : les systèmes installés sur la preuve sont reconnus d'après la présence de fichiers clés (Windows, Linux, macOS, y compris un macOS réparti sur ses volumes système et données APFS, ou un Linux dont /home est une partition à part ; Android et iOS, d'après une extraction de leur système de fichiers ou leur seule partition de données). Chacun s'analyse à part ; le résultat s'ouvre dans un onglet. Les volumes qu'aucun système reconnu n'utilise (disque de données, clé USB, sauvegarde, partition de démarrage) sont analysés aussi, ensemble, sous « Sans système reconnu » : identification de chaque volume (numéro de série, celui que gardent les raccourcis et le Prefetch des postes où il a été branché), puis les traces des systèmes qui s'en sont servis, cherchées dans tout le volume : corbeilles, raccourcis, Jump Lists, Prefetch et journaux d'événements copiés, profils d'utilisateurs (NTUSER.DAT, UsrClass.dat, PowerShell), $LogFile et $J, marques de provenance, historiques des interpréteurs, SSH, FSEvents, et l'inventaire des artefacts de tous les systèmes. Seul un volume sans aucun fichier lisible (système de fichiers inconnu, volume chiffré encore verrouillé) n'est pas analysé.", "Processing menu > “Analyze the OS”: the systems installed on the evidence are recognized from the presence of key files (Windows, Linux, macOS, including a macOS spread over its APFS system and data volumes, or a Linux whose /home is a separate partition; Android and iOS, from an extraction of their file system or their data partition alone). Each one is analyzed separately; the result opens in a tab. Volumes that no recognized system uses (data disk, USB stick, backup, boot partition) are analyzed too, together, under “No recognized system”: identification of each volume (serial number, the one kept by the shortcuts and Prefetch of the computers it was plugged into), then the traces of the systems that used it, searched for throughout the volume: recycle bins, shortcuts, Jump Lists, copied Prefetch and event logs, user profiles (NTUSER.DAT, UsrClass.dat, PowerShell), $LogFile and $J, provenance marks, interpreter histories, SSH, FSEvents, and the inventory of the artifacts of all systems. Only a volume without any readable file (unknown file system, encrypted volume still locked) is not analyzed."),
-                            tr!("L'onglet range les artefacts par famille : système, utilisateurs, exécution de programmes, fichiers et dossiers, réseau, communications (téléphones), périphériques, persistance, journaux. La « Vue d'ensemble » résume le système et compte, pour chaque artefact, les lignes, les lignes signalées (⚠) et les éléments effacés (✖) ; la « Chronologie » réunit toutes les lignes datées, de la plus récente à la plus ancienne (les journaux volumineux, USN et FSEvents, sur demande).", "The tab groups the artifacts by family: system, users, program execution, files and folders, network, communications (phones), devices, persistence, logs. The “Overview” summarizes the system and counts, for each artifact, the rows, the flagged rows (⚠) and the deleted items (✖); the “Timeline” gathers all dated rows, from the most recent to the oldest (the bulky logs, USN and FSEvents, on request)."),
-                            tr!("Chaque tableau se trie d'un clic sur le titre d'une colonne, se filtre par texte ou sur les seules lignes signalées, se parcourt avec ↑ ↓ ; la ligne choisie est détaillée dessous, avec le chemin du fichier d'où elle vient (« Fichier source ») et un bouton pour l'ouvrir. « Exporter le tableau (CSV) » enregistre les lignes affichées ; « Exporter le rapport (HTML) » tout le rapport. Les deux sont notés au journal de la session avec leur empreinte.", "Each table is sorted by a click on a column title, filtered by text or on flagged rows only, browsed with ↑ ↓; the chosen row is detailed below, with the path of the file it comes from (“Source file”) and a button to open it. “Export the table (CSV)” saves the displayed rows; “Export the report (HTML)” the whole report. Both are noted in the session log with their hash."),
-                            tr!("Windows : version, nom, fuseau horaire, dates d'installation et mises à niveau (SOFTWARE, SYSTEM) ; comptes locaux de SAM (dernière connexion, échecs, groupes, et empreintes NT et LM des mots de passe déchiffrées avec la clé de démarrage de la ruche SYSTEM, comme samdump2 ou RegRipper) et profils ; Prefetch (versions XP à 11, compressés compris) ; UserAssist, BAM/DAM, ShimCache, Amcache, SRUM (ressources, réseau, connexions par application) ; ShellBags (NTUSER.DAT et UsrClass.dat), raccourcis LNK (machine d'origine, adresse MAC, volume), Jump Lists, RecentDocs, ComDlg32, RunMRU, TypedPaths, recherches, fichiers récents d'Office ; corbeille ($I, INFO2) ; $LogFile (opérations sur les noms de fichiers) et journal USN ($J) ; interfaces, réseaux connus, profils Wi-Fi, partages, Bureau à distance sortant ; périphériques USB (USBSTOR, USB, lettres, noms de volume, setupapi) ; clés Run, Winlogon, IFEO, dossiers de démarrage, services, exclusions de Defender, tâches planifiées ; journaux d'événements (sessions et échecs, comptes et groupes, démarrages et arrêts, services, journaux effacés, horloge, processus, PowerShell, Defender, tâches, Bureau à distance, BITS, Wi-Fi, installations, USB).", "Windows: version, name, time zone, installation and upgrade dates (SOFTWARE, SYSTEM); SAM local accounts (last logon, failures, groups, and NT and LM password hashes decrypted with the SYSTEM hive's boot key, like samdump2 or RegRipper) and profiles; Prefetch (versions XP to 11, compressed included); UserAssist, BAM/DAM, ShimCache, Amcache, SRUM (resources, network, connections per application); ShellBags (NTUSER.DAT and UsrClass.dat), LNK shortcuts (original machine, MAC address, volume), Jump Lists, RecentDocs, ComDlg32, RunMRU, TypedPaths, searches, Office recent files; recycle bin ($I, INFO2); $LogFile (operations on file names) and USN journal ($J); interfaces, known networks, Wi-Fi profiles, shares, outgoing Remote Desktop; USB devices (USBSTOR, USB, letters, volume names, setupapi); Run keys, Winlogon, IFEO, startup folders, services, Defender exclusions, scheduled tasks; event logs (sessions and failures, accounts and groups, startups and shutdowns, services, cleared logs, clock, processes, PowerShell, Defender, tasks, Remote Desktop, BITS, Wi-Fi, installations, USB)."),
-                            tr!("Linux : distribution, hôte, fuseau, noyaux, montages ; paquets et historique (dpkg, apt avec l'utilisateur et la commande, yum, dnf, pacman) ; comptes (passwd, état du mot de passe sans afficher le haché, groupes d'administration, sudo, dossiers sans compte) ; historiques des interpréteurs ; fichiers récents, vim, corbeille ; NetworkManager, configuration réseau, hosts ; SSH (clés autorisées, hôtes connus, clés privées, sshd_config) ; cron, systemd, rc.local, ld.so.preload, modules, démarrage de session ; wtmp, btmp, utmp, lastlog et journaux d'authentification.", "Linux: distribution, host, time zone, kernels, mounts; packages and history (dpkg, apt with the user and the command, yum, dnf, pacman); accounts (passwd, password state without showing the hash, administration groups, sudo, folders without an account); interpreter histories; recent files, vim, trash; NetworkManager, network configuration, hosts; SSH (authorized keys, known hosts, private keys, sshd_config); cron, systemd, rc.local, ld.so.preload, modules, session startup; wtmp, btmp, utmp, lastlog and authentication logs."),
-                            tr!("macOS : version, noms, fuseau, fin de l'assistant de configuration, FileVault, historique des installations ; comptes dslocal (création, mot de passe, échecs, administrateurs), fenêtre de connexion ; KnowledgeC ; historiques ; quarantaine des téléchargements et corbeille ; autorisations TCC ; Wi-Fi, interfaces, Bluetooth ; SSH ; LaunchAgents, LaunchDaemons, cron, extensions du noyau ; FSEvents ; fichiers de journalisation.", "macOS: version, names, time zone, end of the setup assistant, FileVault, installation history; dslocal accounts (creation, password, failures, administrators), login window; KnowledgeC; histories; download quarantine and trash; TCC permissions; Wi-Fi, interfaces, Bluetooth; SSH; LaunchAgents, LaunchDaemons, cron, kernel extensions; FSEvents; log files."),
-                            tr!("Android : fabricant, modèle, version et correctifs (build.prop), comptes, applications installées ; SMS et MMS, journal d'appels, contacts, messages WhatsApp (msgstore.db en clair). iOS : version, nom de l'appareil ; Messages (SMS, iMessage), journal d'appels, contacts, messages WhatsApp (ChatStorage.sqlite).", "Android: manufacturer, model, version and patches (build.prop), accounts, installed applications; SMS and MMS, call log, contacts, WhatsApp messages (unencrypted msgstore.db). iOS: version, device name; Messages (SMS, iMessage), call log, contacts, WhatsApp messages (ChatStorage.sqlite)."),
-                            tr!("Pour chaque système, « Inventaire des artefacts » : tous les fichiers que la table des signatures range parmi les artefacts de ce système (registre, journaux, bases d'applications, mémoire, clés…), comptés par type, et les copies d'artefacts sensibles hors de leur emplacement habituel (ruches SAM, SECURITY ou SYSTEM, NTDS.dit, vidages de mémoire, clés DPAPI, trousseaux…), signalées. Un fichier y est reconnu à son contenu si « Identifier les types par signature » est passé sur lui — une copie renommée y est alors vue —, sinon à son nom ou à une extension propre à un seul format. Windows lit aussi les historiques de PowerShell (PSReadLine) et les marques de provenance des téléchargements (Zone.Identifier : adresse du fichier et de la page d'origine).", "For each system, “Artifact inventory”: all files that the signature table classes among the artifacts of this system (registry, logs, application databases, memory, keys…), counted by type, and the copies of sensitive artifacts outside their usual location (SAM, SECURITY or SYSTEM hives, NTDS.dit, memory dumps, DPAPI keys, keychains…), flagged. A file is recognized there by its content if “Identify file types by signature” has been run on it — a renamed copy is then seen —, otherwise by its name or by an extension specific to a single format. Windows also reads PowerShell histories (PSReadLine) and the provenance marks of downloads (Zone.Identifier: address of the file and of the original page)."),
-                            tr!("Rien n'est écrit sur la preuve. Une ruche du registre « sale » est complétée en mémoire par ses journaux .LOG1 et .LOG2 au format récent (Windows 8.1 et suivants), entrée par entrée vérifiée ; sinon elle est signalée. Une base ESE (SRUM) fermée sans soin n'est pas réparée. $LogFile n'est pas rejoué et ne date pas ses opérations. Les dates notées « locale » sont en heure locale du poste examiné (fuseau indiqué dans l'identification du système) ; elles sont données telles qu'écrites, sans conversion, et rangées dans la chronologie comme si elles étaient en UTC. Ne sont pas décodés : journal binaire de systemd, journaux unifiés de macOS, listes de fichiers récents de macOS (sfl2), fichiers .evt de Windows XP.", "Nothing is written to the evidence. A “dirty” registry hive is completed in memory by its .LOG1 and .LOG2 journals in the recent format (Windows 8.1 and later), entry by entry verified; otherwise it is flagged. An ESE database (SRUM) closed carelessly is not repaired. $LogFile is not replayed and does not date its operations. Dates noted “local” are in the local time of the examined computer (time zone given in the system identification); they are given as written, without conversion, and placed in the timeline as if they were in UTC. Not decoded: systemd binary journal, macOS unified logs, macOS recent file lists (sfl2), Windows XP .evt files."),
-                            tr!("Les secrets présents sur la preuve sont affichés pour documentation (empreintes des mots de passe de Windows, Linux et macOS, clés Wi-Fi) : OExplore les lit, ne les casse pas et n'y touche pas sur la preuve. Une clé Wi-Fi protégée par DPAPI (Windows) est montrée chiffrée.", "Secrets present on the evidence are shown for documentation (Windows, Linux and macOS password hashes, Wi-Fi keys): OExplore reads them, does not crack them and does not touch them on the evidence. A Wi-Fi key protected by DPAPI (Windows) is shown encrypted."),
-                            tr!("Les lignes signalées (emplacement inhabituel, échec de connexion, journal effacé, connexion à distance, service ou tâche suspects, compte privilégié…) sont des pistes, pas des conclusions.", "Flagged rows (unusual location, logon failure, cleared log, remote connection, suspicious service or task, privileged account…) are leads, not conclusions."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Icônes et logos", "Icons and logos"),
-                        &[
-                            tr!("Dans l'onglet « Filtres » du panneau de gauche, le filtre Type montre, sous « Images » cochée, une case à trois états « Icônes et logos » : cochée, seulement les icônes et logos détectés parmi les images de l'onglet actif ; à « - », les images sauf eux. Elle reste grisée, « traitement à lancer », tant que la détection (menu Traitements, ou étape des traitements automatiques) n'a examiné aucune image. Aucun fichier n'est déplacé ni modifié.", "In the left panel's “Filters” tab, the Type filter shows, under “Images” when checked, a three-state “Icons and logos” box: checked, only the icons and logos detected among the active tab's images; at “-”, the images except them. It stays greyed out, “task to run”, as long as detection (Processing menu, or a step of automatic processing) has examined no image. No file is moved or modified."),
-                            tr!("Les images sont examinées en tâche de fond, à mesure qu'un onglet en a besoin ; la liste se met à jour pendant ce temps. Le menu Traitements lance aussi l'examen sur l'onglet, la sélection ou toute l'image, avec un bilan dans le journal.", "Images are examined in the background, as a tab needs them; the list updates meanwhile. The Processing menu also starts the examination on the tab, the selection or the whole image, with a summary in the log."),
-                            tr!("Deux modes, dans Réglages > Paramètres > Icônes et logos : par seuil, où cinq mesures (pourtour transparent, tour d'une seule couleur, épaisseur de ce cadre, couleurs dominantes, aplats) donnent un score comparé au seuil ; affiné, où chaque mesure, plus le canal de transparence, est un critère à cocher.", "Two modes, in Settings > Preferences > Icons and logos: by threshold, where five measurements (transparent border, single-color rim, thickness of this frame, dominant colors, flat areas) give a score compared with the threshold; refined, where each measurement, plus the transparency channel, is a criterion to check."),
-                            tr!("Une image plus grande que la limite (800 px par défaut) n'est jamais décodée ni classée icône : c'est ce qui évite de prendre une planche de BD ou un scan à marges blanches pour un logo.", "An image larger than the limit (800 px by default) is never decoded or classified as an icon: this is what avoids taking a comic page or a scan with white margins for a logo."),
-                            tr!("Le panneau Propriétés donne le verdict pour l'image sélectionnée, et le détail des mesures en infobulle. Les réglages sont gardés d'un lancement à l'autre.", "The Properties panel gives the verdict for the selected image, and the detail of the measurements in a tooltip. The settings are kept from one launch to the next."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Traitements (menu Traitements)", "Tasks (Processing menu)"),
-                        &[
-                            tr!("Aucun traitement ne se lance de lui-même, ni à l'ouverture ni ensuite : chacun se lance d'ici, du menu contextuel ou d'un bouton. Seul l'affichage suit ce que vous faites (aperçu et propriétés du fichier sélectionné, vignettes en vue Vignettes, examen des images quand vous choisissez le tri des icônes).", "No task starts by itself, neither on opening nor afterwards: each one is started from here, from the context menu or from a button. Only the display follows what you do (preview and properties of the selected file, thumbnails in the Thumbnails view, examination of images when you choose the icon sorting)."),
-                            tr!("« Lancer les traitements automatiques » (en tête du menu) enchaîne plusieurs traitements sur la portée choisie (« Sur : » l'onglet actif, la sélection ou toute l'image), chacun lancé dès que le précédent est fini. Ordre par défaut : analyser l'OS, extraire les éléments de navigation web, identifier les types par signature, récupérer par carving, extraire les objets enfants des conteneurs, puis de nouveau identifier les types, analyser l'OS et extraire les éléments de navigation web (ils voient alors ce que le carving et l'extraction ont ajouté : un système dans un disque virtuel, un navigateur dans une archive…), puis indexer le contenu (le filtre « Recherche dans le contenu » y cherche ensuite ; un fichier binaire d'apparence aléatoire y est reconnu et écarté comme chiffré), et enfin détecter les fichiers chiffrés par entropie. L'ordre se règle dans Réglages > Paramètres > Traitements automatiques : une étape s'y ajoute, s'y retire, s'y déplace, et peut revenir plusieurs fois. Deux traitements hors de l'ordre par défaut peuvent y être ajoutés : calculer les empreintes des fichiers, et détecter les icônes et logos (avec les réglages de son onglet des Paramètres).", "“Run automatic processing” (at the top of the menu) chains several tasks on the chosen scope (“On:” the active tab, the selection or the whole image), each one started as soon as the previous one is finished. Default order: analyze the OS, extract web browsing artifacts, identify file types by signature, recover by carving, extract child objects from containers, then again identify file types, analyze the OS and extract web browsing artifacts (they then see what carving and extraction added: a system in a virtual disk, a browser in an archive…), then index the content (the “Content search” filter then searches it; a binary file of random appearance is recognized there and set aside as encrypted), and finally detect encrypted files by entropy. The order is set in Settings > Preferences > Automatic processing: a step can be added, removed or moved there, and can come back several times. Two tasks outside the default order can be added there: compute file hashes, and detect icons and logos (with the settings of its Preferences tab)."),
-                            tr!("Chaque étape est le traitement du menu du même nom : son résultat s'ouvre dans son onglet et le menu Analyse le retrouve, comme s'il avait été lancé à la main. Une étape sans rien à faire est passée, et le journal dit pourquoi : pas d'image brute à balayer en mode logique, portée qui ne couvre aucun volume entier pour le carving ou l'analyse du système… Celle-ci n'est pas passée faute de système reconnu : les volumes sans système sont analysés quand même. Une identification des types qui revient dans l'ordre ne lit que les fichiers pas encore identifiés : les autres donneraient le même type. Le carving prend les types, l'alignement et l'espace balayé de sa fenêtre, l'extraction les options de la sienne (par défaut : tous les types, 512 octets, espace non alloué ; conteneurs imbriqués et documents compris).", "Each step is the menu task of the same name: its result opens in its tab and the Analysis menu finds it, as if it had been started by hand. A step with nothing to do is skipped, and the log says why: no raw image to scan in logical mode, scope covering no whole volume for carving or system analysis… The latter is not skipped for lack of a recognized system: volumes without a system are analyzed anyway. A type identification that comes back in the order only reads files not yet identified: the others would give the same type. Carving takes the types, the alignment and the scanned space from its window, extraction the options from its own (by default: all types, 512 bytes, unallocated space; nested containers and documents included)."),
-                            tr!("La portée des traitements automatiques est figée au lancement (changer ensuite d'onglet ou de sélection n'y fait rien) et revue à chaque étape : les objets enfants extraits sous un conteneur de la portée, ou les fichiers carvés d'une partition choisie en entière, sont traités par les étapes suivantes ; rien hors d'elle. Le carving et l'analyse du système portent sur des volumes entiers (espace libre, registre, comptes, journaux) : ils ne s'appliquent qu'aux volumes que la portée couvre en entier (toute l'image, ou une partition choisie) ; sur un dossier ou des fichiers, ils sont passés, et le journal le dit.", "The scope of automatic processing is fixed at launch (changing tab or selection afterwards does nothing to it) and reviewed at each step: child objects extracted under a container of the scope, or carved files of a partition chosen in full, are processed by the following steps; nothing outside it. Carving and system analysis cover whole volumes (free space, registry, accounts, logs): they only apply to the volumes the scope covers in full (the whole image, or a chosen partition); on a folder or files, they are skipped, and the log says so."),
-                            tr!("Pendant l'enchaînement, le menu Traitements dit où il en est (étape 3 sur 10…) et aucun autre traitement ne se lance ; la barre d'état le rappelle devant le traitement en cours. « Arrêter », dans la barre d'état ou le menu Traitements, interrompt l'étape en cours et ne lance pas les suivantes ; une étape interrompue par une erreur n'arrête pas les suivantes. Lancé pendant un traitement (les empreintes de l'image à l'ouverture, par exemple), l'enchaînement attend qu'il finisse. Le journal de la session note le lancement, chaque étape et le bilan.", "During the chain, the Processing menu says where it stands (step 3 of 10…) and no other task starts; the status bar shows it before the current task. “Stop”, in the status bar or the Processing menu, interrupts the current step and does not start the following ones; a step interrupted by an error does not stop the following ones. Started during a task (the image hashes on opening, for example), the chain waits for it to finish. The session log notes the launch, each step and the summary."),
-                            tr!("Identification des types par signature : lit l'en-tête de chaque fichier et signale les extensions trompeuses. Tant qu'elle n'a pas été lancée, le type affiché est déduit de l'extension, en estompé ; les objets retrouvés par carving ou extraits d'un conteneur sont identifiés par ce traitement-là.", "File type identification by signature: reads the header of each file and flags misleading extensions. As long as it has not been run, the type shown is deduced from the extension, dimmed; objects found by carving or extracted from a container are identified by this task."),
-                            tr!("La recherche dans le contenu et la recherche par empreinte se font dans les filtres de l'onglet : « Recherche dans le contenu » (une fois le contenu indexé, voir plus bas ; Ctrl+Maj+F y met le curseur) et « MD5 » (une ou plusieurs empreintes MD5, SHA-1 ou SHA-256, une fois les empreintes calculées). La vue hexadécimale d'un fichier cherche dans ses octets : texte, octets en hexadécimal (?? pour un octet quelconque) ou expression régulière.", "Content search and hash search are done in the tab's filters: “Content search” (once the content is indexed, see below; Ctrl+Shift+F puts the cursor there) and “MD5” (one or more MD5, SHA-1 or SHA-256 hashes, once the hashes are computed). The hexadecimal view of a file searches its bytes: text, bytes in hexadecimal (?? for any byte) or regular expression."),
-                            tr!("Jeux d'empreintes : des listes de fichiers connus (NSRL, à écarter) ou à signaler (fichiers recherchés), en texte, en CSV de la NSRL ou en sortie de md5sum, sont comparées aux empreintes calculées. La colonne « Jeu d'empreintes » et deux filtres en tirent parti ; les fichiers à signaler figurent dans le rapport.", "Hash sets: lists of known files (NSRL, to set aside) or notable files (files sought), as text, NSRL CSV or md5sum output, are compared with the computed hashes. The “Hash set” column and two filters make use of them; notable files appear in the report."),
-                            tr!("Détection des fichiers chiffrés par entropie et test du χ², y compris le profil des conteneurs VeraCrypt / TrueCrypt (présomption).", "Detection of encrypted files by entropy and χ² test, including the profile of VeraCrypt / TrueCrypt containers (presumption)."),
-                            tr!("Empreintes MD5, SHA-1 et SHA-256 des fichiers, et de l'image entière, comparées aux empreintes de l'image entière stockées dans la preuve (E01). Un secteur illisible est remplacé par des zéros, compté et situé (LBA) : l'empreinte est alors dite incomplète, elle ne prouve pas l'intégrité. L'empreinte d'un fichier est aussi dite incomplète quand sa taille déclarée dépasse ses fragments, quand l'emplacement d'une partie est perdu, ou quand il touche une zone que l'outil d'acquisition n'a pas pu lire. Réglages > Paramètres peut faire calculer l'empreinte de l'image dès son ouverture.", "MD5, SHA-1 and SHA-256 hashes of files, and of the whole image, compared with the whole image hashes stored in the evidence (E01). An unreadable sector is replaced by zeros, counted and located (LBA): the hash is then called incomplete, it does not prove integrity. A file's hash is also called incomplete when its declared size exceeds its fragments, when the location of a part is lost, or when it touches an area the acquisition tool could not read. Settings > Preferences can have the image hash computed as soon as it is opened."),
-                            tr!("AFF4 : les empreintes qu'il stocke ne portent pas sur le disque reconstitué mais sur ce que le conteneur range. Le même traitement les vérifie toutes, comme le validateur de référence : contenu des flux (MD5, SHA-1, SHA-256, SHA-512, BLAKE2b), empreintes de chaque bloc, index, segments de la carte, arbre d'empreintes jusqu'à l'image (blockMapHash, image répartie comprise), empreinte du disque entier des images antérieures au standard (linearBlockHash), empreintes des fichiers d'un conteneur logique, CRC-32 de chaque segment ZIP. Les contrôles non conformes sont notés au journal de la session ; tous sont repris dans le rapport.", "AFF4: the hashes it stores do not cover the rebuilt disk but what the container holds. The same task verifies them all, like the reference validator: stream content (MD5, SHA-1, SHA-256, SHA-512, BLAKE2b), hashes of each block, index, map segments, hash tree up to the image (blockMapHash, split image included), whole disk hash of pre-standard images (linearBlockHash), file hashes of a logical container, CRC-32 of each ZIP segment. Non-conforming checks are noted in the session log; all are included in the report."),
-                            tr!("Extraction des objets enfants des conteneurs (archives, fichiers OLE, courriels) : voir la section « Conteneurs et objets enfants ».", "Extraction of child objects from containers (archives, OLE files, emails): see the “Containers and child objects” section."),
-                            tr!("Extraction des éléments de navigation web (historique, cookies, téléchargements, cache, favicons, favoris, onglets des navigateurs, y compris dans les dossiers qui portent leur nom) : voir la section « Éléments de navigation web ».", "Extraction of web browsing artifacts (history, cookies, downloads, cache, favicons, bookmarks, browser tabs, including in folders bearing their name): see the “Web browsing artifacts” section."),
-                            tr!("Analyse du système d'exploitation (Windows, Linux, macOS, Android, iOS) : voir la section « Analyse du système d'exploitation ».", "Operating system analysis (Windows, Linux, macOS, Android, iOS): see the “Operating system analysis” section."),
-                            tr!("Chaque traitement se lance « Sur : » l'onglet actif, la sélection ou toute l'image : identification des types, extraction des objets enfants, indexation du contenu, éléments de navigation web, entropie, empreintes, icônes et logos, comparaison aux jeux d'empreintes, et les traitements automatiques. L'onglet : ce qu'il montre (image, partition, dossier ou conteneur, fichier affiché, éléments d'un résultat). La sélection : les éléments sélectionnés dans la liste ; si rien n'y est sélectionné, ce qui est choisi dans le panneau de gauche (l'image, une partition, un dossier ou un conteneur) ou le fichier affiché. Un dossier, ou un conteneur dont les objets enfants ont été extraits, compte pour tout ce qu'il contient, à toute profondeur. Le menu dit chaque fois ce que recouvre la portée ; le journal et l'affaire la notent. Les traitements qui portent par nature sur un tout le disent : l'analyse de l'OS se choisit par système reconnu, le carving par volume (celui de l'onglet actif, ceux de la sélection, ou tous), les empreintes de l'image sur l'image entière.", "Each task is started “On:” the active tab, the selection or the whole image: type identification, child object extraction, content indexing, web browsing artifacts, entropy, hashes, icons and logos, comparison with hash sets, and automatic processing. The tab: what it shows (image, partition, folder or container, displayed file, items of a result). The selection: the items selected in the list; if nothing is selected there, what is chosen in the left panel (the image, a partition, a folder or a container) or the displayed file. A folder, or a container whose child objects have been extracted, counts for everything it contains, at any depth. The menu always says what the scope covers; the log and the case note it. The tasks that by nature cover a whole say so: OS analysis is chosen per recognized system, carving per volume (that of the active tab, those of the selection, or all), image hashes on the whole image."),
-                            tr!("Un seul traitement à la fois : tant que l'un tourne (barre d'état), le menu Traitements le rappelle et grise les autres ; lancé d'ailleurs (menu contextuel, bouton, fenêtre de recherche), un traitement est refusé, et le journal dit lequel est en cours. Il faut attendre qu'il finisse, ou l'arrêter (« Arrêter », dans la barre d'état). Ne comptent pas : l'ouverture de la preuve, l'enregistrement de l'affaire, la recherche par nom (immédiate), l'aperçu et les vignettes. L'examen des images que demande le tri des icônes d'un onglet cède la place au traitement lancé, et reprend quand il est fini.", "One task at a time: as long as one is running (status bar), the Processing menu says so and grays out the others; started from elsewhere (context menu, button, search window), a task is refused, and the log says which one is running. You must wait for it to finish, or stop it (“Stop”, in the status bar). Not counted: opening the evidence, saving the case, name search (immediate), preview and thumbnails. The examination of images that a tab's icon sorting requires gives way to the task started, and resumes when it is finished."),
-                            tr!("Plusieurs fils se partagent les fichiers d'un même traitement (identification des types, détection du chiffrement, empreintes, recherche dans le contenu, éléments de navigation web) : leur nombre se règle dans Réglages > Paramètres > Ressources. Les résultats ne dépendent pas du nombre de fils ; ils sont rangés dans le même ordre.", "Several threads share the files of a same task (type identification, encryption detection, hashes, content search, web browsing artifacts): their number is set in Settings > Preferences > Resources. The results do not depend on the number of threads; they are stored in the same order."),
-                            tr!("Pendant un traitement, l'interface reste fluide : les fils du traitement passent après elle quand les cœurs sont tous pris, et les lectures de la preuve se font sans s'attendre les unes les autres (l'aperçu et la vue hexadécimale ne patientent pas derrière le traitement). Une liste n'est refaite que si ses filtres ou son tri dépendent de ce que le traitement apprend (type, entropie, empreintes, icônes, balises), au plus une fois par seconde, et d'autant moins souvent qu'elle est longue ; sinon, ses colonnes se mettent à jour d'elles-mêmes. Le journal ne dessine que ses lignes visibles.", "During a task, the interface stays smooth: the task's threads give way to it when all cores are busy, and reads of the evidence happen without waiting for one another (the preview and the hexadecimal view do not wait behind the task). A list is only rebuilt if its filters or its sorting depend on what the task learns (type, entropy, hashes, icons, tags), at most once per second, and all the less often as it is long; otherwise, its columns update by themselves. The log only draws its visible lines."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Recherche dans le contenu (index)", "Content search (index)"),
-                        &[
-                            tr!("Menu Traitements > « Indexer le contenu… » : le texte de chaque fichier est extrait une fois et rangé dans un index, sur l'onglet, la sélection ou toute l'image. Ensuite, le filtre « Recherche dans le contenu », en tête du panneau des filtres, y cherche en un instant, sans relire la preuve, et se combine avec les autres filtres de l'onglet.", "Processing menu > “Index the content…”: the text of each file is extracted once and stored in an index, on the tab, the selection or the whole image. Then the “Content search” filter, at the top of the filters panel, searches it in an instant, without rereading the evidence, and combines with the tab's other filters."),
-                            tr!("Ce qui est lu : textes (UTF-8, UTF-16, Windows-1252 ; un texte de toute taille, par tranches de 16 Mio coupées entre deux mots), HTML (scripts et styles écartés), documents bureautiques (texte, tableaux, propriétés dont les auteurs, commentaires, texte supprimé gardé par le suivi des modifications), PDF (page par page, d'après les glyphes dessinés : le texte invisible d'une numérisation avec reconnaissance de caractères compte aussi), courriels (EML, EMLX, MSG, mbox, PST et OST : en-têtes, corps, nom et texte des pièces jointes, un document par message), bases SQLite (cellules de chaque table et enregistrements effacés retrouvés), et pour tout autre fichier, binaire ou inconnu, ses chaînes (suites lisibles d'au moins 5 caractères, en 8 bits et en UTF-16).", "What is read: texts (UTF-8, UTF-16, Windows-1252; a text of any size, in 16 MiB slices cut between two words), HTML (scripts and styles set aside), office documents (text, tables, properties including authors, comments, deleted text kept by change tracking), PDF (page by page, from the drawn glyphs: the invisible text of a scan with character recognition counts too), emails (EML, EMLX, MSG, mbox, PST and OST: headers, body, name and text of attachments, one document per message), SQLite databases (cells of each table and deleted records found), and for any other file, binary or unknown, its strings (readable sequences of at least 5 characters, in 8 bits and in UTF-16)."),
-                            tr!("Ce qui est écarté, la raison notée : images, sons et vidéos ; archives et images disque (leurs objets enfants sont indexés à leur place, une fois extraits) ; fichiers chiffrés (indice dans l'en-tête, ou verdict de l'entropie) ; programmes et bibliothèques, sauf case cochée ; documents au-delà de la taille réglée (128 Mio par défaut) et fichiers binaires au-delà de la leur (64 Mio). L'espace non alloué et le slack ne sont lus que si leur case est cochée (non par défaut) : leurs chaînes sont alors indexées, l'espace non alloué par tranches.", "What is set aside, the reason noted: images, sounds and videos; archives and disk images (their child objects are indexed in their place, once extracted); encrypted files (clue in the header, or entropy verdict); programs and libraries, unless the box is checked; documents beyond the set size (128 MiB by default) and binary files beyond theirs (64 MiB). Unallocated space and slack are only read if their box is checked (not by default): their strings are then indexed, unallocated space in slices."),
-                            tr!("Un fichier au même contenu qu'un fichier déjà indexé (document lu en entier, ou SHA-256 déjà calculé) n'est pas relu : il reçoit les mêmes documents. Relancée, l'indexation complète l'index : seuls les fichiers apparus depuis (carving, objets enfants) et ceux écartés ou en échec sont lus ; « Tout refaire » le remplace.", "A file with the same content as a file already indexed (document read in full, or SHA-256 already computed) is not reread: it receives the same documents. Run again, indexing completes the index: only files that appeared since (carving, child objects) and those set aside or failed are read; “Redo everything” replaces it."),
-                            tr!("Le texte saisi est trouvé partout où il se trouve, même au milieu d'un mot : « mat » trouve « matin », « format » et « mat ». Majuscules et accents ne comptent pas : « ete » trouve « Été ». Un seul caractère se trouve dans presque tous les mots : il se cherche entre guillemets, comme mot entier.", "The text entered is found wherever it is, even in the middle of a word: “form” finds “format”, “uniform” and “form”. Case and accents do not matter: “cafe” finds “Café”. A single character is found in almost every word: it is searched between quotes, as a whole word."),
-                            tr!("Syntaxe : plusieurs textes, tous présents ; OU entre deux, l'un ou l'autre ; -texte, sans lui ; \"mat\", le mot entier et lui seul ; \"rendez-vous à la gare\", ces mots entiers, côte à côte et dans cet ordre ; mat*, au début d'un mot ; *mat, à la fin d'un mot (deux caractères au moins). Sans guillemets, un texte fait de plusieurs mots (jean-pierre, l'enquête, 06.12.34) se cherche comme dans le texte affiché, les séparateurs (espace, tiret, point, apostrophe) valant les uns pour les autres : « an-pie » trouve « Jean-Pierre ». Les extraits et le texte extrait surlignent la partie du mot qui répond.", "Syntax: several texts, all present; OR between two, one or the other; -text, without it; \"form\", the whole word and only it; \"meet at the station\", these whole words, side by side and in this order; form*, at the start of a word; *form, at the end of a word (two characters at least). Without quotes, a text made of several words (jean-pierre, o'brien, 06.12.34) is searched as in the displayed text, separators (space, hyphen, period, apostrophe) standing for one another: “an-pie” finds “Jean-Pierre”. Excerpts and extracted text highlight the part of the word that matches."),
-                            tr!("Ce que l'index ne retient pas : une suite de plus de 64 caractères sans espace (base64, empreinte, clé) n'est pas indexée, ni rien de ce qu'elle contient ; elle se cherche par regex (ci-dessous), ou dans les octets d'un fichier (vue hexadécimale). Un texte qui se trouve dans plus d'un million de mots différents de l'index est refusé, avec un message : précisez-le.", "What the index does not keep: a sequence of more than 64 characters without a space (base64, hash, key) is not indexed, nor anything it contains; it is searched by regex (below), or in the bytes of a file (hexadecimal view). A text found in more than a million different words of the index is refused, with a message: make it more precise."),
-                            tr!("« Recherche par regex » (case sous le champ) : le texte saisi est une expression régulière (syntaxe de la bibliothèque Rust regex), cherchée dans tout le texte extrait, tel qu'il s'affiche, et non dans l'index. Plus lente (tout le texte indexé est relu, sur plusieurs fils ; le filtre dit où elle en est), elle trouve aussi ce que l'index ne retient pas et les motifs : téléphones \\d{2}(\\.\\d{2}){4}, courriels, IBAN, numéros de pièces. Majuscules confondues ((?-i) pour les distinguer) ; les accents comptent ([eé]t[eé]) ; ^ et $ marquent le début et la fin d'une ligne. Une expression qui accepte une occurrence vide (a*) est refusée. Une occurrence ne passe pas d'une partie du texte à la suivante (page, message, tranche de 16 Mio). Les extraits et le texte extrait la surlignent ; « Chercher dans toute l'image » donne le nombre d'occurrences de chaque fichier, et la vue hexadécimale relance l'expression dans les octets (UTF-8).", "“Regex search” (box under the field): the text entered is a regular expression (syntax of the Rust regex library), searched in all the extracted text, as displayed, and not in the index. Slower (all the indexed text is reread, on several threads; the filter says how far it has got), it also finds what the index does not keep and patterns: phone numbers \\d{2}(\\.\\d{2}){4}, emails, IBANs, document numbers. Case-insensitive ((?-i) to distinguish case); accents count ([eé]t[eé]); ^ and $ mark the start and end of a line. An expression that accepts an empty match (a*) is refused. A match does not run from one part of the text into the next (page, message, 16 MiB slice). Excerpts and extracted text highlight it; “Search the whole image” gives the number of matches of each file, and the hexadecimal view runs the expression again in the bytes (UTF-8)."),
-                            tr!("« Charger une liste (.txt)… » (sous le champ) : un fichier texte, un terme par ligne, remplace le texte saisi ; un fichier répond s'il contient l'un des termes. Chaque ligne se lit comme un seul texte de la syntaxe ci-dessus, sans opérateur (mat, \"mot entier\", début*, *fin, ou plusieurs mots côte à côte, comme dans le texte affiché) ; « Recherche par regex » cochée, chaque ligne est une expression régulière. Lignes vides ignorées ; une ligne fautive est dite par son numéro. Fichier en UTF-8, UTF-16 (Bloc-notes « Unicode ») ou Windows-1252, 10 000 termes et 16 Mio au plus ; lu au chargement (modifié ensuite, il se recharge). « Retirer » revient au champ. Le filtre Nom a le même bouton : un nom par ligne, lu selon le mode choisi (texte, jokers ou regex).", "“Load a list (.txt)…” (under the field): a text file, one term per line, replaces the text entered; a file matches if it contains one of the terms. Each line is read as a single text of the syntax above, without operators (form, \"whole word\", start*, *end, or several words side by side, as in the displayed text); with “Regex search” checked, each line is a regular expression. Empty lines ignored; a faulty line is reported by its number. File in UTF-8, UTF-16 (Notepad “Unicode”) or Windows-1252, 10,000 terms and 16 MiB at most; read on loading (modified afterwards, it reloads). “Remove” returns to the field. The Name filter has the same button: one name per line, read according to the chosen mode (text, wildcards or regex)."),
-                            tr!("La liste descend dans tous les sous-dossiers. Le filtre dit combien de fichiers répondent, et combien de fichiers de la liste n'ont pas été indexés : ceux-là ne peuvent pas répondre, leur absence ne prouve rien. La case « Fichiers non indexés » cochée les liste ; à « - », elle les écarte (les seuls fichiers indexés) ; le panneau Propriétés dit pour chacun pourquoi (écarté, en échec, pas encore traité). « Chercher dans toute l'image » ouvre un onglet de résultat, avec le nombre d'occurrences de chaque fichier ; la vue hexadécimale y relance les mots cherchés dans les octets.", "The list goes down into all subfolders. The filter says how many files match, and how many files of the list have not been indexed: those cannot match, their absence proves nothing. The “Unindexed files” box checked lists them; at “-”, it sets them aside (only indexed files); the Properties panel says why for each (set aside, failed, not yet processed). “Search the whole image” opens a result tab, with the number of matches of each file; the hexadecimal view runs the searched words again in the bytes."),
-                            tr!("Panneau Propriétés : « Contenu indexé » (oui, avec le nombre de documents et de mots ; sinon pourquoi), les extraits qui répondent à la recherche de l'onglet actif, occurrences surlignées, et « Afficher le texte extrait » : le texte tel qu'il a été indexé, partie par partie (page, message, table, tranche), recherche surlignée.", "Properties panel: “Indexed content” (yes, with the number of documents and words; otherwise why), the excerpts matching the active tab's search, matches highlighted, and “Show the extracted text”: the text as it was indexed, part by part (page, message, table, slice), search highlighted."),
-                            tr!("Pendant la session, l'index est écrit dans un dossier de travail du dossier des fichiers temporaires (à côté d'OExplore par défaut ; jamais sur le support examiné : la garde le vérifie), effacé à la fermeture. À l'enregistrement de l'affaire, il est rangé à côté de son fichier, dans le dossier « <affaire> (texte indexé) » : segments et manifeste (index.json, avec le SHA-256 de chaque segment). L'affaire garde le SHA-256 du manifeste ; au chargement, le manifeste et chaque segment sont vérifiés, et un index altéré n'est pas rechargé (le journal le dit).", "During the session, the index is written in a working folder of the temporary files folder (next to OExplore by default; never on the examined medium: the guard checks it), erased on closing. When the case is saved, it is stored next to its file, in the “<case> (texte indexé)” folder: segments and manifest (index.json, with the SHA-256 of each segment). The case keeps the SHA-256 of the manifest; on loading, the manifest and each segment are verified, and an altered index is not reloaded (the log says so)."),
-                            tr!("Tant que l'indexation n'a rien donné, le filtre est grisé : déroulé, il propose « Indexer le contenu… ». Il s'active dès la fin de l'indexation, ou au chargement d'une affaire dont l'index a été rechargé.", "As long as indexing has produced nothing, the filter is grayed out: expanded, it offers “Index the content…”. It becomes active as soon as indexing finishes, or when loading a case whose index was reloaded."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Récupération par carving", "Recovery by carving"),
-                        &[
-                            tr!("Retrouve des fichiers effacés d'après leur signature, sans passer par le système de fichiers.", "Finds deleted files from their signature, without going through the file system."),
-                            tr!("Avant de lancer : choix des types recherchés, de l'alignement des en-têtes (512 octets retrouve aussi les fichiers d'un ancien formatage ; 4096 est plus rapide) et, si besoin, balayage de l'espace alloué (fichiers imbriqués dans d'autres) en plus du non alloué.", "Before starting: choice of the types searched, of the header alignment (512 bytes also finds files from an old formatting; 4096 is faster) and, if needed, scanning of allocated space (files nested in others) in addition to unallocated space."),
-                            tr!("Résultats rangés dans le dossier « $Carving », classés par fiabilité : « fiable », le fichier est entier et les sommes de contrôle de son format se recalculent (PNG, ZIP, gzip, Ogg, journal EVTX, exécutable PE dont la somme est remplie) ; « probable », sa structure seule se tient de bout en bout ; « partiel », seul le début a été retrouvé.", "Results placed in the “$Carving” folder, classified by reliability: “reliable”, the file is whole and the checksums of its format can be recomputed (PNG, ZIP, gzip, Ogg, EVTX log, PE executable whose checksum is filled in); “probable”, its structure alone holds together from end to end; “partial”, only the beginning was found."),
-                            tr!("Le type d'un en-tête est le plus précis de la table des signatures (un CR3 n'est pas pris pour un MP4, ni un CR2 pour un TIFF), et l'extension vient de la structure (DOCX, DLL, DNG, Opus…).", "The type of a header is the most precise in the signature table (a CR3 is not taken for an MP4, nor a CR2 for a TIFF), and the extension comes from the structure (DOCX, DLL, DNG, Opus…)."),
-                            tr!("Limites : un Prefetch compressé de Windows 10 et 11 ne dit pas la longueur de ses données, il n'est pas retrouvé ; dans un journal EVTX, la place laissée libre après les enregistrements d'un fragment n'est couverte par aucune somme de contrôle.", "Limits: a compressed Prefetch from Windows 10 and 11 does not state the length of its data, it is not found; in an EVTX log, the space left free after the records of a chunk is covered by no checksum."),
-                            tr!("Pour un volume APFS, le carving porte sur l'espace libre de son conteneur.", "For an APFS volume, carving covers the free space of its container."),
-                            tr!("Indisponible en mode logique.", "Unavailable in logical mode."),
-                        ],
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("•");
-                        ui.label(trf!("Formats reconnus par le carving : {carving}.", "Formats recognized by carving: {carving}."));
-                    });
-                    section(
-                        ui,
-                        tr!("Paramètres (menu Réglages)", "Preferences (Settings menu)"),
-                        &[
-                            tr!("Outils externes : ffmpeg, ffprobe et libmpv, trouvés ou non sur le poste, avec leur version et leur emplacement, et ce que chacun permet. « Détecter à nouveau » refait la recherche après une installation, sans relancer OExplore ; le résultat est noté dans le journal.", "External tools: ffmpeg, ffprobe and libmpv, found or not on this computer, with their version and location, and what each one allows. “Detect again” redoes the search after an installation, without restarting OExplore; the result is noted in the log."),
-                            tr!("« Mode strict : aucun outil externe (ffmpeg, libmpv) » (onglet Outils externes) : rien de la preuve n'est confié à un programme tiers ; pas de lecture audio ou vidéo, et des vignettes vidéo seulement pour les formats qu'OExplore décode lui-même.", "“Strict mode: no external tool (ffmpeg, libmpv)” (External tools tab): nothing from the evidence is entrusted to a third-party program; no audio or video playback, and video thumbnails only for the formats OExplore decodes itself."),
-                            tr!("« Montrer un aperçu avec plusieurs scènes » : la vignette de chaque vidéo devient une planche de scènes, chacune prise au milieu d'une tranche égale de la durée, disposées au plus près du carré. « Nombre de scènes » va de 2 à 16 (6 par défaut). Décochée, la vignette est une seule image : vers la première seconde par ffmpeg, au milieu de la vidéo par les images clés. Une scène tirée des images clés est la dernière image clé avant le milieu de sa tranche : sur une vidéo qui en a peu, plusieurs tranches donnent la même image, gardée une seule fois.", "“Show a preview with several scenes”: each video's thumbnail becomes a contact sheet of scenes, each one taken in the middle of an equal slice of the duration, arranged as close to a square as possible. “Number of scenes” goes from 2 to 16 (6 by default). Unchecked, the thumbnail is a single image: around the first second through ffmpeg, in the middle of the video through keyframes. A scene taken from keyframes is the last keyframe before the middle of its slice: on a video that has few, several slices give the same image, kept only once."),
-                            tr!("Une vidéo dont la durée est inconnue, ou dont moins de deux scènes se décodent, garde une seule image. Chaque scène étant décodée à part, une planche demande un peu plus de temps qu'une image seule.", "A video whose duration is unknown, or of which fewer than two scenes can be decoded, keeps a single image. Each scene being decoded separately, a contact sheet takes a little more time than a single image."),
-                            tr!("Chargement : « Calculer les empreintes de l'image dès son ouverture » (MD5, SHA-1 et SHA-256 du flux brut, en arrière-plan, interruptible ; vérification de l'arbre d'empreintes d'un conteneur AFF4) et « Avertir avant d'ouvrir un dossier en mode logique » (son parcours par le système peut mettre à jour des dates d'accès sur le support examiné).", "Loading: “Compute the image hashes as soon as it is opened” (MD5, SHA-1 and SHA-256 of the raw stream, in the background, interruptible; verification of the hash tree of an AFF4 container) and “Warn before opening a folder in logical mode” (browsing it through the system may update access dates on the examined medium)."),
-                            tr!("Horodatage : le fuseau horaire du poste d'origine, choisi dans la base IANA intégrée à OExplore (Europe/Paris, America/New_York…, heure d'été et changements d'autrefois compris), ou un décalage fixe quand seul le décalage est connu ; « Celui de ce poste » propose le fuseau du poste d'examen. Les dates que le système de fichiers enregistre en UTC (NTFS, ext4, APFS, HFS+, comme celles des courriels et de la navigation web) sont montrées à l'heure de ce fuseau. Il ne s'applique pas aux systèmes qui écrivent l'heure locale sans fuseau (FAT, certaines dates exFAT, ZIP) : leurs dates restent telles qu'écrites. L'onglet dit, pour chaque volume de la preuve ouverte, ce que le fuseau fait de ses dates ; la feuille d'un volume (panneau Propriétés) aussi.", "Timestamps: the time zone of the original computer, chosen in the IANA database built into OExplore (Europe/Paris, America/New_York…, daylight saving time and past changes included), or a fixed offset when only the offset is known; “This computer's” offers the time zone of the examination workstation. Dates that the file system records in UTC (NTFS, ext4, APFS, HFS+, like those of emails and web browsing) are shown in the time of this time zone. It does not apply to systems that write local time without a time zone (FAT, some exFAT dates, ZIP): their dates remain as written. The tab says, for each volume of the open evidence, what the time zone does to its dates; so does a volume's sheet (Properties panel)."),
-                            tr!("« Appliquer automatiquement ce fuseau à chaque image, dossier ou disque ouvert » : chaque preuve reçoit ce fuseau dès son ouverture, et la preuve ouverte le suit quand il change. Décochée, une preuve s'ouvre sans fuseau ; « Appliquer … à cette preuve » le lui donne, « Retirer le fuseau » le lui ôte. Chaque application est notée au journal ; le fuseau est enregistré avec l'affaire et rétabli avec elle, et figure dans le rapport et les propriétés de l'image.", "“Automatically apply this time zone to each image, folder or disk opened”: each evidence receives this time zone as soon as it is opened, and the open evidence follows it when it changes. Unchecked, an evidence opens without a time zone; “Apply … to this evidence” gives it one, “Remove the time zone” takes it away. Each application is noted in the log; the time zone is saved with the case and restored with it, and appears in the report and the image properties."),
-                            tr!("Liste, propriétés, filtres de dates, courriels, navigation web, chronologie du système, exports et rapport suivent le fuseau ; le bodyfile reste en secondes UTC. Le journal de la session montre ses heures à l'heure du fuseau choisi dans cet onglet, décalage indiqué, qu'une preuve soit ouverte ou non et quel que soit le fuseau appliqué à la preuve : ce sont les heures de l'examen. Une date montrée à l'heure du fuseau porte son seul décalage (« … UTC+01:00 ») : son équivalent en UTC n'est pas répété.", "List, properties, date filters, emails, web browsing, system timeline, exports and report follow the time zone; the bodyfile remains in UTC seconds. The session log shows its times in the time zone chosen in this tab, offset indicated, whether an evidence is open or not and whatever time zone is applied to the evidence: these are the times of the examination. A date shown in the time zone carries only its offset (“… UTC+01:00”): its UTC equivalent is not repeated."),
-                            tr!("« Format des dates » : l'ordre du jour, du mois et de l'année et leurs séparateurs, dans toute l'interface (liste, propriétés, filtres, courriels, navigation web, analyse du système, journal, exports, rapport). ISO 8601 (AAAA-MM-JJ HH:MM:SS) par défaut ; JJ/MM/AAAA, JJ-MM-AAAA, JJ.MM.AAAA, JJ:MM:AAAA, MM/JJ/AAAA, AAAA/MM/JJ ; ou « Personnalisé… », un motif comme « dd:mm:yyyy hh:mm:ss » (lettres françaises ou anglaises ; MM est le mois, ou les minutes après HH ou avant SS). Les six éléments sont obligatoires, l'année sur quatre chiffres. Les filtres de dates se saisissent dans le même ordre (« 15/03/2024 14:30 ») ; l'année en tête se lit toujours. Seule l'écriture change : ni la valeur, ni le fuseau, ni la précision. Restent en ISO 8601 ce qu'un programme relit : noms des fichiers d'export, instants notés dans l'affaire, texte indexé ; et le bodyfile, en secondes.", "“Date format”: the order of day, month and year and their separators, in the whole interface (list, properties, filters, emails, web browsing, system analysis, log, exports, report). ISO 8601 (YYYY-MM-DD HH:MM:SS) by default; DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, DD:MM:YYYY, MM/DD/YYYY, YYYY/MM/DD; or “Custom…”, a pattern such as “dd:mm:yyyy hh:mm:ss” (English or French letters; MM is the month, or the minutes after HH or before SS). The six elements are required, the year in four digits. Date filters are entered in the same order (“15/03/2024 14:30”); year first is always read. Only the writing changes: neither the value, nor the time zone, nor the precision. What a program rereads stays in ISO 8601: export file names, instants noted in the case, indexed text; and the bodyfile, in seconds."),
-                            tr!("Ressources : la mémoire maximale qu'OExplore peut occuper (sans limite par défaut ; « ¾ de la mémoire du poste » en propose une) et le nombre de fils par traitement (automatique : un de moins que de cœurs, pour que l'interface garde le sien, 8 au plus ; un seul est conseillé pour un disque mécanique lu en direct). La barre d'état montre la mémoire occupée, en orange à 90 % du maximum, en rouge au-delà.", "Resources: the maximum memory OExplore may use (no limit by default; “¾ of this computer's memory” offers one) and the number of threads per task (automatic: one fewer than the cores, so that the interface keeps its own, 8 at most; a single one is advised for a mechanical disk read directly). The status bar shows the memory used, in orange at 90% of the maximum, in red beyond."),
-                            tr!("Au-delà de la mémoire maximale, le traitement en cours est arrêté, aucun autre ne se lance, et le journal le dit ; un fichier qu'il faudrait lire d'un coup et qui ne tient pas dans ce qui reste est dit illisible, avec la raison. C'est une limite qu'OExplore s'impose et vérifie : elle compte sa propre mémoire, pas celle de mpv ou de ffmpeg, ni le cache de fichiers du système.", "Beyond the maximum memory, the current task is stopped, no other starts, and the log says so; a file that would have to be read in one go and does not fit in what remains is called unreadable, with the reason. This is a limit OExplore imposes on itself and checks: it counts its own memory, not that of mpv or ffmpeg, nor the system's file cache."),
-                            tr!("Traitements automatiques : les étapes que lance le menu Traitements > « Lancer les traitements automatiques », dans leur ordre ; ⬆ et ⬇ les déplacent, ✖ en retire une, « Ajouter à la fin » en ajoute une (la même peut revenir), « Rétablir l'ordre par défaut » remet l'ordre d'origine. Le survol d'une étape dit ce qu'elle fait en automatique.", "Automatic processing: the steps that the Processing menu > “Run automatic processing” starts, in their order; ⬆ and ⬇ move them, ✖ removes one, “Add at the end” adds one (the same may come back), “Restore the default order” puts back the original order. Hovering over a step says what it does in automatic mode."),
-                            tr!("Fichiers temporaires : où OExplore crée ses dossiers de travail (index du contenu, copies ouvertes avec le logiciel par défaut). Par défaut, le dossier « OExplore-temporaire », à côté d'OExplore (à côté du paquet OExplore.app sous macOS, du fichier AppImage sous Linux) : une copie portable, lancée depuis un support d'outils, n'écrit rien dans le dossier temporaire du poste. Créé à la première utilisation, il est retiré à la fermeture s'il est vide. S'il n'est pas utilisable (support protégé en écriture, dossier réservé, dossier d'un autre compte, refus de la garde), le dossier temporaire du système le remplace, et le journal le dit. On peut aussi choisir le dossier temporaire du système, ou un autre dossier : celui-là n'est jamais remplacé, et s'il manque (support débranché), le traitement n'est pas lancé. « Essayer cet emplacement » le vérifie sans rien y laisser.", "Temporary files: where OExplore creates its working folders (content index, copies opened with the default application). By default, the “OExplore-temporaire” folder, next to OExplore (next to the OExplore.app bundle on macOS, to the AppImage file on Linux): a portable copy, launched from a tools medium, writes nothing in the computer's temporary folder. Created on first use, it is removed on closing if it is empty. If it is not usable (write-protected medium, reserved folder, folder of another account, refusal by the guard), the system's temporary folder replaces it, and the log says so. You can also choose the system's temporary folder, or another folder: that one is never replaced, and if it is missing (medium unplugged), the task is not started. “Try this location” checks it without leaving anything there."),
-                            tr!("Les dossiers de travail sont réservés au compte d'OExplore : sous Windows, ils reçoivent leurs propres droits (ce compte et le système seulement) ; sous Linux et macOS, ils sont en 0700, et ni le dossier des fichiers temporaires ni ceux qui le contiennent ne doivent permettre à un autre compte d'y défaire ce qu'OExplore crée (sinon il n'est pas employé). Un changement vaut pour les dossiers de travail créés ensuite.", "The working folders are reserved for OExplore's account: on Windows, they receive their own permissions (this account and the system only); on Linux and macOS, they are 0700, and neither the temporary files folder nor those containing it may allow another account to undo there what OExplore creates (otherwise it is not used). A change applies to the working folders created afterwards."),
-                            tr!("Ces paramètres sont retrouvés au lancement suivant.", "These preferences are restored at the next launch."),
-                        ],
-                    );
-                    section(
-                        ui,
-                        tr!("Export et traçabilité", "Export and traceability"),
-                        &[
-                            tr!("Menu Fichier > « Exporter les éléments sélectionnés… » (aussi « Exporter… » du clic droit dans la liste et l'arborescence, et du panneau Propriétés) : les fichiers et dossiers sélectionnés dans l'onglet actif sont copiés vers un dossier du poste ; un dossier l'est avec tout son contenu, sous-dossiers compris. Une fenêtre demande le dossier de destination (bouton « Parcourir… », ou chemin collé) et propose « Exporter avec l'arborescence » : cochée, chaque élément est copié à son emplacement d'origine, recréé sous le dossier de destination (un dossier par partition, puis le chemin dans la preuve), dossiers exportés recréés même vides ; décochée, tous les fichiers vont directement dans le dossier de destination, sans leurs dossiers. Les objets enfants déjà extraits d'un conteneur ne sont exportés que si la case « Avec les objets enfants des conteneurs » est cochée (cochée d'office par « Exporter avec les objets enfants… » du clic droit) ; avec l'arborescence, ils vont dans un dossier voisin du conteneur, « nom (objets enfants) ». Le dossier choisi et l'arborescence sont gardés pour l'export suivant. Rien n'est jamais écrasé : un nom déjà pris reçoit un numéro en tête (« 1_rapport.docx »), et deux dossiers différents qui tomberaient au même endroit ne sont pas fusionnés. Le CSV de l'export a une ligne par fichier (et par dossier recréé), avec les colonnes affichées dans la liste de l'onglet, dans leur ordre (dates écrites en entier, taille en octets), et, si Réglages > Paramètres > Export le demande (oui par défaut), une dernière colonne « SHA-256 du fichier exporté », calculée pendant la copie. La fiche d'export (version d'OExplore, preuve et empreintes de l'image, sélection, disposition, dossiers recréés, colonnes, SHA-256 du CSV) détaille les copies incomplètes (secteur illisible), les échecs et les copies renommées. Tous deux portent la date de l'export dans leur nom.", "File menu > “Export selected items…” (also “Export…” from the right-click in the list and the tree, and from the Properties panel): the files and folders selected in the active tab are copied to a folder of this computer; a folder is copied with all its content, subfolders included. A window asks for the destination folder (“Browse…” button, or pasted path) and offers “Export with the tree structure”: checked, each item is copied to its original location, recreated under the destination folder (one folder per partition, then the path in the evidence), exported folders recreated even if empty; unchecked, all files go directly into the destination folder, without their folders. Child objects already extracted from a container are only exported if the “With the containers' child objects” box is checked (checked automatically by “Export with child objects…” from the right-click); with the tree structure, they go into a folder next to the container, “name (child objects)”. The chosen folder and the tree structure are kept for the next export. Nothing is ever overwritten: a name already taken receives a number in front (“1_report.docx”), and two different folders that would fall in the same place are not merged. The export CSV has one row per file (and per recreated folder), with the columns shown in the tab's list, in their order (dates written in full, size in bytes), and, if Settings > Preferences > Export asks for it (yes by default), a last column “SHA-256 of the exported file”, computed during the copy. The export sheet (OExplore version, evidence and image hashes, selection, layout, recreated folders, columns, SHA-256 of the CSV) details incomplete copies (unreadable sector), failures and renamed copies. Both bear the export date in their name."),
-                            tr!("« Ouvrir avec le logiciel par défaut » (clic droit sur un fichier, ou panneau Propriétés) copie le fichier hors de la preuve, en lecture seule et jamais exécutable, dans un dossier de travail du dossier des fichiers temporaires, effacé à la fermeture d'OExplore, puis le confie au système, qui l'ouvre avec le logiciel associé à son extension. Le chemin de la copie et son SHA-256 sont notés au journal de la session. Ce logiciel n'est pas confiné comme les lecteurs d'OExplore : un programme, un script, un raccourci, un installateur ou une image disque demande d'abord confirmation. Sous Windows, la copie est marquée « venue d'Internet » : Office l'ouvre en mode protégé, macros bloquées.", "“Open with the default application” (right-click on a file, or Properties panel) copies the file out of the evidence, read-only and never executable, into a working folder of the temporary files folder, erased when OExplore closes, then hands it to the system, which opens it with the application associated with its extension. The path of the copy and its SHA-256 are noted in the session log. This application is not confined like OExplore's viewers: a program, a script, a shortcut, an installer or a disk image first asks for confirmation. On Windows, the copy is marked “from the Internet”: Office opens it in protected mode, macros blocked."),
-                            tr!("Le journal de la session (menu Affichage) note chaque opération, à l'heure du fuseau et au format choisis dans Réglages > Paramètres > Horodatage (en UTC par défaut), décalage indiqué : ouvertures, traitements et leurs bilans, exports et leurs empreintes, refus d'écriture, anomalies. Il sert pendant l'utilisation : il n'est pas enregistré, ni au fil de l'eau, ni à la demande, et disparaît à la fermeture d'OExplore. Ce qui doit rester se garde dans l'affaire, le rapport d'examen et les fiches d'export, qui portent leur date, la version d'OExplore et leurs empreintes.", "The session log (View menu) notes each operation, in the time zone and format chosen in Settings > Preferences > Timestamps (UTC by default), offset indicated: openings, tasks and their summaries, exports and their hashes, write refusals, anomalies. It serves during use: it is not saved, neither as it goes nor on request, and disappears when OExplore closes. What must remain is kept in the case, the examination report and the export sheets, which bear their date, the OExplore version and their hashes."),
-                            tr!("Exporter la liste des éléments sélectionnés (menu Fichier, ou clic droit sur une sélection) : CSV des fichiers et dossiers sélectionnés dans l'onglet actif, un dossier suivi de tout son contenu (sans les objets enfants des conteneurs), sans rien copier, avec exactement les colonnes affichées dans la liste de l'onglet, dans leur ordre (dates écrites en entier, taille en octets) : cinq colonnes affichées, cinq colonnes au CSV. Si Réglages > Paramètres > Export demande l'empreinte (oui par défaut), une dernière colonne « SHA-256 calculé à l'export » s'y ajoute : chaque fichier est lu dans la preuve pendant l'écriture de la liste (une empreinte incomplète ou un fichier illisible y est dit, et au journal). Ou bodyfile pour mactime (The Sleuth Kit) : une date à l'heure locale du poste d'origine (FAT, exFAT, ZIP) y est écrite 0, car mactime la prendrait pour de l'UTC ; le bodyfile est toujours en secondes UTC, quel que soit le fuseau appliqué. Dans tout CSV, une cellule qui commencerait par = + - @ est neutralisée, pour qu'un nom de fichier piégé ne devienne pas une formule dans un tableur.", "Export the list of selected items (File menu, or right-click on a selection): CSV of the files and folders selected in the active tab, a folder followed by all its content (without the containers' child objects), without copying anything, with exactly the columns shown in the tab's list, in their order (dates written in full, size in bytes): five columns shown, five columns in the CSV. If Settings > Preferences > Export asks for the hash (yes by default), a last column “SHA-256 computed at export” is added: each file is read in the evidence while the list is written (an incomplete hash or an unreadable file is stated there, and in the log). Or bodyfile for mactime (The Sleuth Kit): a date in the local time of the original computer (FAT, exFAT, ZIP) is written 0 there, because mactime would take it for UTC; the bodyfile is always in UTC seconds, whatever time zone is applied. In any CSV, a cell that would start with = + - @ is neutralized, so that a booby-trapped file name does not become a formula in a spreadsheet."),
-                            tr!("Balises : clic droit > « Baliser » pose une nouvelle balise ou l'une des balises déjà créées sur un ou plusieurs éléments, fichiers ou dossiers (dans la liste, les vignettes ou l'arborescence ; un dossier balisé l'est lui-même, pas son contenu) ; Ctrl+1 à Ctrl+9 posent les neuf premières balises sur la sélection. Un élément peut porter plusieurs balises : en poser une s'ajoute à celles qu'il porte ; dans le menu « Baliser », une balise que portent déjà tous les éléments visés est cochée (✔), et la choisir la leur retire. Chaque balise apparaît dans le filtre du panneau de gauche, avec son nombre d'éléments : cochez-en une ou plusieurs pour ne garder que les éléments qui portent l'une d'elles, mettez-en à « - » pour écarter leurs éléments. La case « Éléments balisés » cochée garde tous les éléments balisés ; à « - », les éléments sans balise (ce qui reste à examiner) : elle décoche alors les balises cochées, et cocher une balise la vide. Les balises sont gardées avec l'affaire ; elles n'ont pas de commentaire.", "Tags: right-click > “Tag” applies a new tag or one of the tags already created to one or more items, files or folders (in the list, the thumbnails or the tree; a tagged folder is tagged itself, not its content); Ctrl+1 to Ctrl+9 apply the first nine tags to the selection. An item can bear several tags: applying one adds it to those it bears; in the “Tag” menu, a tag that all the targeted items already bear is checked (✔), and choosing it removes it from them. Each tag appears in the left panel's filter, with its number of items: check one or more to keep only the items that bear one of them, set some to “-” to set their items aside. The “Tagged items” box checked keeps all tagged items; at “-”, the items without a tag (what remains to be examined): it then unchecks the checked tags, and checking a tag empties it. Tags are kept with the case; they have no comment."),
-                            tr!("Menu Balises > « Ajouter une balise… » : crée une balise, et la pose si vous le voulez sur les éléments sélectionnés de l'onglet actif, fichiers ou dossiers. Sans sélection, la balise est seulement créée, prête à être posée. « Gérer les balises… » liste toutes les balises avec leur nombre d'éléments et leur raccourci : « Afficher » ouvre leurs éléments dans un onglet ; « Poser sur la sélection » et « Retirer de la sélection » agissent sur les éléments sélectionnés de l'onglet actif ; « Renommer… » change le nom sur tous les éléments (vers un nom existant, les deux balises sont réunies) ; « Supprimer… » retire la balise de tous les éléments. Une balise reste listée, même sans élément, jusqu'à sa suppression ; la liste des balises est enregistrée avec l'affaire. Chaque changement est noté au journal de la session.", "Tags menu > “Add a tag…”: creates a tag, and applies it if you wish to the selected items of the active tab, files or folders. Without a selection, the tag is only created, ready to be applied. “Manage tags…” lists all tags with their number of items and their shortcut: “Show” opens their items in a tab; “Apply to the selection” and “Remove from the selection” act on the selected items of the active tab; “Rename…” changes the name on all items (to an existing name, the two tags are merged); “Delete…” removes the tag from all items. A tag stays listed, even without items, until it is deleted; the list of tags is saved with the case. Each change is noted in the session log."),
-                            tr!("Menu Analyse : une ligne par sorte de traitement (analyse de l'OS, éléments de navigation web, objets enfants), avec l'horodatage de son lancement (UTC). Un clic rouvre l'onglet du résultat déjà calculé, sans rien relancer. Un nouveau lancement de la même sorte remplace le précédent : seul le dernier est gardé.", "Analysis menu: one line per kind of task (OS analysis, web browsing artifacts, child objects), with the timestamp of its launch (UTC). A click reopens the tab of the result already computed, without restarting anything. A new run of the same kind replaces the previous one: only the last one is kept."),
-                            tr!("Enregistrer l'affaire (menu Fichier) : un fichier JSON, à l'endroit choisi, qui garde le dernier traitement de chaque catégorie (quand, sur quoi, avec quels réglages, terminé ou non) et ses résultats : empreintes des fichiers et de l'image (avec la vérification d'intégrité AFF4), vérification des signatures, entropie, balises, fichiers carvés (position, taille, fiabilité), conteneurs dont les objets enfants ont été extraits, éléments de navigation web (les plus récents de chaque fichier de navigateur), analyses du système, indexation du contenu (ce qu'elle a fait de chaque fichier ; l'index lui-même, texte extrait compris, est rangé dans un dossier à côté du fichier d'affaire, « <affaire> (texte indexé) », et rechargé avec elle). Un résultat recalculé remplace l'ancien : rien n'est gardé en double. Le fichier est écrit à côté puis renommé : une affaire déjà enregistrée au même endroit reste intacte si l'écriture échoue. Son SHA-256 est noté au journal de la session.", "Save the case (File menu): a JSON file, at the chosen location, which keeps the last task of each category (when, on what, with which settings, finished or not) and its results: file and image hashes (with the AFF4 integrity verification), signature verification, entropy, tags, carved files (position, size, reliability), containers whose child objects were extracted, web browsing artifacts (the most recent of each browser file), system analyses, content indexing (what it did with each file; the index itself, extracted text included, is stored in a folder next to the case file, “<case> (texte indexé)”, and reloaded with it). A recomputed result replaces the old one: nothing is kept twice. The file is written alongside then renamed: a case already saved at the same location remains intact if the writing fails. Its SHA-256 is noted in the session log."),
-                            tr!("Charger l'affaire (menu Fichier, rien ne doit être ouvert) : la preuve est rouverte, et cherchée auprès de l'examinateur si elle a changé de place. Son identité est contrôlée d'abord : une taille ou une empreinte stockée différente, et rien n'est rétabli. Ensuite, les fichiers carvés reviennent dans « $Carving » sans relire le support, les conteneurs sont réextraits (les objets enfants ne sont pas des données à part, mais une vue sur les octets de la preuve ; leur nombre est comparé à celui de l'enregistrement), les résultats retrouvent leurs éléments (par volume, chemin et référence MFT ou inode), et chaque analyse du système et chaque extraction des éléments de navigation web se rouvre dans un onglet. Les empreintes de l'image recalculées ensuite sont comparées à celles de l'affaire. Une affaire enregistrée avant que l'examinateur, le numéro de dossier et les commentaires de balise ne soient retirés se charge comme une autre : son examinateur et son dossier sont notés au journal, ses commentaires n'y sont pas repris (leur nombre est dit) ; ses balises reviennent.", "Load the case (File menu, nothing must be open): the evidence is reopened, and the examiner is asked where it is if it has moved. Its identity is checked first: a different size or stored hash, and nothing is restored. Then carved files come back into “$Carving” without rereading the medium, containers are re-extracted (child objects are not separate data, but a view on the bytes of the evidence; their number is compared with that of the save), results find their items again (by volume, path and MFT reference or inode), and each system analysis and each web browsing artifact extraction reopens in a tab. Image hashes recomputed afterwards are compared with those of the case. A case saved before the examiner, the case number and the tag comments were removed loads like any other: its examiner and its case number are noted in the log, its comments are not carried over (their number is stated); its tags come back."),
-                            tr!("Résultats en attente : ceux d'un volume chiffré (LUKS, FileVault…) n'ont pas d'élément tant que le volume n'est pas déverrouillé ; conteneurs, objets enfants, rapports compris. Ils sont rattachés dès que l'élément réapparaît, et gardés en attendant dans l'affaire enregistrée. Les anciens dossiers d'examen (balises, empreintes) se chargent de la même façon ; leurs commentaires ne sont pas repris, et c'est dit.", "Pending results: those of an encrypted volume (LUKS, FileVault…) have no item as long as the volume is not unlocked; containers, child objects, reports included. They are attached as soon as the item reappears, and kept meanwhile in the saved case. Old examination folders (tags, hashes) load the same way; their comments are not carried over, and this is stated."),
-                            tr!("Rapport d'examen (menu Fichier) : une fenêtre demande le n° de procédure et le n° de l'affaire (texte libre), le dossier où l'enregistrer (bouton « Parcourir… », ou chemin collé), le nom du rapport et son format, PDF ou HTML. Le rapport est un dossier de ce nom : il contient le rapport et un dossier « fichiers » où sont copiés les fichiers balisés, un sous-dossier par balise. Seuls les éléments balisés figurent au rapport, rangés par balise (ordre du menu Balises), puis, dans une même balise, par date de création, à défaut de modification, à défaut par ordre alphabétique du nom. Un élément qui porte plusieurs balises figure sous chacune, et son fichier est copié dans le sous-dossier de chacune. Chacun est présenté sur deux colonnes : à gauche l'image de son aperçu (celle du panneau Aperçu : l'image réduite, la première page d'un PDF, une ou plusieurs scènes d'une vidéo, une page dessinée d'après le texte ou le document), à droite son emplacement, état, type, taille, dates, référence, position, intégrité, copie et ses empreintes MD5, SHA-1 et SHA-256. Dans le PDF comme dans la page HTML, le titre de chaque fichier et le chemin de sa copie sont des liens qui ouvrent la copie avec le logiciel associé ; relatifs au dossier du rapport, ils restent valables si ce dossier est déplacé en entier (le lecteur demande en général confirmation ; les lecteurs de PDF intégrés à certains navigateurs ne suivent pas ces liens). Un programme, un script ou un document actif copié est signalé en rouge : l'ouvrir par son lien peut l'exécuter. En tête : procédure, affaire, date, version d'OExplore, et la preuve avec ses empreintes et leur vérification. Le PDF intègre ses polices (un caractère qu'elles ne dessinent pas y est écrit [U+XXXX], et c'est dit) ; la page HTML est autonome, sans script, tout texte venu de la preuve y est échappé. Le dossier du rapport ne doit pas exister : rien n'est écrasé. Le SHA-256 du rapport est noté au journal de la session.", "Examination report (File menu): a window asks for the procedure number and the case number (free text), the folder where to save it (“Browse…” button, or pasted path), the name of the report and its format, PDF or HTML. The report is a folder of that name: it contains the report and a “files” folder where the tagged files are copied, one subfolder per tag. Only tagged items appear in the report, grouped by tag (order of the Tags menu), then, within a tag, by creation date, failing that by modification date, failing that in alphabetical order of name. An item that bears several tags appears under each, and its file is copied into the subfolder of each. Each is presented in two columns: on the left the image of its preview (that of the Preview panel: the reduced image, the first page of a PDF, one or several scenes of a video, a page drawn from the text or the document), on the right its location, status, type, size, dates, reference, position, integrity, copy and its MD5, SHA-1 and SHA-256 hashes. In the PDF as in the HTML page, the title of each file and the path of its copy are links that open the copy with the associated application; relative to the report folder, they remain valid if that folder is moved as a whole (the viewer generally asks for confirmation; the PDF viewers built into some browsers do not follow these links). A copied program, script or active document is flagged in red: opening it through its link may run it. At the top: procedure, case, date, OExplore version, and the evidence with its hashes and their verification. The PDF embeds its fonts (a character they do not draw is written [U+XXXX] there, and this is stated); the HTML page is self-contained, without script, all text coming from the evidence is escaped there. The report folder must not exist: nothing is overwritten. The SHA-256 of the report is noted in the session log."),
-                            tr!("La preuve n'est jamais modifiée : tout est ouvert en lecture seule.", "The evidence is never modified: everything is opened read-only."),
-                            tr!("Aide > Langue : Français ou English, l'anglais par défaut. Le choix vaut aussitôt pour toute l'interface (menus, fenêtres, colonnes, manuel, journal) et pour ce qui est calculé ensuite (analyses, rapports, exports), et il est gardé d'un lancement à l'autre. Ce qui est déjà écrit ou calculé (lignes du journal, résultats d'une analyse, détails relevés à l'ouverture) garde la langue d'alors jusqu'à sa prochaine lecture. Les noms que OExplore donne aux éléments qu'il ajoute à l'arborescence ($Orphelins, $Non alloué, $Carving, $Instantanés, Pièces jointes…) restent en français dans les deux langues : ils font partie des chemins enregistrés dans les affaires, les exports et les rapports.", "Help > Language: Français or English, English by default. The choice applies at once to the whole interface (menus, windows, columns, manual, log) and to what is computed afterwards (analyses, reports, exports), and it is kept from one launch to the next. What is already written or computed (log lines, results of an analysis, details read on opening) keeps its former language until it is next read. The names OExplore gives to the items it adds to the tree ($Orphelins, $Non alloué, $Carving, $Instantanés, Pièces jointes…) stay in French in both languages: they are part of the paths saved in cases, exports and reports."),
-                            tr!("D'un lancement à l'autre, OExplore garde seulement les colonnes de la liste, les paramètres du menu Réglages, le dernier dossier et le dernier format du rapport d'examen, le dernier dossier de destination des exports et le choix de l'arborescence, la langue de l'interface, et la position de sa fenêtre, dans le fichier app.ron de son dossier de données (~/.local/share/oexplore sous Linux, ~/Library/Application Support/OExplore sous macOS, %APPDATA%\\OExplore\\data sous Windows). Rien de la preuve n'y est écrit.", "From one launch to the next, OExplore only keeps the list columns, the Settings menu preferences, the last folder and format of the examination report, the last export destination folder and the tree structure choice, the interface language, and the position of its window, in the app.ron file of its data folder (~/.local/share/oexplore on Linux, ~/Library/Application Support/OExplore on macOS, %APPDATA%\\OExplore\\data on Windows). Nothing from the evidence is written there."),
-                        ],
-                    );
-                });
-            });
     }
 
     /// Ce que l'onglet actif affiche quand rien n'y est sélectionné : un lieu
@@ -5611,7 +4223,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.weak(tr!("Intégrité", "Integrity"));
                         ui.colored_label(pal.deleted, RichText::new(crate::tab::integrity_text(c)).strong())
-                            .on_hover_text(tr!("Ce qui manque se lit comme des zéros : l'empreinte de ce fichier ne prouve rien du fichier d'origine.", "What is missing reads as zeros: this file's hash proves nothing about the original file."));
+                            .on_hover_text(crate::tab::integrity_detail(c, node.size));
                     });
                 }
                 self.contenu_proprietes(ui, key, &node.name);
@@ -5777,7 +4389,7 @@ impl App {
                 } else {
                     tr!(" (d'après l'extension)", " (from the extension)")
                 };
-                row(ui, "Type", if t.is_empty() { tr!("non reconnu", "not recognized").into() } else { format!("{t}{how}") });
+                row(ui, "Type", if node.is_raw_area() { tr!("aucun : des octets réunis par OExplore, pas un fichier", "none: bytes gathered by OExplore, not a file").into() } else if t.is_empty() { tr!("non reconnu", "not recognized").into() } else { format!("{t}{how}") });
                 for h in hints(node, &ident) {
                     ui.colored_label(if ident.mismatch { pal.mismatch } else { pal.orphan }, format!("• {h}"));
                 }
@@ -6339,6 +4951,7 @@ impl eframe::App for App {
         self.relever_fenetre(ctx);
         self.watch_resources();
         self.receive(ctx);
+        self.titrer(ctx);
         // Étape suivante des traitements automatiques, dès que la précédente est finie.
         self.pump_auto();
         self.live_lines(ctx);
@@ -6461,6 +5074,7 @@ impl eframe::App for App {
         crate::media::set_local_dir(self.settings.ffmpeg_local_dir);
         crate::prive::regler(&self.settings.temporaires);
         self.sync_fuseau();
+        self.affaire_window(ctx);
         self.expand_window(ctx);
         self.index_window(ctx);
         self.texte_window(ctx);
@@ -6471,7 +5085,6 @@ impl eframe::App for App {
         self.rapport_window(ctx);
         self.export_window(ctx);
         self.balise_windows(ctx);
-        self.carve_window(ctx);
         self.hashsets_window(ctx);
         let pal = self.sh.pal;
         if let Some(path) = self.devices.ui(ctx, &pal) {
@@ -6576,1301 +5189,4 @@ fn os_dans_la_portee(ev: &Evidence, installs: Vec<oexplore_engine::os::Install>,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::affaire::tests::{overwrite_file, plant_png, zip_stored};
-
-    /// Image FAT d'essai, propre à chaque essai : un ZIP (un raccourci Internet
-    /// et un ZIP imbriqué) à la place de /hasard.bin, et un PNG effacé dans
-    /// l'espace libre, que seul le carving retrouve.
-    fn image(tag: &str) -> PathBuf {
-        use std::io::Read;
-        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../engine/tests/fixtures/fat.img.gz");
-        let mut data = Vec::new();
-        flate2::read::GzDecoder::new(std::fs::File::open(&src).unwrap()).read_to_end(&mut data).unwrap();
-        let dir = std::env::temp_dir().join(format!("oexplore-auto-{}-{tag}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fat.img");
-        std::fs::write(&path, data).unwrap();
-        let inner = zip_stored(&[("dedans.txt", b"objet imbrique")], None);
-        let url = b"[InternetShortcut]\r\nURL=https://exemple.org/page\r\n";
-        let lnk = lnk_bytes("D:\\rapport.docx");
-        let outer = zip_stored(&[("lisez.txt", b"bonjour"), ("Favoris/exemple.url", url), ("interne.zip", &inner), ("Bureau/rapport.lnk", &lnk)], Some(30_000));
-        overwrite_file(&path, "/hasard.bin", &outer);
-        plant_png(&path);
-        path
-    }
-
-    /// Raccourci Windows minimal : sa cible, sur un volume fixe.
-    fn lnk_bytes(target: &str) -> Vec<u8> {
-        let mut b = vec![0u8; 0x4C];
-        b[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
-        b[4..20].copy_from_slice(&oexplore_engine::os::lnk::CLSID);
-        b[0x14..0x18].copy_from_slice(&2u32.to_le_bytes());
-        let vol: Vec<u8> = [17u32, 3, 0x1234_5678, 16].iter().flat_map(|x| x.to_le_bytes()).chain([0]).collect();
-        let base: Vec<u8> = target.bytes().chain([0]).collect();
-        let (base_off, suffix_off) = (0x1C + vol.len(), 0x1C + vol.len() + base.len());
-        for x in [suffix_off + 1, 0x1C, 1, 0x1C, base_off, 0, suffix_off] {
-            b.extend((x as u32).to_le_bytes());
-        }
-        b.extend(vol);
-        b.extend(base);
-        b.push(0);
-        b
-    }
-
-    fn app() -> (App, egui::Context) {
-        // App::new lance un service local dont le port, global, est la seule
-        // destination permise aux outils confinés (Landlock) : pas pendant
-        // qu'un autre essai s'en sert (`apercu_video_par_sa_vignette`, dont
-        // ffprobe échouait quand un autre essai changeait le port).
-        let _lock = crate::media::LOCAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        app_sous_verrou()
-    }
-
-    /// `app()` pour un essai qui tient déjà le verrou des essais locaux.
-    fn app_sous_verrou() -> (App, egui::Context) {
-        let ctx = egui::Context::default();
-        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = App::new(&cc, None);
-        // Avertissement du premier lancement déjà lu : sa fenêtre modale
-        // bloquerait les autres essais de l'interface. Il a son propre essai
-        // (`avertissement_au_premier_lancement`).
-        app.settings.avertissement = crate::settings::AVERTISSEMENT;
-        (app, ctx)
-    }
-
-    /// Écran d'accueil : les boutons d'ouverture ont tous la même taille.
-    #[test]
-    fn accueil_boutons_de_meme_taille() {
-        let (mut app, ctx) = app();
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))), ..Default::default() };
-        let out = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| app.welcome(ui));
-        });
-        let mut tailles: Vec<(i32, i32)> = out
-            .shapes
-            .iter()
-            .filter_map(|c| match &c.shape {
-                egui::Shape::Rect(r) if r.rect.width() < 1000.0 && r.rect.height() < 60.0 => Some((r.rect.width().round() as i32, r.rect.height().round() as i32)),
-                _ => None,
-            })
-            .collect();
-        tailles.sort_unstable();
-        tailles.dedup();
-        assert_eq!(tailles.len(), 1, "cadres des boutons : {tailles:?}");
-        let boutons = out.shapes.iter().filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.rect.width().round() as i32 == tailles[0].0)).count();
-        assert_eq!(boutons, 5, "les cinq boutons");
-    }
-
-    /// La boucle de l'application, sans dessin, jusqu'à `done` ; un seul traitement à la fois, à chaque tour.
-    fn run_until(app: &mut App, ctx: &egui::Context, what: &str, done: impl Fn(&App) -> bool) {
-        let start = std::time::Instant::now();
-        while !done(app) {
-            assert!(start.elapsed().as_secs() < 180, "{what} : trop long ; journal : {:#?}", app.log);
-            app.receive(ctx);
-            app.pump_auto();
-            let running: Vec<String> = app.jobs.iter().filter(|j| j.kind.exclusive()).map(|j| j.label()).collect();
-            assert!(running.len() <= 1, "{what} : plusieurs traitements en même temps : {running:?}");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-    }
-
-    fn opened(tag: &str) -> (App, egui::Context) {
-        let (mut app, ctx) = app();
-        app.open_now(image(tag), false);
-        run_until(&mut app, &ctx, "ouverture", |a| a.sh.ev.is_some());
-        (app, ctx)
-    }
-
-    fn lines(app: &App, prefix: &str) -> Vec<String> {
-        app.log.iter().map(|l| l.1.clone()).filter(|l| l.starts_with(prefix)).collect()
-    }
-
-    /// Archives 7z chiffrées (AES-256) et ZIP mêlant entrée en clair et entrée
-    /// chiffrée (ZipCrypto), mot de passe « secret », dans un dossier ouvert en
-    /// mode logique : extraites sans mot de passe, elles sont signalées ; le mot
-    /// de passe donné, celle à la liste chiffrée est rouverte et celles au
-    /// contenu chiffré reconnues lisibles (par une entrée chiffrée, pas par
-    /// l'entrée en clair), leurs fichiers identifiés de nouveau. Le mot de passe
-    /// n'apparaît jamais au journal.
-    #[test]
-    fn archives_chiffrees_et_mots_de_passe() {
-        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../engine/tests/fixtures");
-        let dir = std::env::temp_dir().join(format!("oexplore-aes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(fixtures.join("chiffre-liste.7z"), dir.join("liste.7z")).unwrap();
-        std::fs::copy(fixtures.join("chiffre-contenu.7z"), dir.join("contenu.7z")).unwrap();
-        std::fs::copy(fixtures.join("zip-mixte.zip"), dir.join("mixte.zip")).unwrap();
-        let (mut app, ctx) = app();
-        app.open_now(dir.clone(), true);
-        run_until(&mut app, &ctx, "ouverture", |a| a.sh.ev.is_some());
-        let key = |app: &App, p: &str| {
-            let vol = &app.sh.ev.as_ref().unwrap().volumes[0];
-            (1..vol.catalog.nodes.len() as u32).find(|&i| vol.catalog.path(i) == p).map(|i| (0u16, i))
-        };
-        let read = |app: &App, k: Key| {
-            let vol = &app.sh.ev.as_ref().unwrap().volumes[0];
-            let mut buf = vec![0u8; vol.data_len(k.1) as usize];
-            vol.read_node(k.1, 0, &mut buf).map(|n| buf[..n].to_vec())
-        };
-        let (liste, contenu, mixte) = (key(&app, "/liste.7z").unwrap(), key(&app, "/contenu.7z").unwrap(), key(&app, "/mixte.zip").unwrap());
-        app.start_expand(vec![liste, contenu, mixte], true, false, None, "essai".into());
-        run_until(&mut app, &ctx, "extraction", |a| a.jobs.is_empty() && !a.archives_scellees.is_empty());
-        assert_eq!(app.archives_verrouillees, BTreeSet::from([liste]));
-        assert_eq!(app.archives_scellees, BTreeSet::from([contenu, mixte]));
-        assert!(lines(&app, "Archives chiffrées qu'aucun mot de passe connu n'ouvre : 1 dont la liste des fichiers est chiffrée, 2 au contenu chiffré").len() == 1, "{:#?}", app.log);
-        let notes = key(&app, "/contenu.7z/notes.txt").expect("inventoriée sans mot de passe");
-        assert!(read(&app, notes).is_err());
-        let (clair, secret) = (key(&app, "/mixte.zip/lisezmoi.txt").unwrap(), key(&app, "/mixte.zip/secret.txt").unwrap());
-        assert_eq!(read(&app, clair).unwrap(), b"Archive remise par le temoin.\n");
-        assert!(read(&app, secret).is_err());
-
-        // Un mauvais mot de passe : rien ne s'ouvre.
-        app.add_password("faux");
-        run_until(&mut app, &ctx, "premier essai", |a| a.jobs.is_empty() && lines(a, "Objets enfants : ").len() >= 2);
-        assert_eq!(app.archives_verrouillees, BTreeSet::from([liste]));
-        assert!(read(&app, notes).is_err());
-        // Le bon : la liste se rouvre, le contenu se lit, les fichiers sont identifiés de nouveau.
-        app.add_password("secret");
-        run_until(&mut app, &ctx, "second essai", |a| a.jobs.is_empty() && a.archives_verrouillees.is_empty() && a.archives_scellees.is_empty());
-        run_until(&mut app, &ctx, "identification", |a| a.jobs.is_empty());
-        let texte = b"Compte rendu d'audition, 3 mars.\n".repeat(4);
-        assert_eq!(read(&app, notes).unwrap(), texte);
-        assert_eq!(read(&app, key(&app, "/liste.7z/notes.txt").expect("liste rouverte")).unwrap(), texte);
-        assert_eq!(read(&app, secret).unwrap(), b"Le code du coffre est 4512.\n");
-        assert!(lines(&app, "Archives chiffrées : 2 archive(s) au contenu chiffré désormais lisible(s)").len() == 1, "{:#?}", app.log);
-        // Déjà connu : rien de plus au journal.
-        let before = app.log.len();
-        app.add_password("secret");
-        assert_eq!(app.log.len(), before);
-        assert_eq!(app.passwords_window.message.as_deref(), Some("Déjà dans la liste."));
-        // Le journal ne montre que des numéros.
-        assert!(lines(&app, "Archives chiffrées : mot de passe n°2 ajouté").len() == 1);
-        assert!(!app.log.iter().any(|l| l.1.contains("secret") || l.1.contains("faux")), "{:#?}", app.log);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Une date de modification d'un fichier de l'image FAT d'essai : écrite à
-    /// l'heure locale, sans fuseau.
-    fn date_fat(app: &App) -> (oexplore_engine::catalog::Stamp, oexplore_engine::catalog::TimeBasis, u8) {
-        let ev = app.sh.ev.as_ref().unwrap();
-        let n = ev.volumes[0].catalog.nodes.iter().find(|n| !n.is_dir && n.stamp(1).is_some()).expect("un fichier daté");
-        (n.stamp(1).unwrap(), n.basis, n.precision)
-    }
-
-    /// Onglet Horodatage : le fuseau n'est appliqué à l'ouverture que si la case
-    /// est cochée ; la preuve ouverte suit alors le réglage ; il se pose et se
-    /// retire à la main ; un nom inconnu est refusé ; tout est noté au journal ;
-    /// et les heures locales de FAT, que ce système écrit sans fuseau, restent
-    /// telles qu'écrites : le fuseau ne s'y applique pas.
-    #[test]
-    fn journal_suit_le_fuseau_choisi() {
-        let paris = Fuseau::Iana("Europe/Paris".into());
-        let (mut app, _ctx) = app();
-        app.sync_fuseau();
-        // Par défaut : UTC, sans décalage ; aucune ligne pour le premier réglage vu.
-        assert_eq!(app.journal_horloge.entete(), "UTC");
-        assert!(lines(&app, "Journal : ").is_empty());
-        // Le fuseau choisi, sans preuve ouverte ni case cochée : le journal le suit.
-        app.settings.fuseau = paris.clone();
-        app.sync_fuseau();
-        assert_eq!(app.journal_horloge.fuseau(), Some(&paris));
-        assert_eq!(app.journal_horloge.entete(), "Europe/Paris");
-        assert!(app.fuseau_preuve.is_none());
-        let note = lines(&app, "Journal : ");
-        assert!(note.len() == 1 && note[0].contains("Europe/Paris") && note[0].contains("décalage"), "{note:?}");
-        // 15 mars 2024 à 14:30:07 UTC : 15:30:07 à Paris.
-        assert_eq!(app.journal_horloge.instant(1_710_513_007), format!("{} +01:00", app.journal_horloge.format().ecrire(1_710_513_007 + 3600)));
-        // Le même fuseau revu : rien de plus ; la case seule : rien non plus.
-        app.sync_fuseau();
-        app.settings.fuseau_auto = true;
-        app.sync_fuseau();
-        assert_eq!(lines(&app, "Journal : ").len(), 1);
-        // Retour à l'UTC.
-        app.settings.fuseau = Fuseau::default();
-        app.sync_fuseau();
-        assert_eq!(app.journal_horloge.entete(), "UTC");
-        assert!(lines(&app, "Journal : ").last().is_some_and(|l| l.contains("en UTC, sans décalage")));
-    }
-
-    #[test]
-    fn fuseau_applique_a_chaque_preuve() {
-        let paris = Fuseau::Iana("Europe/Paris".into());
-        let ny = Fuseau::Iana("America/New_York".into());
-        // Case décochée (par défaut) : la preuve s'ouvre sans fuseau.
-        let (mut app, ctx) = opened("fuseau");
-        app.sync_fuseau();
-        assert!(!app.settings.fuseau_auto);
-        assert!(app.fuseau_preuve.is_none());
-        let (st, basis, precision) = date_fat(&app);
-        assert_eq!(basis, oexplore_engine::catalog::TimeBasis::Local);
-        assert!(app.sh.horloge.full(st, precision, basis).contains("fuseau inconnu"));
-
-        // À la main : Paris, dates à l'heure de Paris (réglage par défaut).
-        app.settings.fuseau = paris.clone();
-        app.sync_fuseau();
-        assert!(app.fuseau_preuve.is_none(), "case décochée : le choix seul ne change rien à la preuve");
-        app.set_fuseau(Some(paris.clone()), Origine::Manuel);
-        assert_eq!(app.fuseau_preuve, Some((paris.clone(), Origine::Manuel)));
-        assert_eq!(app.sh.horloge.fuseau(), Some(&paris));
-        // FAT : l'heure locale telle qu'écrite, sans conversion ni décalage.
-        let texte = app.sh.horloge.full(st, precision, basis);
-        assert!(texte.contains("(heure locale du poste d'origine, telle qu'écrite : ce format n'enregistre pas de fuseau"), "{texte}");
-        assert!(!texte.contains("UTC") && !texte.contains("+01:00") && !texte.contains("+02:00"), "{texte}");
-        assert_eq!(app.sh.horloge.short(st.secs, basis), format!("{} (local)", oexplore_engine::catalog::fmt_time(st.secs)));
-        assert!(dates_note(basis, precision, &app.sh.horloge).contains("le fuseau Europe/Paris de la preuve ne s'y applique pas"));
-        // La feuille du volume le dit.
-        let ev = app.sh.ev.clone().unwrap();
-        let sheet = app.place_sheet(&ev, placeview::Place::Volume(0));
-        let row = sheet.sections.iter().flat_map(|s| &s.rows).find(|r| r.0 == "Dates de ce volume").expect("ligne « Dates de ce volume »");
-        assert!(row.1.contains("heures locales sans fuseau") && row.1.contains("le fuseau ne s'y applique pas"), "{}", row.1);
-        assert!(lines(&app, "Fuseau horaire de ").iter().any(|l| l.contains(": Europe/Paris, appliqué depuis l'onglet Horodatage (base IANA")));
-
-        // Case cochée : la preuve ouverte reçoit le fuseau choisi, et le suit.
-        app.settings.fuseau = ny.clone();
-        app.sync_fuseau();
-        assert_eq!(app.fuseau_preuve.as_ref().map(|f| &f.0), Some(&paris), "case décochée : la preuve garde son fuseau");
-        app.settings.fuseau_auto = true;
-        app.sync_fuseau();
-        assert_eq!(app.fuseau_preuve, Some((ny.clone(), Origine::Reglage)));
-        assert!(app.log.last().unwrap().1.contains("America/New_York, appliqué automatiquement au changement du réglage, à la place de Europe/Paris"));
-
-        // Un nom inconnu de la base : refusé, la preuve garde le sien.
-        app.set_fuseau(Some(Fuseau::Iana("Mars/Olympus_Mons".into())), Origine::Manuel);
-        assert_eq!(app.fuseau_preuve.as_ref().map(|f| &f.0), Some(&ny));
-        assert!(app.log.last().unwrap().1.contains("inconnu de la base IANA intégrée"));
-
-        // Retiré : dates en UTC, heures locales sans fuseau.
-        app.set_fuseau(None, Origine::Manuel);
-        assert!(app.sh.horloge.fuseau().is_none());
-        assert!(app.log.last().unwrap().1.starts_with("Fuseau horaire America/New_York retiré de "));
-
-        // Nouvelle preuve, case cochée : le fuseau choisi dès l'ouverture.
-        run_until(&mut app, &ctx, "empreintes de l'image", |a| a.jobs.is_empty());
-        app.open_now(image("fuseau-2"), false);
-        assert!(app.fuseau_preuve.is_none(), "fermée : plus de fuseau");
-        run_until(&mut app, &ctx, "ouverture", |a| a.sh.ev.is_some());
-        assert_eq!(app.fuseau_preuve, Some((ny.clone(), Origine::Ouverture)));
-        assert_eq!(app.sh.horloge.fuseau(), Some(&ny));
-        assert!(lines(&app, "Fuseau horaire de ").last().unwrap().contains("America/New_York, appliqué automatiquement à l'ouverture"));
-    }
-
-    /// Le fuseau de la preuve est enregistré avec l'affaire, et rétabli au
-    /// chargement à la place de celui appliqué à l'ouverture.
-    #[test]
-    fn fuseau_enregistre_et_retabli_avec_l_affaire() {
-        let paris = Fuseau::Iana("Europe/Paris".into());
-        let (mut app, ctx) = opened("fuseau-affaire");
-        run_until(&mut app, &ctx, "empreintes de l'image", |a| a.jobs.is_empty());
-        app.set_fuseau(Some(paris.clone()), Origine::Manuel);
-        let path = app.sh.ev.as_ref().unwrap().path.clone();
-        let snap = affaire::Snapshot {
-            ev: app.sh.ev.clone().unwrap(),
-            hashes: Vec::new(),
-            tags: Vec::new(),
-            tag_names: Vec::new(),
-            idents: Vec::new(),
-            entropy: Vec::new(),
-            os: Vec::new(),
-            browser: Vec::new(),
-            image_hash: None,
-            integrity: None,
-            runs: affaire::Runs::default(),
-            pending: affaire::Items::default(),
-            contenu: Vec::new(),
-            index: None,
-            fuseau: app.fuseau_preuve.as_ref().map(|f| f.0.clone()),
-        };
-        let a = affaire::build(&snap, &std::sync::atomic::AtomicBool::new(false)).unwrap();
-        let json = serde_json::to_vec(&a).unwrap();
-        assert!(String::from_utf8_lossy(&json).contains(r#""horodatage":{"fuseau":{"iana":"Europe/Paris"},"base":""#));
-        let a = affaire::parse(&json).unwrap();
-        assert!(a.summary().contains("fuseau horaire Europe/Paris"));
-
-        // Rouverte avec un autre fuseau appliqué automatiquement : celui de l'affaire l'emporte.
-        // (Sans empreinte de l'image à l'ouverture : l'essai n'admet qu'un traitement à la fois.)
-        app.settings.hash_on_open = false;
-        app.close_image();
-        app.settings.fuseau = Fuseau::Iana("Asia/Tokyo".into());
-        app.settings.fuseau_auto = true;
-        app.sync_fuseau();
-        app.pending_affaire = Some(a);
-        app.open_now(path, false);
-        run_until(&mut app, &ctx, "chargement de l'affaire", |a| a.fuseau_preuve.as_ref().is_some_and(|f| f.1 == Origine::Affaire));
-        assert_eq!(app.fuseau_preuve.as_ref().map(|f| &f.0), Some(&paris));
-        assert!(lines(&app, "Affaire : son fuseau remplace Asia/Tokyo").len() == 1, "{:#?}", app.log);
-
-        // Une affaire d'avant cette version (sans fuseau) : la preuve garde celui de l'ouverture.
-        let mut vieille = affaire::parse(&json).unwrap();
-        vieille.horodatage = None;
-        app.close_image();
-        app.pending_affaire = Some(vieille);
-        app.open_now(image("fuseau-affaire"), false);
-        run_until(&mut app, &ctx, "chargement de l'affaire", |a| a.sh.ev.is_some() && a.pending_affaire.is_none() && a.affaire_job.is_none());
-        assert_eq!(app.fuseau_preuve, Some((Fuseau::Iana("Asia/Tokyo".into()), Origine::Ouverture)));
-    }
-    /// Une affaire d'avant la cinquante-huitième passe : son examinateur, son
-    /// dossier et ses commentaires de balise sont dits au journal, pas repris ;
-    /// la balise, elle, revient. Réenregistrée, l'affaire n'en garde rien.
-    #[test]
-    fn affaire_d_avant_examinateur_et_commentaires_dits() {
-        let (mut app, ctx) = opened("affaire-commentaires");
-        run_until(&mut app, &ctx, "empreintes de l'image", |a| a.jobs.is_empty());
-        let ev = app.sh.ev.clone().unwrap();
-        let fichier = jobs::all_files(&ev)[0];
-        app.pose_balise(vec![fichier], "photo");
-        // Une seconde balise sur le même fichier : une seconde ligne dans l'affaire.
-        app.pose_balise(vec![fichier], "à verser");
-        let snapshot = |app: &App| affaire::Snapshot {
-            ev: app.sh.ev.clone().unwrap(),
-            hashes: Vec::new(),
-            tags: app.sh.tags_affaire(),
-            tag_names: app.sh.tag_names.iter().cloned().collect(),
-            idents: Vec::new(),
-            entropy: Vec::new(),
-            os: Vec::new(),
-            browser: Vec::new(),
-            image_hash: None,
-            integrity: None,
-            runs: affaire::Runs::default(),
-            pending: affaire::Items::default(),
-            contenu: Vec::new(),
-            index: None,
-            fuseau: None,
-        };
-        let a = affaire::build(&snapshot(&app), &std::sync::atomic::AtomicBool::new(false)).unwrap();
-        // Telle qu'une version d'avant l'aurait écrite.
-        let mut v = serde_json::to_value(&a).unwrap();
-        v["examinateur"] = "A. Martin".into();
-        v["dossier"] = "2026/42".into();
-        v["balises"][0]["commentaire"] = "vue de près".into();
-        let a = affaire::parse(&serde_json::to_vec(&v).unwrap()).unwrap();
-        assert_eq!((a.examinateur.as_str(), a.balises[0].commentaire.as_str()), ("A. Martin", "vue de près"));
-        app.settings.hash_on_open = false;
-        app.close_image();
-        assert!(app.sh.tags.is_empty());
-        app.affaire_read(0, std::env::temp_dir().join("affaire_d_avant.json"), Ok((Box::new(a), "0".repeat(64))));
-        run_until(&mut app, &ctx, "chargement de l'affaire", |a| a.sh.ev.is_some() && a.pending_affaire.is_none() && a.affaire_job.is_none() && !a.sh.tags.is_empty());
-        assert_eq!(lines(&app, "Affaire enregistrée par « A. Martin », dossier « 2026/42 ».").len(), 1, "{:#?}", app.log);
-        assert_eq!(lines(&app, "1 commentaire(s) de balise de cette affaire ne sont pas repris").len(), 1, "{:#?}", app.log);
-        assert_eq!(app.sh.tags.get(&fichier), Some(&Balises::from(["photo".to_string(), "à verser".to_string()])), "les deux balises reviennent");
-        let json = serde_json::to_string(&affaire::build(&snapshot(&app), &std::sync::atomic::AtomicBool::new(false)).unwrap()).unwrap();
-        assert!(!json.contains("\"examinateur\"") && !json.contains("\"dossier\"") && !json.contains("\"commentaire\"") && !json.contains("Martin"), "{json}");
-        assert!(json.contains("\"balise\":\"photo\"") && json.contains("\"balise\":\"à verser\""), "{json}");
-    }
-
-    /// Parcours complet dans l'application : extraction récursive, empreintes,
-    /// balises sur les objets enfants, enregistrement, fermeture, chargement.
-    /// Tout revient sur les mêmes objets enfants, sans avertissement. Pendant le
-    /// chargement, enregistrer est refusé : l'affaire écrite n'aurait pas encore
-    /// ses résultats, et remplacerait celle qui se charge.
-    #[test]
-    fn affaire_avec_objets_enfants_dans_l_application() {
-        let (mut app, ctx) = opened("affaire-enfants");
-        run_until(&mut app, &ctx, "empreintes de l'image", |a| a.jobs.is_empty());
-        let ev = app.sh.ev.clone().unwrap();
-        let zip = (0u16, ev.volumes[0].catalog.find_path("/hasard.bin").unwrap());
-        app.start_expand(vec![zip], true, true, None, "essai".into());
-        run_until(&mut app, &ctx, "extraction", |a| a.jobs.is_empty());
-        let ev = app.sh.ev.clone().unwrap();
-        let vol = ev.volumes[0].clone();
-        let files = jobs::all_files(&ev);
-        app.start_hashes(files.clone(), "toute l'image");
-        run_until(&mut app, &ctx, "empreintes", |a| a.jobs.is_empty());
-        let kids: Vec<Key> = (1..vol.catalog.nodes.len() as u32).filter(|&i| vol.node(i).flags & F_EMBEDDED != 0).map(|i| (0u16, i)).collect();
-        assert!(kids.len() >= 5);
-        for k in &kids {
-            app.sh.tags.insert(*k, Balises::from([vol.catalog.path(k.1)]));
-        }
-        let hashes_before: HashMap<String, String> = app.sh.hashes.iter().map(|(k, h)| (vol.catalog.path(k.1), h.sha256.clone())).collect();
-        let idents_before = app.sh.meta[0].iter().filter(|m| m.ident.is_some()).count();
-        let dir = std::env::temp_dir().join(format!("oexplore-affaire-app-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("affaire.json");
-        app.save_affaire_to(path.clone());
-        run_until(&mut app, &ctx, "enregistrement", |a| a.jobs.is_empty());
-        let saved = std::fs::read(&path).unwrap();
-        let log_before = app.log.len();
-        app.settings.hash_on_open = false;
-        app.close_image();
-        let job = app.new_job(JobKind::AffaireLoad, "Lecture de l'affaire");
-        jobs::spawn_read_affaire(app.sh.bus.clone(), job, path.clone());
-        // Preuve rouverte, rattachement en cours : enregistrer est refusé.
-        run_until(&mut app, &ctx, "début du chargement", |a| a.affaire_job.is_some_and(|j| j.1));
-        app.save_affaire_to(path.clone());
-        assert!(lines(&app, "Enregistrement de l'affaire refusé : son chargement n'est pas fini").len() == 1, "{:#?}", app.log);
-        assert!(!app.jobs.iter().any(|j| j.kind == JobKind::AffaireSave));
-        run_until(&mut app, &ctx, "chargement", |a| a.sh.ev.is_some() && a.pending_affaire.is_none() && a.affaire_job.is_none() && a.jobs.is_empty());
-        assert_eq!(std::fs::read(&path).unwrap(), saved, "l'affaire chargée n'a pas été remplacée");
-        let ev2 = app.sh.ev.clone().unwrap();
-        let vol2 = &ev2.volumes[0];
-        let hashes_after: HashMap<String, String> = app.sh.hashes.iter().map(|(k, h)| (vol2.catalog.path(k.1), h.sha256.clone())).collect();
-        assert_eq!(hashes_after, hashes_before);
-        let wrong = app.sh.tags.iter().filter(|(k, t)| *t != &Balises::from([vol2.catalog.path(k.1)])).count();
-        assert_eq!((app.sh.tags.len(), wrong), (kids.len(), 0));
-        assert_eq!(app.sh.meta[0].iter().filter(|m| m.ident.is_some()).count(), idents_before);
-        assert!(app.affaire_pending.is_empty(), "{} en attente", app.affaire_pending.entries());
-        assert!(!app.log[log_before..].iter().any(|l| l.1.contains("ATTENTION")), "{:#?}", &app.log[log_before..]);
-        // Chargée, elle s'enregistre de nouveau.
-        app.save_affaire_to(path.clone());
-        run_until(&mut app, &ctx, "second enregistrement", |a| a.jobs.is_empty());
-        assert!(lines(&app, "Affaire enregistrée : ").len() == 2, "{:#?}", app.log);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Archive 7-Zip à la liste des fichiers chiffrée, extraite avec son mot de
-    /// passe et enregistrée ; rechargée dans une session qui ne le connaît pas :
-    /// elle est signalée, son extraction et les balises de ses objets enfants
-    /// attendent ; le mot de passe donné, elle est rouverte et tout est rattaché.
-    /// Un rattachement arrêté ne perd rien de ce qui attend.
-    #[test]
-    fn affaire_avec_archive_chiffree_rechargee_sans_mot_de_passe() {
-        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../engine/tests/fixtures");
-        let dir = std::env::temp_dir().join(format!("oexplore-affaire-7z-app-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let preuve = dir.join("preuve");
-        std::fs::create_dir_all(&preuve).unwrap();
-        std::fs::copy(fixtures.join("chiffre-liste.7z"), preuve.join("liste.7z")).unwrap();
-        let (mut app, ctx) = app();
-        app.open_now(preuve.clone(), true);
-        run_until(&mut app, &ctx, "ouverture", |a| a.sh.ev.is_some() && a.jobs.is_empty());
-        let archive = (0u16, app.sh.ev.as_ref().unwrap().volumes[0].catalog.find_path("/liste.7z").unwrap());
-        app.add_password("secret");
-        app.start_expand(vec![archive], true, false, None, "essai".into());
-        run_until(&mut app, &ctx, "extraction", |a| a.jobs.is_empty());
-        let ev = app.sh.ev.clone().unwrap();
-        let vol = ev.volumes[0].clone();
-        let kids: Vec<Key> = vol.catalog.children(archive.1).iter().map(|&i| (0u16, i)).filter(|k| !vol.node(k.1).is_dir).collect();
-        assert!(!kids.is_empty(), "{:#?}", app.log);
-        for k in &kids {
-            app.sh.tags.insert(*k, Balises::from([vol.catalog.path(k.1)]));
-        }
-        let path = dir.join("affaire.json");
-        app.save_affaire_to(path.clone());
-        run_until(&mut app, &ctx, "enregistrement", |a| a.jobs.is_empty());
-
-        // Nouvelle session : aucun mot de passe connu.
-        app.close_image();
-        for (n, _) in app.sh.passwords.list() {
-            app.sh.passwords.remove(n);
-        }
-        let log_before = app.log.len();
-        // (Sans la fenêtre de mise en garde du mode logique, qui attendrait l'examinateur.)
-        app.settings.warn_logical = false;
-        let job = app.new_job(JobKind::AffaireLoad, "Lecture de l'affaire");
-        jobs::spawn_read_affaire(app.sh.bus.clone(), job, path.clone());
-        run_until(&mut app, &ctx, "chargement", |a| a.sh.ev.is_some() && a.pending_affaire.is_none() && a.affaire_job.is_none() && a.jobs.is_empty());
-        let journal: Vec<String> = app.log[log_before..].iter().map(|l| l.1.clone()).collect();
-        assert!(journal.iter().any(|l| l.contains("ne se rouvre(nt) pas sans mot de passe")), "{journal:#?}");
-        assert!(!journal.iter().any(|l| l.contains("même nombre d'objets enfants")), "{journal:#?}");
-        assert_eq!(app.archives_verrouillees, BTreeSet::from([archive]));
-        assert_eq!((app.affaire_pending.objets_enfants.len(), app.affaire_pending.balises.len()), (1, kids.len()));
-        assert!(app.sh.tags.is_empty());
-
-        // Un rattachement arrêté : ce qui attend reste.
-        let waiting = app.affaire_pending.entries();
-        let base = app.sh.ev.clone().unwrap();
-        app.affaire_job = Some((9999, false));
-        app.affaire_restored(9999, base, affaire::Restored { cancelled: true, ..Default::default() });
-        assert_eq!(app.affaire_pending.entries(), waiting);
-        assert!(lines(&app, "Rattachement des résultats de l'affaire en attente arrêté").len() == 1, "{:#?}", app.log);
-
-        // Le mot de passe donné : l'archive est rouverte, les balises rattachées.
-        // (Le rattachement part dès l'archive rouverte, pendant que ses objets enfants sont
-        // identifiés : deux traitements à la fois, comme au chargement avec l'empreinte de l'image.)
-        app.add_password("secret");
-        let start = std::time::Instant::now();
-        while !(app.jobs.is_empty() && app.affaire_job.is_none() && app.archives_verrouillees.is_empty() && app.affaire_pending.is_empty()) {
-            assert!(start.elapsed().as_secs() < 180, "réouverture : trop long ; journal : {:#?}", app.log);
-            app.receive(&ctx);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let ev2 = app.sh.ev.clone().unwrap();
-        let wrong = app.sh.tags.iter().filter(|(k, t)| *t != &Balises::from([ev2.volumes[0].catalog.path(k.1)])).count();
-        assert_eq!((app.sh.tags.len(), wrong), (kids.len(), 0));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-
-    #[test]
-    fn traitements_automatiques_dans_l_ordre_par_defaut() {
-        let (mut app, ctx) = opened("ordre");
-        assert_eq!(app.settings.auto_steps, auto::default_steps());
-        // Les empreintes de l'image partent à l'ouverture (réglage par défaut) : l'enchaînement attend leur fin.
-        let hashing = app.running_treatment().is_some();
-        app.start_auto(Scope::Image);
-        assert!(app.auto.is_some());
-        if hashing {
-            assert!(app.auto.as_ref().unwrap().current().is_none(), "la première étape attend la fin du traitement en cours");
-        }
-        // Pendant l'enchaînement, rien d'autre ne se lance, même d'un menu contextuel.
-        let files = jobs::all_files(app.sh.ev.as_ref().unwrap());
-        assert_eq!(app.start_hashes(files, "essai"), Started::Refused);
-        assert!(app.log.last().unwrap().1.contains("les traitements automatiques sont en cours"));
-        run_until(&mut app, &ctx, "traitements automatiques", |a| a.auto.is_none());
-
-        // Chaque étape dans l'ordre : 1, 2, 3, 4, 5, 3, 1, 2, 7, 6. Aucun système n'est installé sur cette
-        // clé FAT : l'analyse du système a lieu quand même, deux fois (« Sans système reconnu »).
-        let steps = lines(&app, "Traitements automatiques, étape ");
-        let expected = [
-            "étape 1 sur 10 (Analyser l'OS).",
-            "étape 2 sur 10 (Extraire les éléments de navigation web).",
-            "étape 3 sur 10 (Identifier les types par signature).",
-            "étape 4 sur 10 (Récupérer par carving).",
-            "étape 5 sur 10 (Extraire les objets enfants des conteneurs).",
-            // Fichiers carvés et objets enfants sont identifiés dès leur ajout : rien à relire.
-            "étape 6 sur 10 (Identifier les types par signature) : passée, tous les fichiers ont déjà leur type",
-            "étape 7 sur 10 (Analyser l'OS).",
-            "étape 8 sur 10 (Extraire les éléments de navigation web).",
-            "étape 9 sur 10 (Indexer le contenu).",
-            "étape 10 sur 10 (Détecter les fichiers chiffrés (entropie)).",
-        ];
-        assert_eq!(steps.len(), expected.len(), "{steps:#?}");
-        for (got, want) in steps.iter().zip(expected) {
-            assert!(got.contains(want), "{got} ≠ {want}");
-        }
-        let done = lines(&app, "Traitements automatiques terminés");
-        assert_eq!(done.len(), 1, "{:#?}", app.log);
-        assert!(done[0].contains("9 étape(s) faite(s), 1 passée(s), rien à faire sur 10"), "{}", done[0]);
-
-        // Chaque étape a laissé son résultat, comme lancée à la main.
-        for kind in [RunKind::Browser, RunKind::Signatures, RunKind::Carving, RunKind::Expand, RunKind::Entropy, RunKind::Index] {
-            let run = app.runs.get(kind).unwrap_or_else(|| panic!("{} : pas de traitement noté", kind.label()));
-            assert_eq!((run.etat.as_str(), run.portee.as_str()), (affaire::done(), if kind == RunKind::Carving { run.portee.as_str() } else { "toute l'image" }), "{}", kind.label());
-        }
-        // L'analyse du système aussi : le second passage remplace le premier, et voit ce que l'extraction a ajouté
-        // (le raccourci tiré de l'archive).
-        let run = app.runs.get(RunKind::Os).expect("analyse du système notée");
-        assert_eq!(run.etat, affaire::done());
-        assert!(run.portee.starts_with("Sans système reconnu — Partition 1"), "{}", run.portee);
-        assert_eq!(app.os_reports.len(), 1);
-        let report = &app.os_reports[0];
-        assert_eq!((report.install.kind, report.title.as_str()), (oexplore_engine::os::OsKind::Aucun, "Artefacts hors installation"));
-        assert!(report.sections.iter().any(|s| s.title == "Volumes examinés"));
-        let links = report.sections.iter().find(|s| s.title == "Raccourcis (LNK)").expect("raccourci de l'archive lu");
-        assert!(links.tables[0].rows.iter().any(|r| r.cells[3] == "D:\\rapport.docx"), "{:?}", links.tables[0].rows);
-        assert_eq!(lines(&app, "Analyse du système terminée : Sans système reconnu — Partition 1").len(), 2, "{:#?}", app.log);
-        assert!(app.dock.iter_all_tabs().any(|(_, t)| matches!(&t.target, Target::Os(r) if Arc::ptr_eq(r, report))), "son onglet est ouvert");
-        let ev = app.sh.ev.clone().unwrap();
-        let vol = &ev.volumes[0];
-        let path_of = |p: &str| (1..vol.catalog.nodes.len() as u32).find(|&i| vol.catalog.path(i) == p);
-        assert!(path_of("/$Carving").is_some(), "le PNG effacé est retrouvé par le carving");
-        let deep = path_of("/hasard.bin/interne.zip/dedans.txt").expect("ZIP imbriqué extrait");
-        assert!(app.sh.meta((0, deep)).ident.is_some(), "objet enfant identifié");
-        assert!(app.children_last.as_ref().is_some_and(|c| c.report.containers >= 2));
-        // La seconde extraction des éléments de navigation web voit le raccourci tiré de l'archive.
-        assert!(
-            app.browser_reports.iter().flat_map(|r| &r.sources).flat_map(|s| &s.extract.entries).any(|e| e.url == "https://exemple.org/page"),
-            "{:#?}",
-            app.log
-        );
-        // Et tout est mesuré : l'entropie de chaque fichier.
-        assert!(jobs::all_files(&ev).iter().filter(|&&k| vol.data_len(k.1) > 0).all(|&k| app.sh.meta(k).entropy.is_some()));
-        // Et indexé : chaque fichier a sa couverture ; le texte de l'objet enfant imbriqué se retrouve.
-        assert!(jobs::all_files(&ev).iter().all(|k| app.sh.contenu.couverture.contains_key(k)), "{:#?}", app.log);
-        // Par mots, puis par expression régulière (tout le texte relu) : même réponse.
-        for d in [crate::contenu::Demande::mots("IMBRIQUÉ"), crate::contenu::Demande::new(r"imbriqu\w\b", true)] {
-            app.sh.contenu.demander(&d, &app.sh.bus);
-            run_until(&mut app, &ctx, "recherche dans le contenu", |a| a.sh.contenu.reponse(&d).is_some());
-            let r = app.sh.contenu.reponse(&d).unwrap();
-            let crate::contenu::Reponse::Trouve { docs, .. } = &*r else { panic!("recherche {} refusée", d.decrire()) };
-            assert_eq!(app.sh.contenu.occurrences((0, deep), docs), Some(1), "{}", d.decrire());
-            let hits: Vec<Key> = app.sh.contenu.couverture.keys().copied().filter(|&k| app.sh.contenu.occurrences(k, docs).is_some()).collect();
-            assert_eq!(hits, vec![(0, deep)], "{}", d.decrire());
-        }
-        // Fini : les traitements se lancent de nouveau.
-        assert_ne!(app.start_hashes(jobs::all_files(&ev), "essai"), Started::Refused);
-        // Le dossier de travail de l'index est effacé, comme à la fermeture de la preuve.
-        app.sh.contenu.vider();
-    }
-
-    /// « Sur : la sélection » : rien de sélectionné dans la liste, c'est le
-    /// dossier choisi dans le panneau de gauche ; un conteneur sélectionné
-    /// compte avec ses objets enfants. Les traitements automatiques gardent la
-    /// portée choisie au lancement et la revoient à chaque étape : les objets
-    /// enfants extraits en cours de route y sont traités, rien hors d'elle ;
-    /// le carving, qui balaie un volume entier, n'y est fait que si elle
-    /// couvre un volume en entier.
-    #[test]
-    fn portee_des_traitements_et_de_la_selection() {
-        let (mut app, ctx) = opened("portee");
-        run_until(&mut app, &ctx, "empreintes de l'image", |a| a.running_treatment().is_none());
-        let ev = app.sh.ev.clone().unwrap();
-        let path_of = |app: &App, p: &str| {
-            let vol = &app.sh.ev.as_ref().unwrap().volumes[0];
-            (0..vol.catalog.nodes.len() as u32).find(|&i| vol.catalog.path(i) == p).map(|i| (0u16, i)).unwrap_or_else(|| panic!("{p} absent"))
-        };
-        let (dossier, lisez, zip) = (path_of(&app, "/DOSSIER"), path_of(&app, "/DOSSIER/lisez_moi.txt"), path_of(&app, "/hasard.bin"));
-
-        // Dossier choisi dans l'arbre, rien de sélectionné dans la liste : la sélection, c'est lui.
-        app.push_tab(Target::Dir(dossier.0, dossier.1));
-        assert_eq!(app.scope_label(Scope::Selection), "la sélection : dossier « DOSSIER » du panneau de gauche");
-        let (files, label) = app.scope(Scope::Selection);
-        assert!(files.contains(&lisez) && !files.contains(&zip), "{files:?}");
-        assert_eq!(label, "la sélection : dossier « DOSSIER » du panneau de gauche");
-        assert_eq!(files, app.scope(Scope::Tab).0, "comme l'onglet");
-        // Identification des types sur cette sélection : notée avec sa portée.
-        app.start_idents_scope(Scope::Selection);
-        run_until(&mut app, &ctx, "identification", |a| a.running_treatment().is_none());
-        let run = app.runs.get(RunKind::Signatures).unwrap();
-        assert_eq!((run.portee.as_str(), run.details.as_str()), (label.as_str(), format!("{} fichier(s)", files.len()).as_str()));
-        assert!(app.sh.meta(lisez).ident.is_some() && app.sh.meta(zip).ident.is_none(), "rien hors de la portée");
-        // Partition entière choisie dans l'arbre.
-        app.push_tab(Target::Dir(0, ROOT));
-        assert!(app.scope_label(Scope::Selection).ends_with(" entière, choisie dans le panneau de gauche"), "{}", app.scope_label(Scope::Selection));
-        assert_eq!(app.emprise(Scope::Selection).0.volumes_entiers(&ev), [0]);
-        // Onglet de résultat sans sélection : rien.
-        app.push_tab(Target::Hits(Arc::new(HitSet { title: "essai".into(), items: vec![lisez], detail: HashMap::new(), hex_query: None })));
-        assert!(app.scope(Scope::Selection).0.is_empty());
-        assert_eq!(app.scope_label(Scope::Selection), "la sélection (aucun élément sélectionné)");
-
-        // Le ZIP sélectionné dans la liste de la racine : traitements automatiques sur lui seul.
-        app.push_tab(Target::Dir(0, ROOT));
-        app.active_tab().unwrap().choisir(vec![zip]);
-        assert_eq!(app.scope_label(Scope::Selection), "la sélection (1 élément(s))");
-        app.settings.auto_steps = vec![Step::Signatures, Step::Expand, Step::Signatures, Step::Carving, Step::Os, Step::Index, Step::Entropy];
-        app.start_auto(Scope::Selection);
-        // Le choix est figé : changer la sélection ensuite n'y fait rien.
-        app.active_tab().unwrap().choisir(vec![lisez]);
-        run_until(&mut app, &ctx, "traitements automatiques", |a| a.auto.is_none());
-        assert_eq!(lines(&app, "Traitements automatiques lancés sur la sélection (1 élément(s)), 7 étape(s)").len(), 1, "{:#?}", app.log);
-        let steps = lines(&app, "Traitements automatiques, étape ");
-        let expected = [
-            "étape 1 sur 7 (Identifier les types par signature).",
-            "étape 2 sur 7 (Extraire les objets enfants des conteneurs).",
-            "étape 3 sur 7 (Identifier les types par signature) : passée, tous les fichiers ont déjà leur type",
-            "étape 4 sur 7 (Récupérer par carving) : passée, le carving balaie l'espace libre de volumes entiers, et la portée (la sélection (1 élément(s))) n'en couvre aucun en entier",
-            "étape 5 sur 7 (Analyser l'OS) : passée, l'analyse du système lit des volumes entiers (registre, comptes, journaux, corbeilles), et la portée (la sélection (1 élément(s))) n'en couvre aucun en entier",
-            "étape 6 sur 7 (Indexer le contenu).",
-            "étape 7 sur 7 (Détecter les fichiers chiffrés (entropie)).",
-        ];
-        assert_eq!(steps.len(), expected.len(), "{steps:#?}");
-        for (got, want) in steps.iter().zip(expected) {
-            assert!(got.contains(want), "{got} ≠ {want}");
-        }
-        assert!(lines(&app, "Traitements automatiques terminés").iter().any(|l| l.contains("sur la sélection (1 élément(s))")));
-        for kind in [RunKind::Expand, RunKind::Index, RunKind::Entropy] {
-            assert_eq!(app.runs.get(kind).map(|r| r.portee.as_str()), Some("la sélection (1 élément(s))"), "{}", kind.label());
-        }
-        assert!(app.runs.get(RunKind::Carving).is_none(), "pas de carving pour un fichier");
-        // Les objets enfants extraits en cours de route sont traités (le ZIP imbriqué compris) ; rien hors de la sélection.
-        let deep = path_of(&app, "/hasard.bin/interne.zip/dedans.txt");
-        let ev = app.sh.ev.clone().unwrap();
-        for k in [zip, deep] {
-            assert!(app.sh.contenu.couverture.contains_key(&k) && app.sh.meta(k).entropy.is_some(), "{}", ev.volumes[0].catalog.path(k.1));
-        }
-        assert!(!app.sh.contenu.couverture.contains_key(&lisez) && app.sh.meta(lisez).entropy.is_none(), "hors de la portée");
-
-        // La partition entière, par l'onglet : le carving s'y fait, et l'analyse du système (sans système installé).
-        app.settings.auto_steps = vec![Step::Carving, Step::Os];
-        app.push_tab(Target::Dir(0, ROOT));
-        app.start_auto(Scope::Tab);
-        run_until(&mut app, &ctx, "carving", |a| a.auto.is_none());
-        assert!(app.runs.get(RunKind::Carving).is_some_and(|r| r.etat == affaire::done()));
-        assert!(app.runs.get(RunKind::Os).is_some_and(|r| r.etat == affaire::done()), "{:#?}", app.log);
-        assert_eq!(app.os_reports.iter().map(|r| r.install.volumes.clone()).collect::<Vec<_>>(), [vec![0]]);
-        let vol = &app.sh.ev.as_ref().unwrap().volumes[0];
-        assert!((1..vol.catalog.nodes.len() as u32).any(|i| vol.catalog.path(i) == "/$Carving"));
-        app.sh.contenu.vider();
-    }
-
-    /// Les empreintes des fichiers et la détection des icônes, ajoutées à la
-    /// liste des étapes : lancées sur la portée, puis passées quand elles
-    /// reviennent, tout étant déjà fait. Les icônes examinées, la case
-    /// « Icônes et logos » du filtre Type devient utilisable.
-    #[test]
-    fn traitements_automatiques_empreintes_et_icones() {
-        let (mut app, ctx) = opened("empreintes-icones");
-        run_until(&mut app, &ctx, "empreintes de l'image", |a| a.running_treatment().is_none());
-        // Les images de cette clé ne sont que dans l'espace libre : le carving les retrouve d'abord.
-        app.settings.auto_steps = vec![Step::Carving, Step::Hashes, Step::Icons, Step::Hashes, Step::Icons];
-        assert!(!app.sh.icones_examinees());
-        app.start_auto(Scope::Image);
-        run_until(&mut app, &ctx, "traitements automatiques", |a| a.auto.is_none());
-        let steps = lines(&app, "Traitements automatiques, étape ");
-        let expected = [
-            "étape 1 sur 5 (Récupérer par carving).",
-            "étape 2 sur 5 (Calculer les empreintes des fichiers).",
-            "étape 3 sur 5 (Détecter les icônes et logos).",
-            "étape 4 sur 5 (Calculer les empreintes des fichiers) : passée, empreintes des ",
-            "étape 5 sur 5 (Détecter les icônes et logos) : passée, les ",
-        ];
-        assert_eq!(steps.len(), expected.len(), "{steps:#?}");
-        for (got, want) in steps.iter().zip(expected) {
-            assert!(got.contains(want), "{got} ≠ {want}");
-        }
-        assert!(lines(&app, "Traitements automatiques terminés")[0].contains("3 étape(s) faite(s), 2 passée(s), rien à faire sur 5"), "{:#?}", app.log);
-        // Toutes les empreintes des fichiers, et chaque image examinée, avec son bilan au journal.
-        let ev = app.sh.ev.clone().unwrap();
-        let files = jobs::all_files(&ev);
-        assert!(files.iter().all(|k| app.sh.hashes.contains_key(k)));
-        let images: Vec<Key> = files.iter().copied().filter(|&k| app.sh.ident(k).category == Category::Image).collect();
-        assert!(!images.is_empty() && images.iter().all(|&k| app.sh.meta(k).icon.is_some()));
-        assert!(app.sh.icones_examinees());
-        assert_eq!(lines(&app, "Détection des icônes : ").len(), 1, "{:#?}", app.log);
-    }
-
-    #[test]
-    fn arreter_les_traitements_automatiques() {
-        let (mut app, ctx) = opened("arret");
-        app.settings.auto_steps = vec![Step::Signatures, Step::Carving, Step::Entropy];
-        run_until(&mut app, &ctx, "empreintes de l'image", |a| a.running_treatment().is_none());
-        app.start_auto(Scope::Image);
-        assert_eq!(app.auto.as_ref().and_then(|c| c.current()).map(|c| c.0), Some(0), "rien ne tourne : la première étape part aussitôt");
-        app.stop_auto();
-        assert!(app.auto.is_none());
-        let stop = lines(&app, "Traitements automatiques arrêtés à la demande");
-        assert!(stop.len() == 1 && stop[0].contains("non lancées : 2. Récupérer par carving ; 3. Détecter"), "{stop:?}");
-        run_until(&mut app, &ctx, "arrêt", |a| a.jobs.is_empty());
-        assert!(app.runs.get(RunKind::Carving).is_none() && app.runs.get(RunKind::Entropy).is_none(), "les étapes suivantes ne sont pas lancées");
-    }
-
-    /// « Analyser l'OS » à la main, sur une clé sans système installé : le
-    /// menu propose « Sans système reconnu — … », et l'analyse a lieu, dans
-    /// son onglet. La liste suit la preuve : une preuve remplacée (objets
-    /// enfants extraits) la fait refaire.
-    #[test]
-    fn analyser_l_os_sans_systeme_a_la_main() {
-        let (mut app, ctx) = opened("os-manuel");
-        run_until(&mut app, &ctx, "empreintes de l'image", |a| a.running_treatment().is_none());
-        let installs = app.os_installs();
-        assert_eq!(installs.len(), 1, "{installs:?}");
-        assert_eq!((installs[0].kind, installs[0].volumes.as_slice()), (oexplore_engine::os::OsKind::Aucun, [0usize].as_slice()));
-        assert!(matches!(app.start_os(installs), Started::Job(_)));
-        run_until(&mut app, &ctx, "analyse du système", |a| a.running_treatment().is_none() && !a.os_reports.is_empty());
-        let r = app.os_reports[0].clone();
-        assert_eq!(r.title, "Artefacts hors installation");
-        assert!(r.sections.iter().any(|s| s.title == "Volumes examinés"));
-        assert!(!r.sections.iter().any(|s| s.title == "Raccourcis (LNK)"), "le raccourci est encore dans l'archive");
-        assert!(app.dock.iter_all_tabs().any(|(_, t)| matches!(&t.target, Target::Os(x) if Arc::ptr_eq(x, &r))), "son onglet est ouvert");
-        let ev = app.sh.ev.clone().unwrap();
-        let zip = (1..ev.volumes[0].catalog.nodes.len() as u32).find(|&i| ev.volumes[0].catalog.path(i) == "/hasard.bin").map(|i| (0u16, i)).unwrap();
-        app.start_expand(vec![zip], true, false, None, "essai".into());
-        run_until(&mut app, &ctx, "extraction", |a| a.running_treatment().is_none() && a.replacing().is_none() && !a.sh.ev.as_ref().is_some_and(|e| Arc::ptr_eq(e, &ev)));
-        drop(ev);
-        let installs = app.os_installs();
-        assert!(matches!(app.start_os(installs), Started::Job(_)));
-        run_until(&mut app, &ctx, "seconde analyse du système", |a| a.running_treatment().is_none() && a.os_reports.first().is_some_and(|x| !Arc::ptr_eq(x, &r)));
-        let links = app.os_reports[0].sections.iter().find(|s| s.title == "Raccourcis (LNK)").expect("le raccourci extrait de l'archive est lu");
-        assert_eq!(links.tables[0].rows[0].cells[3], "D:\\rapport.docx");
-    }
-
-    #[test]
-    fn etape_arretee_ou_en_erreur() {
-        let (mut app, _ctx) = app();
-        // Arrêtée (bouton « Arrêter » de la barre d'état, ou mémoire) : l'enchaînement s'arrête.
-        let job = app.new_job(JobKind::Idents, "Identification des types par signature");
-        job.cancel.store(true, Ordering::Relaxed);
-        let mut chain = Chain::new(vec![Step::Signatures, Step::Entropy], crate::journal::now_iso(), Emprise::Image, "toute l'image".into());
-        chain.launched(job.id);
-        app.auto = Some(chain);
-        app.auto_job_done(job.id + 1000);
-        assert!(app.auto.is_some(), "fin d'un autre traitement : ignorée");
-        app.auto_job_done(job.id);
-        assert!(app.auto.is_none());
-        let last = &app.log.last().unwrap().1;
-        assert!(last.starts_with("Traitements automatiques arrêtés : étape 1 sur 2") && last.contains("non lancées : 2. Détecter"), "{last}");
-        // Interrompue par une erreur : la suivante partira quand même.
-        let job = app.new_job(JobKind::Idents, "Identification des types par signature");
-        job.failed.store(true, Ordering::Relaxed);
-        let mut chain = Chain::new(vec![Step::Signatures, Step::Entropy], crate::journal::now_iso(), Emprise::Image, "toute l'image".into());
-        chain.launched(job.id);
-        app.auto = Some(chain);
-        app.auto_job_done(job.id);
-        assert_eq!(app.auto.as_ref().and_then(|c| c.due()), Some((1, Step::Entropy)));
-        assert!(app.log.last().unwrap().1.contains("interrompue par une erreur ; les étapes suivantes sont lancées quand même"));
-        // Aucune étape réglée : rien n'est lancé.
-        app.auto = None;
-        app.settings.auto_steps.clear();
-        app.start_auto(Scope::Image);
-        assert!(app.auto.is_none());
-    }
-
-    #[test]
-    fn balises_du_menu() {
-        let (mut app, ctx) = opened("balises");
-        run_until(&mut app, &ctx, "empreintes de l'image", |a| a.running_treatment().is_none());
-        let files = jobs::all_files(app.sh.ev.as_ref().unwrap());
-        let (a, b) = (files[0], files[1]);
-        // Créée sans élément : listée, avec 0.
-        app.manage_balise(ManageAction::Create("à verser".into()), Vec::new());
-        assert_eq!(app.sh.balises(), vec![("à verser".to_string(), 0)]);
-        // Posée (Ajouter une balise), puis sur deux éléments (Gérer, Ctrl+1).
-        app.pose_balise(vec![a], " photo ");
-        app.manage_balise(ManageAction::Pose("photo".into()), vec![a, b]);
-        assert_eq!(app.sh.tags[&a], Balises::from(["photo".to_string()]));
-        assert_eq!(app.sh.balises(), vec![("photo".to_string(), 2), ("à verser".to_string(), 0)]);
-        // Une seconde balise sur le même élément : elle s'ajoute à la première.
-        app.pose_balise(vec![a], "à verser");
-        assert_eq!(app.sh.tags[&a], Balises::from(["photo".to_string(), "à verser".to_string()]));
-        assert_eq!(app.sh.balises(), vec![("photo".to_string(), 2), ("à verser".to_string(), 1)]);
-        // Afficher : un onglet avec ses éléments (les balises n'ont plus de commentaire à y montrer).
-        app.manage_balise(ManageAction::Show("photo".into()), Vec::new());
-        let shown = app.dock.iter_all_tabs().map(|(_, t)| t).find_map(|t| match &t.target {
-            Target::Hits(h) => Some(h.clone()),
-            _ => None,
-        });
-        let shown = shown.expect("onglet des éléments de la balise");
-        assert_eq!((shown.title.as_str(), shown.items.len(), shown.detail.len()), ("Balise « photo » (2)", 2, 0));
-        // Retirée de la sélection : l'autre balise de « a » reste ; « b » n'est plus annoté.
-        app.manage_balise(ManageAction::Unpose("photo".into()), vec![a, b]);
-        assert_eq!((app.sh.tags.get(&a), app.sh.tags.get(&b)), (Some(&Balises::from(["à verser".to_string()])), None));
-        // Le menu « Baliser » retire une balise que portent tous les éléments visés.
-        app.pose_balise(vec![a], "photo");
-        app.sh.actions.push(Action::RetireBalise(vec![a], "à verser".into()));
-        app.run_actions();
-        assert_eq!(app.sh.tags.get(&a), Some(&Balises::from(["photo".to_string()])));
-        assert!(app.log.last().unwrap().1.starts_with("Balise « à verser » retirée de 1 élément(s)"));
-        // Renommée vers un nom existant : réunies.
-        app.retire_balise(&[a], "photo");
-        app.pose_balise(vec![b], "photo");
-        app.manage_balise(ManageAction::Rename { from: "photo".into(), to: "à verser".into() }, Vec::new());
-        assert_eq!(app.sh.balises(), vec![("à verser".to_string(), 1)]);
-        assert!(app.log.last().unwrap().1.contains("réunie à la balise de ce nom"));
-        // Enregistrée avec l'affaire, même sans élément.
-        app.manage_balise(ManageAction::Create("plus tard".into()), Vec::new());
-        app.manage_balise(ManageAction::Delete("à verser".into()), Vec::new());
-        assert_eq!(app.sh.balises(), vec![("plus tard".to_string(), 0)]);
-        assert!(!app.sh.tags.contains_key(&b));
-        assert_eq!(app.runs.get(RunKind::Tags).map(|r| r.details.as_str()), Some("balise « à verser » supprimée"));
-        // Fermée : plus rien.
-        app.close_image();
-        assert!(app.sh.balises().is_empty());
-    }
-
-    /// Panneau Aperçu : une vidéo apparaît par sa vignette, faite à la
-    /// demande, jusqu'à la lecture ; sans vignette, par sa première image.
-    /// Sauté si ffmpeg est absent.
-    #[test]
-    fn apercu_video_par_sa_vignette() {
-        use crate::media::{Cover, VideoPlayer};
-        let _lock = crate::media::LOCAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("oexplore-apercu-video-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let made = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=3", "-pix_fmt", "yuv420p"])
-            .arg(dir.join("clip.mp4"))
-            .status();
-        if !made.is_ok_and(|s| s.success()) {
-            eprintln!("ffmpeg absent : essai sauté");
-            return;
-        }
-        crate::media::detect_ffmpeg();
-        let ev = Arc::new(oexplore_engine::logical::open_logical(&dir, &|_, _, _| {}).unwrap());
-        let vol = &ev.volumes[0];
-        let id = (1..vol.catalog.nodes.len() as u32).find(|&i| vol.node(i).name == "clip.mp4").unwrap();
-        let key = (0, id);
-        let (mut app, ctx) = app_sous_verrou();
-        app.sh.ev = Some(ev.clone());
-        // Demandée au premier affichage, puis prête.
-        assert!(matches!(app.video_cover(&ev, key), Cover::Pending));
-        let start = std::time::Instant::now();
-        let tex = loop {
-            app.receive(&ctx);
-            match app.video_cover(&ev, key) {
-                Cover::Ready(tex, _) => break tex,
-                Cover::Pending => {}
-                Cover::None => panic!("vignette impossible"),
-            }
-            assert!(start.elapsed().as_secs() < 60, "vignette trop longue");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
-        // Pas de vignette pour ce qui n'est pas une vidéo : un dossier.
-        assert!(matches!(app.video_cover(&ev, (0, oexplore_engine::catalog::ROOT)), Cover::None));
-        // Le lecteur dessine la vignette tant que la lecture n'a pas commencé ; sans elle, la première image.
-        let server = app.sh.media.clone().expect("service local");
-        let url = server.publish(Arc::new(oexplore_engine::catalog::NodeSource { volume: vol.clone(), id }));
-        let info = crate::media::probe(&url).expect("ffprobe ou ffmpeg");
-        let poster = crate::media::frame_at(&url, 0.0, 960);
-        assert!(poster.is_some());
-        let mut player = VideoPlayer::new(server, url, info, poster, &ctx);
-        let mut drawn = |cover: Cover| {
-            let out = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| player.ui(ui, 1.0, cover));
-            });
-            let mut ids = Vec::new();
-            let mut stack: Vec<egui::Shape> = out.shapes.into_iter().map(|c| c.shape).collect();
-            while let Some(shape) = stack.pop() {
-                match shape {
-                    egui::Shape::Vec(v) => stack.extend(v),
-                    s if s.texture_id() != egui::TextureId::default() => ids.push(s.texture_id()),
-                    _ => {}
-                }
-            }
-            ids
-        };
-        let with_cover = drawn(Cover::Ready(tex, egui::vec2(160.0, 120.0)));
-        assert_eq!(with_cover, vec![tex]);
-        let first_frame = drawn(Cover::None);
-        assert_eq!(first_frame.len(), 1);
-        assert_ne!(first_frame[0], tex);
-        drop(player);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Textes dessinés par une image de l'interface, avec leur place.
-    fn textes_dessines(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
-        let mut textes = Vec::new();
-        let mut pile: Vec<egui::Shape> = out.shapes.iter().map(|c| c.shape.clone()).collect();
-        while let Some(forme) = pile.pop() {
-            match forme {
-                egui::Shape::Vec(v) => pile.extend(v),
-                egui::Shape::Text(t) => textes.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
-                _ => {}
-            }
-        }
-        textes
-    }
-
-    /// Une image de l'application entière (`update`), avec ces événements.
-    fn image_app(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0))), events, ..Default::default() };
-        let mut frame = eframe::Frame::_new_kittest();
-        let out = ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame));
-        textes_dessines(&out)
-    }
-
-    /// Un clic (ou un survol seul) au centre du texte `quoi`, dessiné à l'image précédente.
-    fn viser(textes: &[(String, egui::Rect)], quoi: &str, clic: bool) -> Vec<egui::Event> {
-        // Le plus haut s'il y en a plusieurs : celui de la barre des menus.
-        let (_, r) = textes
-            .iter()
-            .filter(|(t, _)| t == quoi)
-            .min_by(|a, b| a.1.top().total_cmp(&b.1.top()))
-            .unwrap_or_else(|| panic!("« {quoi} » absent : {:?}", textes.iter().map(|t| &t.0).collect::<Vec<_>>()));
-        let pos = r.center();
-        let mut events = vec![egui::Event::PointerMoved(pos)];
-        if clic {
-            for pressed in [true, false] {
-                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
-            }
-        }
-        events
-    }
-
-    /// Avertissement de responsabilité au premier lancement : fenêtre modale,
-    /// dans la langue choisie en tête. Dessous, les menus ne répondent pas ;
-    /// Échap ne la ferme pas ; « J'ai compris » la ferme et le garde dans les
-    /// réglages. Le texte reste dans la fenêtre « À propos ».
-    #[test]
-    fn avertissement_au_premier_lancement() {
-        let (mut app, ctx) = app();
-        app.settings.avertissement = 0;
-        app.settings.langue = Langue::Francais;
-        crate::langue::appliquer(Langue::Francais);
-        image_app(&mut app, &ctx, Vec::new());
-        let textes = image_app(&mut app, &ctx, Vec::new());
-        let present = |textes: &[(String, egui::Rect)], quoi: &str| textes.iter().any(|(t, _)| t == quoi);
-        assert!(present(&textes, "Avertissement"), "{textes:?}");
-        assert!(textes.iter().any(|(t, _)| t.starts_with("Le logiciel OExplore et son créateur ne sont en aucun cas responsables")));
-        // Le menu Fichier, sous la fenêtre, ne s'ouvre pas ; Échap ne la ferme pas.
-        image_app(&mut app, &ctx, viser(&textes, "Fichier", true));
-        image_app(&mut app, &ctx, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
-        let textes = image_app(&mut app, &ctx, Vec::new());
-        assert!(!present(&textes, "Quitter"), "menu Fichier ouvert sous l'avertissement");
-        assert!(present(&textes, "Avertissement"));
-        // English : la fenêtre, et toute l'interface, en anglais.
-        image_app(&mut app, &ctx, viser(&textes, "English", true));
-        assert_eq!(app.settings.langue, Langue::Anglais);
-        let textes = image_app(&mut app, &ctx, Vec::new());
-        assert!(present(&textes, "Disclaimer") && present(&textes, "File"), "{textes:?}");
-        assert!(app.settings.avertissement < crate::settings::AVERTISSEMENT);
-        // « I understand » : fermée, et gardée comme lue.
-        image_app(&mut app, &ctx, viser(&textes, "I understand", true));
-        let textes = image_app(&mut app, &ctx, Vec::new());
-        assert!(!present(&textes, "Disclaimer"), "{textes:?}");
-        assert_eq!(app.settings.avertissement, crate::settings::AVERTISSEMENT);
-        // Le texte reste dans « À propos ».
-        // (une image pour que la fenêtre prenne sa taille, comme toute fenêtre d'egui).
-        app.show_about = true;
-        image_app(&mut app, &ctx, Vec::new());
-        let textes = image_app(&mut app, &ctx, Vec::new());
-        assert!(textes.iter().any(|(t, _)| t.starts_with("The OExplore software and its creator shall in no event")), "{textes:?}");
-        oexplore_engine::langue::regler_sur_ce_fil(None);
-    }
-
-    /// Menu Aide > Langue : un sous-menu « Français » et un sous-menu « English ».
-    /// Choisir l'un met toute l'interface dans cette langue (les menus d'abord),
-    /// le garde dans les réglages et le note au journal. L'anglais est la langue
-    /// par défaut des réglages.
-    #[test]
-    fn menu_aide_langue() {
-        assert_eq!(crate::settings::Settings::default().langue, Langue::Anglais);
-        let (mut app, ctx) = app();
-        crate::langue::appliquer(app.settings.langue);
-        let textes = image_app(&mut app, &ctx, Vec::new());
-        assert!(textes.iter().any(|(t, _)| t == "Help") && textes.iter().any(|(t, _)| t == "File"), "menus en anglais");
-        assert!(!textes.iter().any(|(t, _)| t == "Aide" || t == "Fichier"));
-        // Aide > Langue > Français.
-        image_app(&mut app, &ctx, viser(&textes, "Help", true));
-        let textes = image_app(&mut app, &ctx, Vec::new());
-        image_app(&mut app, &ctx, viser(&textes, "Language", false));
-        let textes = image_app(&mut app, &ctx, Vec::new());
-        assert!(textes.iter().any(|(t, _)| t == "English"), "sous-menu English");
-        let textes = image_app(&mut app, &ctx, viser(&textes, "Français", true));
-        assert_eq!(app.settings.langue, Langue::Francais);
-        assert!(!oexplore_engine::langue::anglais());
-        assert!(app.log.iter().any(|l| l.1 == "Langue de l'interface : Français."), "{:?}", app.log);
-        let textes = [textes, image_app(&mut app, &ctx, Vec::new())].concat();
-        image_app(&mut app, &ctx, viser(&textes, "Aide", true));
-        let textes = image_app(&mut app, &ctx, Vec::new());
-        image_app(&mut app, &ctx, viser(&textes, "Langue", false));
-        let textes = image_app(&mut app, &ctx, Vec::new());
-        assert!(textes.iter().any(|(t, _)| t == "Fichier"), "menus en français");
-        // Aide > Langue > English : retour à l'anglais.
-        image_app(&mut app, &ctx, viser(&textes, "English", true));
-        assert_eq!(app.settings.langue, Langue::Anglais);
-        assert!(oexplore_engine::langue::anglais());
-        assert!(app.log.iter().any(|l| l.1 == "Interface language: English."), "{:?}", app.log);
-        let textes = image_app(&mut app, &ctx, Vec::new());
-        assert!(textes.iter().any(|(t, _)| t == "Help") && !textes.iter().any(|(t, _)| t == "Aide"));
-        // Le choix est gardé avec les réglages (app.ron).
-        let texte = serde_json::to_string(&app.settings).unwrap();
-        assert!(texte.contains(r#""langue":"en""#), "{texte}");
-        oexplore_engine::langue::regler_sur_ce_fil(None);
-    }
-
-    /// Rectangles pleins dessinés par une image de l'application entière, dans
-    /// l'ordre où ils sont peints, chacun avec sa zone de découpe.
-    fn rectangles_dessines(app: &mut App, ctx: &egui::Context) -> Vec<(egui::Rect, egui::epaint::RectShape)> {
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0))), ..Default::default() };
-        let mut frame = eframe::Frame::_new_kittest();
-        let out = ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame));
-        let mut rects = Vec::new();
-        for c in &out.shapes {
-            let mut pile = vec![c.shape.clone()];
-            while let Some(forme) = pile.pop() {
-                match forme {
-                    egui::Shape::Vec(v) => pile.extend(v.into_iter().rev()),
-                    egui::Shape::Rect(r) => rects.push((c.clip_rect, r)),
-                    _ => {}
-                }
-            }
-        }
-        rects
-    }
-
-    /// Couleur du fond en `p` : le dernier rectangle plein, opaque et grand
-    /// (pas une ligne de liste ni un bouton) peint sous ce point.
-    fn fond_en(rects: &[(egui::Rect, egui::epaint::RectShape)], p: egui::Pos2) -> Option<egui::Color32> {
-        rects
-            .iter()
-            .rev()
-            .find(|(clip, r)| clip.contains(p) && r.rect.contains(p) && r.fill.a() == 255 && r.rect.width() >= 200.0 && r.rect.height() >= 18.0)
-            .map(|(_, r)| r.fill)
-    }
-
-    /// Les panneaux de gauche et de droite et le journal ont leur propre
-    /// couleur ; les barres des menus, d'état et des onglets la leur ; la zone
-    /// centrale (contenu de l'onglet, écran d'accueil) la sienne, la plus
-    /// claire. Les champs de saisie suivent leur zone. Dans les deux thèmes, et
-    /// après être passé de l'un à l'autre.
-    #[test]
-    fn panneaux_et_zone_centrale_distingues() {
-        let (mut app, ctx) = opened("fonds");
-        app.show_log = true;
-        for dark in [true, false, true] {
-            app.dark = dark;
-            theme::apply(&ctx, dark);
-            app.sh.pal = theme::palette(dark);
-            let f = theme::fonds(dark);
-            assert!(f.panneaux != f.centre && f.panneaux != f.barres && f.barres != f.centre);
-            let mut rects = Vec::new();
-            for _ in 0..3 {
-                rects = rectangles_dessines(&mut app, &ctx);
-            }
-            let theme = if dark { "sombre" } else { "clair" };
-            // Fenêtre de 1 400 × 1 000 : panneau de gauche jusqu'à 290 environ,
-            // celui de droite depuis 1 100, journal au-dessus de la barre d'état.
-            for (zone, p, fond) in [
-                ("panneau de gauche", egui::pos2(40.0, 650.0), f.panneaux),
-                ("panneau de droite", egui::pos2(1300.0, 750.0), f.panneaux),
-                ("journal", egui::pos2(700.0, 900.0), f.panneaux),
-                ("barre des menus", egui::pos2(1000.0, 8.0), f.barres),
-                ("barre d'état", egui::pos2(1000.0, 993.0), f.barres),
-                ("contenu de l'onglet", egui::pos2(700.0, 600.0), f.centre),
-            ] {
-                assert_eq!(fond_en(&rects, p), Some(fond), "{theme} : {zone}");
-            }
-            let barre = rects.iter().any(|(_, r)| r.fill == f.barres && r.rect.min.x > 250.0 && r.rect.max.x < 1150.0 && r.rect.min.y < 100.0);
-            assert!(barre, "{theme} : barre des onglets au fond des barres");
-            // Volet Filtres : le champ de la recherche dans le contenu (déroulé
-            // comme par Ctrl+Maj+F) a la couleur des champs des panneaux. Il est
-            // estompé tant que le contenu n'est pas indexé : sa couleur est
-            // comparée sans l'opacité.
-            app.left_pane = LeftPane::Filters;
-            app.active_tab().unwrap().focus_content_filter();
-            for _ in 0..2 {
-                rects = rectangles_dessines(&mut app, &ctx);
-            }
-            let couleur_de = |c: egui::Color32, attendu: egui::Color32| {
-                let [r, g, b, a] = c.to_srgba_unmultiplied();
-                a > 0 && [(r, attendu.r()), (g, attendu.g()), (b, attendu.b())].iter().all(|(x, y)| x.abs_diff(*y) <= 2)
-            };
-            let champ = rects.iter().any(|(_, r)| couleur_de(r.fill, f.champ_panneaux) && r.rect.width() > 100.0 && r.rect.max.x < 290.0 && r.rect.min.y > 50.0);
-            assert!(champ, "{theme} : champ de saisie du volet Filtres");
-            app.left_pane = LeftPane::Tree;
-            // Vue hexadécimale : ses champs (« Aller à l'offset », recherche) ont
-            // la couleur des champs de la zone centrale, visible sur son fond.
-            app.active_tab().unwrap().view = crate::tab::View::Hex;
-            for _ in 0..2 {
-                rects = rectangles_dessines(&mut app, &ctx);
-            }
-            let champ = rects.iter().any(|(_, r)| r.fill == f.champ_centre && r.rect.min.x > 290.0 && r.rect.max.x < 1100.0);
-            assert!(champ, "{theme} : champs de saisie de la vue hexadécimale");
-            app.active_tab().unwrap().view = crate::tab::View::List;
-        }
-        // Aucune preuve ouverte : l'écran d'accueil est au fond de la zone centrale.
-        app.close_image();
-        for dark in [false, true] {
-            app.dark = dark;
-            theme::apply(&ctx, dark);
-            let f = theme::fonds(dark);
-            let rects = rectangles_dessines(&mut app, &ctx);
-            // Au bord, à l'écart des boutons de l'accueil ; le journal est toujours affiché en bas.
-            assert_eq!(fond_en(&rects, egui::pos2(1380.0, 450.0)), Some(f.centre), "accueil");
-            assert_eq!(fond_en(&rects, egui::pos2(700.0, 900.0)), Some(f.panneaux), "journal de l'accueil");
-            assert_eq!(fond_en(&rects, egui::pos2(1000.0, 8.0)), Some(f.barres), "barre des menus de l'accueil");
-        }
-    }
-
-    /// Mots qui ne s'écrivent qu'en français, pour repérer un texte resté en
-    /// français dans l'interface en anglais.
-    fn francais(texte: &str) -> bool {
-        const MOTS: [&str; 56] = [
-            "le", "la", "les", "des", "du", "de", "une", "est", "sont", "pas", "sur", "avec", "dans", "pour", "aux", "ou", "et", "qui", "que", "cette", "ces", "au", "à", "été",
-            "fichier", "fichiers", "dossier", "dossiers", "preuve", "aucun", "aucune", "élément", "éléments", "ouvrir", "fermer", "taille", "nom", "chemin", "créé", "modifié",
-            "effacé", "vérifier", "inconnu", "inconnue", "octets", "oui", "non", "seule", "seulement", "par", "sans", "tous", "toutes", "lu", "vide", "traitement",
-        ];
-        texte.split(|c: char| !c.is_alphanumeric() && c != 'é').any(|m| MOTS.contains(&m.to_lowercase().as_str()))
-    }
-
-    /// L'interface en anglais, preuve ouverte : menus, arborescence, liste,
-    /// propriétés, manuel, fenêtre « À propos », journal. Aucun texte dessiné
-    /// ne reste en français, hormis les données (noms de fichiers de la preuve,
-    /// noms que OExplore donne à ce qu'il ajoute, comme « $Non alloué »). Dans
-    /// un processus à part : la langue y vaut pour tout le programme, fils des
-    /// traitements compris, sans changer celle des autres essais (le français).
-    #[test]
-    fn interface_en_anglais() {
-        const VAR: &str = "OEXPLORE_ESSAI_INTERFACE_ANGLAIS";
-        if std::env::var_os(VAR).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "app::tests::interface_en_anglais", "--nocapture", "--test-threads=1"])
-                .env(VAR, "1")
-                .output()
-                .unwrap();
-            let sortie = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            assert!(out.status.success() && sortie.contains("1 passed"), "{sortie}");
-            return;
-        }
-        oexplore_engine::langue::regler(true);
-        let (mut app, ctx) = opened("anglais");
-        let mut vus: Vec<String> = Vec::new();
-        let voir = |textes: Vec<(String, egui::Rect)>, vus: &mut Vec<String>| {
-            vus.extend(textes.into_iter().map(|t| t.0));
-        };
-        for _ in 0..3 {
-            voir(image_app(&mut app, &ctx, Vec::new()), &mut vus);
-        }
-        // Chaque menu, ouvert tour à tour.
-        let barre = image_app(&mut app, &ctx, Vec::new());
-        for menu in ["File", "Processing", "Analysis", "Tags", "View", "Settings", "Help"] {
-            if barre.iter().any(|(t, _)| t == menu) {
-                image_app(&mut app, &ctx, viser(&barre, menu, true));
-                let ouvert = image_app(&mut app, &ctx, Vec::new());
-                assert!(ouvert.len() > barre.len(), "menu {menu} ouvert");
-                voir(ouvert, &mut vus);
-                image_app(&mut app, &ctx, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
-            }
-        }
-        // Tous les traitements automatiques (analyse du système, navigation web,
-        // signatures, carving, objets enfants, index, entropie) : leurs lignes du
-        // journal et leurs fenêtres de résultats.
-        app.start_auto(Scope::Image);
-        run_until(&mut app, &ctx, "traitements automatiques", |a| a.auto.is_none());
-        vus.extend(app.log.iter().map(|l| l.1.clone()));
-        app.show_manual = true;
-        app.show_about = true;
-        app.show_log = true;
-        app.settings_window.open = true;
-        // Avertissement du premier lancement, par-dessus le reste.
-        app.settings.avertissement = 0;
-        for _ in 0..3 {
-            voir(image_app(&mut app, &ctx, Vec::new()), &mut vus);
-        }
-        assert!(vus.iter().any(|t| t == "Disclaimer"), "avertissement absent : {vus:?}");
-        // Données de la preuve et noms donnés par OExplore : en français tels quels.
-        const DONNEES: [&str; 12] = ["lisez", "dedans", "bonjour", "Favoris", "Bureau", "rapport", "interne", "objet imbrique", "$Non alloué", "$Orphelins", "Français", "DOSSIER"];
-        vus.sort();
-        vus.dedup();
-        let restes: Vec<&String> = vus.iter().filter(|t| francais(t) && !DONNEES.iter().any(|d| t.contains(d))).collect();
-        assert!(restes.is_empty(), "textes en français dans l'interface en anglais : {restes:#?}");
-        assert!(vus.iter().any(|t| t == "OExplore manual") && vus.iter().any(|t| t == "Help"), "{vus:?}");
-    }
-    /// Revue de la passe 62, point 1 : un traitement arrêté par la fermeture
-    /// de la preuve rend encore ce qu'il avait calculé (il finit son fichier,
-    /// puis envoie son dernier lot). Ces résultats ne doivent jamais se poser
-    /// sur les éléments de même clé de la preuve ouverte ensuite. Avant la
-    /// correction, la course ci-dessous en déposait dès le premier essai.
-    #[test]
-    fn resultats_d_une_preuve_fermee_ecartes() {
-        let mk = |tag: &str, n: usize| {
-            let dir = std::env::temp_dir().join(format!("oexplore-preuve-fermee-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            for i in 0..n {
-                std::fs::write(dir.join(format!("f{i:05}.txt")), format!("{tag} {i}")).unwrap();
-            }
-            dir
-        };
-        let (a, b) = (mk("a", 3000), mk("b", 3000));
-        let (mut app, ctx) = app();
-        let ouvrir = |app: &mut App, p: &PathBuf| {
-            app.open_now(p.clone(), true);
-            run_until(app, &ctx, "ouverture", |x| x.sh.ev.is_some());
-        };
-        // Course réelle : empreintes de A lancées, A fermée, B ouverte aussitôt.
-        for essai in 0..3u64 {
-            ouvrir(&mut app, &a);
-            let items = jobs::all_files(app.sh.ev.as_ref().unwrap());
-            let _ = app.start_hashes(items, "essai");
-            std::thread::sleep(std::time::Duration::from_millis(2 + essai));
-            app.close_image();
-            ouvrir(&mut app, &b);
-            for _ in 0..200 {
-                app.receive(&ctx);
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            assert!(app.sh.hashes.is_empty(), "essai {essai} : {} empreinte(s) de A posées sur B", app.sh.hashes.len());
-            run_until(&mut app, &ctx, "fin des traitements", |x| x.jobs.is_empty());
-            app.close_image();
-        }
-        // Sans course : un résultat envoyé par un traitement de A après sa fermeture.
-        ouvrir(&mut app, &a);
-        let ev_a = app.sh.ev.clone().unwrap();
-        let key = (0u16, ev_a.volumes[0].catalog.find_path("/f00000.txt").unwrap());
-        let h = oexplore_engine::hash::hash_node(&ev_a.volumes[0], key.1, &std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap().unwrap();
-        let bus_de_a = app.sh.bus.clone();
-        app.close_image();
-        ouvrir(&mut app, &b);
-        assert_eq!(app.sh.ev.as_ref().unwrap().volumes[0].catalog.find_path("/f00000.txt"), Some(key.1), "même clé dans B");
-        let lignes = app.log.len();
-        bus_de_a.send(Msg::FileHashes(vec![(key, h.clone())]));
-        bus_de_a.send(Msg::ImageHash(h.clone()));
-        app.receive(&ctx);
-        assert!(app.sh.hashes.is_empty() && app.image_hash.is_none(), "résultats de A écartés");
-        let dites: Vec<&String> = app.log[lignes..].iter().map(|l| &l.1).filter(|l| l.contains("arrivés après sa fermeture")).collect();
-        assert_eq!(dites.len(), 1, "une ligne au journal, pas une par message : {:?}", &app.log[lignes..]);
-        // Ce que calcule un traitement de la preuve ouverte est gardé.
-        app.sh.bus.clone().send(Msg::FileHashes(vec![(key, h)]));
-        app.receive(&ctx);
-        assert_eq!(app.sh.hashes.len(), 1);
-        app.close_image();
-        let _ = std::fs::remove_dir_all(&a);
-        let _ = std::fs::remove_dir_all(&b);
-    }
-}
+mod tests;

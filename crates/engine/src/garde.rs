@@ -25,6 +25,9 @@
 //!
 //! La destination est suivie jusqu'à ce qu'elle désigne vraiment : un lien
 //! symbolique vers un fichier de la preuve est refusé comme le fichier lui-même.
+//! Un lien physique aussi : c'est le même fichier sous un autre nom, reconnu à
+//! son volume et à son numéro. En mode logique, un fichier du même volume qui
+//! porte plusieurs noms est refusé : l'un d'eux peut être dans le dossier examiné.
 
 use std::path::{Path, PathBuf};
 
@@ -116,12 +119,15 @@ pub fn check(guarded: &Guarded, dest: &Path) -> Verdict {
             let Ok(root) = std::fs::canonicalize(&guarded.path) else {
                 return Verdict::Unchecked(tr!("dossier examiné inaccessible", "examined folder inaccessible").into());
             };
+            let shared = file.as_ref().is_some_and(|f| identity(f).is_some_and(|i| i.names > 1));
             if dir.starts_with(&root) || file.as_ref().is_some_and(|f| f.starts_with(&root)) {
                 Verdict::Refused(trf!(
                     "{} est dans le dossier examiné ({}). Y écrire modifierait la preuve : choisissez une destination sur un autre support.", "{} is in the examined folder ({}). Writing there would modify the evidence: choose a destination on another medium.",
                     dest.display(),
                     root.display()
                 ))
+            } else if shared && same_volume(&dir, &root) {
+                Verdict::Refused(other_names(dest))
             } else if same_volume(&dir, &root) {
                 Verdict::SameVolume
             } else {
@@ -150,6 +156,7 @@ pub fn check(guarded: &Guarded, dest: &Path) -> Verdict {
         // Image : jamais ouverte en écriture. Ses fichiers et un dossier de preuve
         // (AFF4 en dossier) sont à protéger.
         _ => {
+            let same = file.as_ref().and_then(|f| identity(f));
             let target = file.unwrap_or_else(|| match dest.file_name() {
                 Some(name) if !dest.is_dir() => dir.join(name),
                 _ => dir.clone(),
@@ -159,6 +166,19 @@ pub fn check(guarded: &Guarded, dest: &Path) -> Verdict {
                 if target == evidence || (evidence.is_dir() && (dir.starts_with(&evidence) || target.starts_with(&evidence))) {
                     return Verdict::Refused(trf!(
                         "{} est un fichier de la preuve ({}), ou se trouve dedans : choisissez une autre destination.", "{} is a file of the evidence ({}), or is inside it: choose another destination.",
+                        dest.display(),
+                        evidence.display()
+                    ));
+                }
+                let Some(mine) = same.filter(|i| i.names > 1) else { continue };
+                if evidence.is_dir() {
+                    // Dossier de preuve : l'un des noms du fichier peut y être.
+                    if same_volume(&dir, &evidence) {
+                        return Verdict::Refused(other_names(dest));
+                    }
+                } else if identity(&evidence).is_some_and(|i| (i.volume, i.file) == (mine.volume, mine.file)) {
+                    return Verdict::Refused(trf!(
+                        "{} est un lien physique vers un fichier de la preuve ({}) : c'est le même fichier sous un autre nom. Choisissez une autre destination.", "{} is a hard link to a file of the evidence ({}): it is the same file under another name. Choose another destination.",
                         dest.display(),
                         evidence.display()
                     ));
@@ -176,6 +196,61 @@ fn refused_unchecked(guarded: &Guarded, dest: &Path, why: &str) -> Verdict {
         dest.display(),
         guarded.path.display()
     ))
+}
+
+fn other_names(dest: &Path) -> String {
+    trf!(
+        "{} a plusieurs noms sur ce volume (liens physiques), et l'un d'eux peut être dans la preuve : choisissez une autre destination.", "{} has several names on this volume (hard links), and one of them may be in the evidence: choose another destination.",
+        dest.display()
+    )
+}
+
+/// Ce qui désigne un fichier, quel que soit son nom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Identity {
+    volume: u64,
+    file: u64,
+    /// Nombre de noms (liens physiques).
+    names: u64,
+}
+
+/// Identité d'un fichier existant ; `None` si le système ne la donne pas.
+fn identity(path: &Path) -> Option<Identity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(Identity { volume: m.dev(), file: m.ino(), names: m.nlink() })
+    }
+    #[cfg(windows)]
+    {
+        windows_identity(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_identity(path: &Path) -> Option<Identity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    // `info` : `BY_HANDLE_FILE_INFORMATION`, en mots de 32 bits : attributs, trois
+    // dates (deux mots chacune), numéro de série du volume, taille (fort, faible),
+    // nombre de liens, numéro du fichier (fort, faible).
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut u32) -> i32;
+    }
+    // Aucun droit demandé (0) : lire l'identité n'ouvre pas le contenu.
+    let f = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+    let mut info = [0u32; 13];
+    // SAFETY : poignée ouverte pendant tout l'appel, tampon de la taille de la structure (52 octets).
+    let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle(), info.as_mut_ptr()) };
+    (ok != 0).then(|| Identity { volume: info[7] as u64, names: info[10] as u64, file: (info[11] as u64) << 32 | info[12] as u64 })
 }
 
 /// Vrai si deux dossiers existants sont sur le même volume.
@@ -259,6 +334,30 @@ mod tests {
         let g = guarded(ImageFormat::Raw, &img);
         assert!(matches!(check(&g, &d.join("exports/lien.dd")), Verdict::Refused(_)));
         assert_eq!(check(&g, &d.join("exports/autre.csv")), Verdict::Clear);
+    }
+
+    /// Point 10 de la revue du 27 décembre : un lien physique vers un fichier de
+    /// la preuve, dans un autre dossier et sous un autre nom.
+    #[test]
+    fn lien_physique_vers_la_preuve() {
+        let d = dir("lien-physique");
+        std::fs::create_dir_all(d.join("exports")).unwrap();
+        std::fs::write(d.join("disque.001"), b"un").unwrap();
+        std::fs::write(d.join("disque.002"), b"deux").unwrap();
+        std::fs::write(d.join("exports/libre.csv"), b"x").unwrap();
+        std::fs::hard_link(d.join("disque.002"), d.join("exports/liste.csv")).unwrap();
+        std::fs::hard_link(d.join("exports/libre.csv"), d.join("exports/libre2.csv")).unwrap();
+        let g = guarded(ImageFormat::Raw, &d.join("disque.001"));
+        assert!(matches!(check(&g, &d.join("exports/liste.csv")), Verdict::Refused(r) if r.contains("lien physique")));
+        assert_eq!(check(&g, &d.join("exports/libre.csv")), Verdict::Clear, "plusieurs noms, mais aucun dans la preuve");
+        // Mode logique : rien ne dit où est l'autre nom.
+        std::fs::create_dir_all(d.join("preuve")).unwrap();
+        std::fs::write(d.join("preuve/photo.jpg"), b"photo").unwrap();
+        std::fs::hard_link(d.join("preuve/photo.jpg"), d.join("exports/photo.csv")).unwrap();
+        std::fs::write(d.join("exports/seul.csv"), b"x").unwrap();
+        let g = guarded(ImageFormat::Logical, &d.join("preuve"));
+        assert!(matches!(check(&g, &d.join("exports/photo.csv")), Verdict::Refused(r) if r.contains("plusieurs noms")));
+        assert_eq!(check(&g, &d.join("exports/seul.csv")), Verdict::SameVolume);
     }
 
     /// Point 6 de la revue : tous les fichiers d'une preuve en plusieurs

@@ -203,6 +203,8 @@ pub fn chs_from_mbr(mbr: &[u8], total_sectors: u64) -> Option<Chs> {
 /// moins : type de support, blocs, secteurs, géométrie, compression.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EwfVolume {
+    /// Seconde génération (Ex01) : les mêmes informations, tirées d'autres sections.
+    pub second: bool,
     pub media_type: u8,
     pub chunk_count: u32,
     pub sectors_per_chunk: u32,
@@ -224,6 +226,7 @@ impl EwfVolume {
         let mut guid = [0u8; 16];
         guid.copy_from_slice(&d[64..80]);
         Some(EwfVolume {
+            second: false,
             media_type: d[0],
             chunk_count: le32(d, 4),
             sectors_per_chunk: le32(d, 8),
@@ -240,7 +243,7 @@ impl EwfVolume {
     /// Ce que la section dit du disque.
     pub fn disk(&self) -> Disk {
         let mut disk = Disk::default();
-        let source = tr!("section « volume » de l'E01", "“volume” section of the E01");
+        let source = if self.second { tr!("informations du support de l'Ex01", "device information of the Ex01") } else { tr!("section « volume » de l'E01", "“volume” section of the E01") };
         disk.set_sector(self.bytes_per_sector as u64, source);
         disk.set_chs(self.chs, tr!("relevée par l'outil d'acquisition (section « volume » de l'E01)", "recorded by the acquisition tool (“volume” section of the E01)"));
         let media = match self.media_type {

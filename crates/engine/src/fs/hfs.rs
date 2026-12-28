@@ -4,7 +4,9 @@
 //! sont lus en entier :
 //!  - le fichier des extents débordants, pour les fichiers fragmentés en plus de 8 morceaux ;
 //!  - le catalogue : dossiers, fichiers et leurs fourches ;
-//!  - les attributs étendus, pour les fichiers compressés (decmpfs).
+//!  - les attributs étendus : ceux des fichiers compressés (decmpfs), et tous les
+//!    autres (provenance d'un téléchargement, quarantaine, étiquettes…), listés
+//!    à côté de leur fichier.
 //!
 //! Journal : un volume journalisé écrit chaque modification de ses
 //! métadonnées (catalogue, extents, attributs, carte d'allocation, en-tête du
@@ -28,6 +30,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 
@@ -35,7 +38,10 @@ use crate::catalog::*;
 use crate::source::{read_full, read_vec, ImageSource, Source};
 
 /// (CNID, type de fourche) → (premier bloc logique, extents) des enregistrements débordants.
-type Overflow = HashMap<(u32, u8), Vec<(u32, Vec<(u32, u32)>)>>;
+type Overflow = HashMap<(u32, u8), Vec<Suite>>;
+
+/// Suite des extents d'une fourche ou d'un attribut : (premier bloc logique, extents).
+type Suite = (u32, Vec<(u32, u32)>);
 
 /// Secondes entre le 1er janvier 1904 (origine HFS) et le 1er janvier 1970.
 const HFS_EPOCH: i64 = 2_082_844_800;
@@ -740,11 +746,13 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
     }
     let allocated = |block: u64| bit_set(&bitmap, block);
 
-    // ---- attributs étendus : seuls ceux de la compression servent
-    let mut decmpfs: HashMap<u32, Attr> = HashMap::new();
+    // ---- attributs étendus, par CNID
+    let mut attrs: HashMap<u32, Vec<(String, Attr)>> = HashMap::new();
     let attr_fork = fork_at(&vh, 352);
     if attr_fork.size > 0 {
         if let Some(tree) = Tree::open(&overlay, hfs.runs(8, 0, &attr_fork, true)) {
+            // Suite des extents d'un grand attribut, par fichier et par nom.
+            let mut more: HashMap<(u32, String), Vec<Suite>> = HashMap::new();
             tree.leaves(
                 &mut |used, recs| {
                     if !used {
@@ -753,20 +761,28 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
                     for r in recs {
                         let key_len = be16(r, 0) as usize;
                         let name = utf16be(slice(r, 14, be16(r, 12) as usize * 2));
-                        if name != "com.apple.decmpfs" {
-                            continue;
-                        }
                         let d = slice(r, 2 + key_len, r.len().saturating_sub(2 + key_len));
                         let a = match be32(d, 0) {
                             0x10 => Attr::Inline(slice(d, 16, be32(d, 12) as usize).to_vec()),
                             0x20 => Attr::Fork(fork_at(d, 8)),
+                            0x30 => {
+                                let list = (0..8).map(|i| (be32(d, 8 + i * 8), be32(d, 12 + i * 8))).filter(|e| e.1 > 0).collect();
+                                more.entry((be32(r, 4), name)).or_default().push((be32(r, 8), list));
+                                continue;
+                            }
                             _ => continue,
                         };
-                        decmpfs.insert(be32(r, 4), a);
+                        attrs.entry(be32(r, 4)).or_default().push((name, a));
                     }
                 },
                 &|_, _| {},
             );
+            for ((cnid, name), mut list) in more {
+                list.sort_by_key(|x| x.0);
+                if let Some((_, Attr::Fork(f))) = attrs.get_mut(&cnid).and_then(|l| l.iter_mut().find(|(n, _)| *n == name)) {
+                    f.extents.extend(list.into_iter().flat_map(|x| x.1));
+                }
+            }
         }
     }
 
@@ -851,6 +867,7 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
     // Parent (CNID) de chaque nœud, et s'il vient d'un enregistrement effacé.
     let mut parents: Vec<(u32, bool)> = vec![(0, false)];
     let (mut compressed, mut dir_links, mut hard_links, mut overwritten) = (0usize, 0usize, 0usize, 0usize);
+    let mut listed = 0usize;
 
     let mut add = |e: &Entry, deleted: bool, cat: &mut Catalog, files: &mut Vec<Compressed>, parents: &mut Vec<(u32, bool)>| -> u32 {
         let mut node = Node::dir(ROOT, printable_name(&e.name), if deleted { Status::Deleted } else { Status::Allocated });
@@ -873,7 +890,11 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
         if e.parent == 2 && (e.name == PRIVATE_FILES || e.name == PRIVATE_DIRS || e.name == ".journal" || e.name == ".journal_info_block") {
             node.flags |= F_SYSTEM | F_HIDDEN;
         }
-        let mut rsrc_node = None;
+        // Fourche de ressources et attributs étendus : des flux à part, comme ceux de NTFS.
+        let mut streams: Vec<Node> = Vec::new();
+        // Fichier compressé dont l'en-tête est lu : cet attribut-là ne se répète pas.
+        let mut decoded = false;
+        let mut owner = e.cnid;
         if !e.is_dir {
             // Lien dur : le contenu est celui du fichier « iNode<n> » du dossier privé.
             let target = if e.kind == HARDLINK_TYPE && !deleted { inodes.get(&e.special).map(|&i| &live[i]) } else { None };
@@ -892,7 +913,8 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
                     node.flags |= F_SYMLINK;
                 }
                 node.fs_ref = src_entry.cnid as u64;
-                let attr = decmpfs.get(&src_entry.cnid).filter(|_| src_entry.owner_flags & UF_COMPRESSED != 0);
+                owner = src_entry.cnid;
+                let attr = attrs.get(&owner).and_then(|l| l.iter().find(|(n, _)| n == "com.apple.decmpfs")).map(|(_, a)| a).filter(|_| src_entry.owner_flags & UF_COMPRESSED != 0);
                 let header = match attr {
                     Some(Attr::Inline(b)) => Some(b.clone()),
                     Some(Attr::Fork(f)) => {
@@ -905,6 +927,7 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
                 match header.as_ref().and_then(|h| cmpfs::Header::parse(h).ok().map(|p| (h, p))) {
                     Some((h, parsed)) => {
                         compressed += 1;
+                        decoded = true;
                         node.size = parsed.uncompressed_size;
                         let fork = (src_entry.rsrc.size > 0).then(|| (hfs.runs(src_entry.cnid, 0xFF, &src_entry.rsrc, true), src_entry.rsrc.size));
                         node.data = DataLoc::External(files.len().to_string().into());
@@ -926,22 +949,34 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
                         if !runs.is_empty() {
                             node.data = DataLoc::Runs(runs.into());
                         }
-                        // Fourche de ressources : un flux à part, comme un flux NTFS.
                         if src_entry.rsrc.size > 0 {
-                            let mut r = node.clone();
-                            r.name = format!("{}:rsrc", node.name);
-                            r.flags |= F_ADS;
+                            let mut r = super::attribut(&node, "rsrc");
                             r.size = src_entry.rsrc.size;
                             r.data = DataLoc::Runs(hfs.runs(src_entry.cnid, 0xFF, &src_entry.rsrc, !deleted).into());
-                            rsrc_node = Some(r);
+                            streams.push(r);
                         }
                     }
                 }
             }
         }
+        for (name, a) in attrs.get(&owner).into_iter().flatten().filter(|(n, _)| !(decoded && n == "com.apple.decmpfs")) {
+            let mut n = super::attribut(&node, name);
+            match a {
+                Attr::Inline(b) => {
+                    n.size = b.len() as u64;
+                    n.data = DataLoc::Inline(b.as_slice().into());
+                }
+                Attr::Fork(f) => {
+                    n.size = f.size;
+                    n.data = DataLoc::Runs(hfs.runs(owner, 0, f, false).into());
+                }
+            }
+            streams.push(n);
+            listed += 1;
+        }
         let id = cat.add(node);
         parents.push((e.parent, deleted));
-        if let Some(r) = rsrc_node {
+        for r in streams {
             cat.add(r);
             parents.push((e.parent, deleted));
         }
@@ -982,6 +1017,9 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
     }
 
     // ---- notes
+    if listed > 0 {
+        notes.push(super::note_attributs(listed));
+    }
     if let Some(j) = &journal {
         let order = if j.little { tr!("petit-boutiste, écrit par un Mac Intel ou Apple Silicon", "little-endian, written by an Intel or Apple Silicon Mac") } else { tr!("gros-boutiste, écrit par un Mac PowerPC", "big-endian, written by a PowerPC Mac") };
         notes.push(trf!("Journal HFS+ de {} à l'octet {} de la partition ({order}).", "HFS+ journal of {} at byte {} of the partition ({order}).", fmt_size(j.size), j.offset));
@@ -1055,7 +1093,7 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
     }
     let free_runs = if have_bitmap { bitmap_free_runs(&bitmap, hfs.total_blocks, bs, base) } else { Vec::new() };
     cat.finish();
-    let external: Option<Box<dyn ExternalData>> = (!files.is_empty()).then(|| Box::new(HfsData { src: src.clone(), files, cache: super::Decompressed::new() }) as Box<dyn ExternalData>);
+    let external: Option<Arc<dyn ExternalData>> = (!files.is_empty()).then(|| Arc::new(HfsData { src: src.clone(), files, cache: super::Decompressed::new() }) as Arc<dyn ExternalData>);
     Ok(FsScan { catalog: cat, label: printable_name(&label), cluster_size: bs as u32, free_runs, notes, external, encryption: None })
 }
 

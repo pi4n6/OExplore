@@ -1,4 +1,4 @@
-//! Archives 7-Zip, lues par `sevenz-rust2` (LZMA, LZMA2, PPMd, BCJ, Deflate),
+//! Archives 7-Zip, lues par `sevenz-rust2` (LZMA, LZMA2, PPMd, BCJ, Deflate, bzip2),
 //! chiffrées ou non (AES-256).
 //!
 //! Chiffrement : la liste des fichiers peut l'être (elle ne se lit alors
@@ -26,7 +26,91 @@ use std::sync::{Arc, Mutex};
 use sevenz_rust2::{Archive, BlockDecoder, EncoderMethod, Password};
 
 use super::{split_path, Child, ChildData, ChildSource, Listing, NodeRead, Passwords, HEAD, MAX_CHILDREN};
-use crate::catalog::{filetime_to_unix, Volume, F_ARCHIVE_ENCRYPTED};
+use crate::catalog::{filetime_to_unix, le32, le64, Volume, F_ARCHIVE_ENCRYPTED};
+
+/// Vrai si l'archive est chiffrée (AES-256), liste des fichiers comprise ou
+/// contenu seulement : la méthode est écrite dans son en-tête final. `lire` rend
+/// les octets demandés (au plus ce que permet l'appelant), `len` est la taille
+/// de l'archive. Aucune entrée n'est décodée : l'en-tête final, compressé
+/// d'ordinaire, l'est seul, dans la limite d'un mébioctet.
+pub(crate) fn chiffree(lire: &dyn Fn(u64, usize) -> Option<Vec<u8>>, len: u64) -> bool {
+    /// Assez pour les blocs de l'archive, décrits avant la liste des fichiers.
+    const MAX: usize = 1 << 20;
+    /// Méthode AES-256 + SHA-256 : sa taille avec ses propriétés, puis son identifiant.
+    const AES: [u8; 5] = [0x24, 0x06, 0xF1, 0x07, 0x01];
+    let marque = |b: &[u8]| b.windows(AES.len()).any(|w| w == AES);
+    let Some(h) = lire(0, 32).filter(|h| h.len() == 32) else { return false };
+    let (off, size) = (le64(&h, 12), le64(&h, 20));
+    let Some(at) = off.checked_add(32).filter(|a| a.checked_add(size).is_some_and(|z| z <= len)) else { return false };
+    let Some(fin) = lire(at, size.min(MAX as u64) as usize) else { return false };
+    if marque(&fin) {
+        return true;
+    }
+    // En-tête final compressé : sa place, puis sa méthode (LZMA, ou LZMA2), d'après
+    // la description de blocs qui le précède.
+    let Some((debut, taille, methode)) = en_tete_compresse(&fin) else { return false };
+    let Some(serre) = debut.checked_add(32).and_then(|a| lire(a, taille.min(MAX as u64) as usize)) else { return false };
+    let decoder = || -> Vec<u8> {
+        let mut out = Vec::new();
+        // Une fin prématurée (en-tête plus long que ce qui est lu) garde ce qui est décodé.
+        let _ = match methode {
+            Methode::Lzma { props, dict } => match lzma_rust2::LzmaReader::new_with_props(&serre[..], u64::MAX, props, dict.min(MAX as u32), None) {
+                Ok(d) => d.take(MAX as u64).read_to_end(&mut out),
+                Err(_) => Ok(0),
+            },
+            Methode::Lzma2 => lzma_rust2::Lzma2Reader::new(&serre[..], MAX as u32, None).take(MAX as u64).read_to_end(&mut out),
+        };
+        out
+    };
+    catch_unwind(AssertUnwindSafe(decoder)).is_ok_and(|b| marque(&b))
+}
+
+enum Methode {
+    Lzma { props: u8, dict: u32 },
+    Lzma2,
+}
+
+/// Lit la description d'un en-tête final compressé (« EncodedHeader ») : place et
+/// taille de ses données, après les 32 premiers octets, et méthode. `None` :
+/// autre chose, ou une forme que les outils connus n'écrivent pas.
+fn en_tete_compresse(b: &[u8]) -> Option<(u64, u64, Methode)> {
+    /// Nombre au format 7z : les bits forts du premier octet disent combien d'octets suivent.
+    fn nombre(b: &[u8], p: &mut usize) -> Option<u64> {
+        let premier = *b.get(*p)?;
+        *p += 1;
+        let suite = premier.leading_ones() as usize;
+        let mut v = 0u64;
+        for i in 0..suite {
+            v |= (*b.get(*p)? as u64) << (8 * i);
+            *p += 1;
+        }
+        if suite < 7 {
+            v |= ((premier & (0x7F >> suite)) as u64) << (8 * suite);
+        }
+        Some(v)
+    }
+    let mut p = 0usize;
+    let suivi = |p: &mut usize, attendu: &[u8]| -> Option<()> {
+        (b.get(*p..*p + attendu.len())? == attendu).then(|| *p += attendu.len())
+    };
+    suivi(&mut p, &[0x17, 0x06])?;
+    let debut = nombre(b, &mut p)?;
+    suivi(&mut p, &[0x01, 0x09])?;
+    let taille = nombre(b, &mut p)?;
+    // Somme de contrôle des données compressées, facultative.
+    if suivi(&mut p, &[0x0A, 0x01]).is_some() {
+        p += 4;
+    }
+    suivi(&mut p, &[0x00, 0x07, 0x0B, 0x01, 0x00, 0x01])?;
+    let methode = if suivi(&mut p, &[0x23, 0x03, 0x01, 0x01, 0x05]).is_some() {
+        let props = b.get(p..p + 5)?;
+        Methode::Lzma { props: props[0], dict: le32(props, 1) }
+    } else {
+        suivi(&mut p, &[0x21, 0x21, 0x01])?;
+        Methode::Lzma2
+    };
+    Some((debut, taille, methode))
+}
 
 /// Mémoire des débuts d'entrées captés, pour une archive.
 const HEADS_BUDGET: usize = 128 << 20;
@@ -353,6 +437,44 @@ fn wants_password(e: &sevenz_rust2::Error) -> bool {
     matches!(e, sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_))
 }
 
+/// Méthodes de l'archive que rien ne décode ici : le contenu des entrées
+/// concernées ne se lira pas, autant le dire dès l'inventaire.
+fn inconnues(archive: &Archive) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in archive.blocks.iter().flat_map(|b| &b.coders).map(|c| c.encoder_method_id()) {
+        let nom = match id {
+            EncoderMethod::ID_DEFLATE64 => "Deflate64".to_string(),
+            EncoderMethod::ID_ZSTD => "Zstandard".to_string(),
+            EncoderMethod::ID_BROTLI => "Brotli".to_string(),
+            EncoderMethod::ID_LZ4 => "LZ4".to_string(),
+            EncoderMethod::ID_LZS => "LZ5".to_string(),
+            EncoderMethod::ID_LIZARD => "Lizard".to_string(),
+            EncoderMethod::ID_COPY
+            | EncoderMethod::ID_LZMA
+            | EncoderMethod::ID_LZMA2
+            | EncoderMethod::ID_PPMD
+            | EncoderMethod::ID_BZIP2
+            | EncoderMethod::ID_DEFLATE
+            | EncoderMethod::ID_AES256_SHA256
+            | EncoderMethod::ID_DELTA
+            | EncoderMethod::ID_BCJ_X86
+            | EncoderMethod::ID_BCJ2
+            | EncoderMethod::ID_BCJ_PPC
+            | EncoderMethod::ID_BCJ_IA64
+            | EncoderMethod::ID_BCJ_ARM
+            | EncoderMethod::ID_BCJ_ARM64
+            | EncoderMethod::ID_BCJ_ARM_THUMB
+            | EncoderMethod::ID_BCJ_SPARC
+            | EncoderMethod::ID_BCJ_RISCV => continue,
+            autre => autre.iter().map(|b| format!("{b:02X}")).collect(),
+        };
+        if !out.contains(&nom) {
+            out.push(nom);
+        }
+    }
+    out
+}
+
 pub fn listing(vol: &Arc<Volume>, id: u32, passwords: &Passwords) -> Result<Listing, String> {
     let read = |password: &Password| Archive::read(&mut NodeRead { vol: vol.clone(), id, pos: 0, end: vol.data_len(id) }, password);
     let mut notes = Vec::new();
@@ -374,6 +496,10 @@ pub fn listing(vol: &Arc<Volume>, id: u32, passwords: &Passwords) -> Result<List
         Err(e) => return Err(trf!("archive illisible : {e}", "unreadable archive: {e}")),
     };
     let encrypted: Vec<bool> = archive.blocks.iter().map(|b| b.coders.iter().any(|c| c.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)).collect();
+    let inconnues = inconnues(&archive);
+    if !inconnues.is_empty() {
+        notes.push(trf!("méthode(s) de compression non prise(s) en charge ({}) : noms, tailles et dates seulement", "unsupported compression method(s) ({}): names, sizes and dates only", inconnues.join(", ")));
+    }
     let mut children = Vec::new();
     let count = archive.files.len();
     // Le mot de passe de la liste des fichiers est, d'ordinaire, aussi celui du contenu.

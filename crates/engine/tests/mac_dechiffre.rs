@@ -107,6 +107,48 @@ fn volume_marque_chiffre_lu_en_clair_dans_tous_les_formats() {
     }
 }
 
+/// P3 de la revue du 27 décembre : dans tous les formats, les empreintes de
+/// l'image et le compte des octets manquants sont les mêmes sur un fil ou sur
+/// plusieurs, y compris quand l'image est abîmée.
+#[test]
+fn empreintes_identiques_quel_que_soit_le_nombre_de_fils() {
+    type Seen = Result<(String, String, String, u64, u64), String>;
+    let hashes = |path: &Path, threads: usize| -> Option<Seen> {
+        let ev = open_evidence(path, &|_, _, _| {}).ok()?;
+        oexplore_engine::limits::set_threads(threads);
+        let h = hash::hash_source(ev.source.as_ref(), &AtomicBool::new(false), &|_, _| {});
+        oexplore_engine::limits::set_threads(0);
+        Some(h.map(|h| h.unwrap()).map(|h| (h.md5, h.sha1, h.sha256, h.missing, ev.source.read_errors())).map_err(|e| e.to_string()))
+    };
+    let raw = hashes(&fixture("mac_dechiffre.img"), 1).unwrap();
+    assert!(raw.is_ok(), "{raw:?}");
+    let mut holes = 0;
+    for name in ["mac_dechiffre.img", "mac_dechiffre.E01", "mac_dechiffre.aff4", "mac_dechiffre_dyn.vhd", "mac_dechiffre.vhdx", "mac_dechiffre.vmdk", "mac_dechiffre.qcow2", "mac_dechiffre.dmg"] {
+        let path = fixture(name);
+        let alone = hashes(&path, 1).unwrap();
+        if open(&path).source.len() == open(&fixture("mac_dechiffre.img")).source.len() {
+            assert_eq!(alone, raw, "{name}");
+        }
+        for threads in [2, 8] {
+            assert_eq!(hashes(&path, threads).unwrap(), alone, "{name}, {threads} fils");
+        }
+        // La même image, un octet changé en divers endroits.
+        let sound = std::fs::read(&path).unwrap();
+        let hurt = path.with_file_name(format!("abime_{name}"));
+        for k in [1, 5, 9] {
+            let mut data = sound.clone();
+            let at = data.len() * k / 12;
+            data[at] ^= 0x5A;
+            std::fs::write(&hurt, &data).unwrap();
+            let Some(alone) = hashes(&hurt, 1) else { continue };
+            holes += u32::from(alone.as_ref().is_ok_and(|h| h.3 > 0));
+            assert_eq!(hashes(&hurt, 4).unwrap(), alone, "{name}, octet {at} changé");
+        }
+        let _ = std::fs::remove_file(&hurt);
+    }
+    assert!(holes > 0, "aucune altération n'a été signalée");
+}
+
 /// Contre-épreuve : le même disque, la racine de l'arborescence du volume
 /// remplacée par des octets d'apparence chiffrée, comme sur un vrai volume
 /// FileVault. Le volume reste chiffré, son contenu fermé : seul un volume dont

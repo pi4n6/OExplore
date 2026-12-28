@@ -12,6 +12,7 @@ use eframe::egui;
 use oexplore_engine::browser;
 use oexplore_engine::carve::{self, CarveOptions};
 use oexplore_engine::container;
+use oexplore_engine::ecriture::Ecriture;
 use oexplore_engine::entropy::{self, EntropyResult};
 use oexplore_engine::hash::{self, Hashes};
 use oexplore_engine::catalog::{DataLoc, Volume};
@@ -86,7 +87,7 @@ pub enum Msg {
     /// Affaire appliquée à `base`, ou nouvel essai des résultats en attente.
     AffaireRestored { id: u64, base: Arc<Evidence>, restored: Box<crate::affaire::Restored> },
     /// Affaire enregistrée : le fichier, son SHA-256, son contenu en bref, et la preuve dont elle est l'affaire.
-    AffaireSaved { path: PathBuf, sha256: String, summary: String, evidence: PathBuf },
+    AffaireSaved { path: PathBuf, sha256: String, summary: String, evidence: PathBuf, numeros: crate::titre::Numeros },
     Log(String),
     /// Opération à noter au journal de la session, en le montrant (export…).
     Notice(String),
@@ -262,6 +263,11 @@ impl Job {
 /// envoyer ; `send` reçoit les résultats par paquets de `batch`, ou toutes les
 /// 300 ms. S'arrête quand le traitement est arrêté.
 fn in_parallel<T: Sync, R: Send>(job: &Job, items: &[T], max: usize, batch: usize, work: impl Fn(usize, &T) -> Option<R> + Sync, send: impl Fn(Vec<R>) + Sync) {
+    in_parallel_until(&|| job.cancelled(), items, max, batch, work, send);
+}
+
+/// Comme `in_parallel`, jusqu'à ce que `stop` soit vrai.
+fn in_parallel_until<T: Sync, R: Send>(stop: &(dyn Fn() -> bool + Sync), items: &[T], max: usize, batch: usize, work: impl Fn(usize, &T) -> Option<R> + Sync, send: impl Fn(Vec<R>) + Sync) {
     let threads = oexplore_engine::limits::threads().min(max).min(items.len()).max(1);
     let next = AtomicUsize::new(0);
     let run = || {
@@ -269,7 +275,7 @@ fn in_parallel<T: Sync, R: Send>(job: &Job, items: &[T], max: usize, batch: usiz
         let mut out = Vec::new();
         let mut sent = std::time::Instant::now();
         loop {
-            if job.cancelled() {
+            if stop() {
                 break;
             }
             let i = next.fetch_add(1, Ordering::Relaxed);
@@ -291,7 +297,7 @@ fn in_parallel<T: Sync, R: Send>(job: &Job, items: &[T], max: usize, batch: usiz
     } else {
         std::thread::scope(|scope| {
             for _ in 0..threads {
-                scope.spawn(run);
+                scope.spawn(|| oexplore_engine::limits::one_of_many(run));
             }
         });
     }
@@ -378,7 +384,7 @@ fn identify_read(ev: &Evidence, key: Key) -> (Ident, Option<std::io::Error>) {
     // d'une image ISO, pied d'un DMG ou d'un VHD).
     let (ident, error) = sig::identify_in(vol, key.1);
     let node = vol.node(key.1);
-    let ident = if browser::candidate_name(&node.name) {
+    let ident = if browser::candidate_name(&node.name) && !node.is_symlink() {
         let head = if error.is_none() { vol.read_head(key.1, sig::HEAD).unwrap_or_default() } else { Vec::new() };
         browser::refine(ident, &vol.catalog.path(key.1), &head)
     } else {
@@ -689,6 +695,10 @@ pub fn spawn_carve(bus: Bus, job: Job, ev: Arc<Evidence>, volumes: Vec<usize>, o
             match result {
                 Ok(out) => {
                     bus.send(Msg::Log(trf!("Carving, {place} : {}", "Carving, {place}: {}", out.report.summary())));
+                    // Arrêté par une erreur de lecture : le traitement est noté « interrompu », pas « terminé ».
+                    if out.report.stopped.as_ref().is_some_and(|s| s.cause.is_some()) {
+                        job.failed.store(true, Ordering::Relaxed);
+                    }
                     if out.nodes.is_empty() {
                         continue;
                     }
@@ -703,9 +713,12 @@ pub fn spawn_carve(bus: Bus, job: Job, ev: Arc<Evidence>, volumes: Vec<usize>, o
             }
         }
         if let Some(new) = current {
-            let idents: Vec<(Key, Ident)> = fresh.iter().map(|&k| (k, catch_unwind(AssertUnwindSafe(|| identify(&new, k))).unwrap_or_default())).collect();
+            // Même arrêté en route : ce qui est retrouvé est identifié.
+            let idents: std::sync::Mutex<Vec<(Key, Ident)>> = Default::default();
+            let one = |_: usize, &k: &Key| Some((k, catch_unwind(AssertUnwindSafe(|| identify(&new, k))).unwrap_or_default()));
+            in_parallel_until(&|| false, &fresh, usize::MAX, usize::MAX, one, |b| idents.lock().unwrap_or_else(|e| e.into_inner()).extend(b));
             bus.send(Msg::Carved { base: ev, ev: new, open });
-            bus.send(Msg::Idents(idents));
+            bus.send(Msg::Idents(idents.into_inner().unwrap_or_else(|e| e.into_inner())));
         }
     });
 }
@@ -777,25 +790,27 @@ pub fn spawn_expand(bus: Bus, job: Job, ev: Arc<Evidence>, targets: Vec<Key>, op
                 // Les objets ajoutés sont identifiés par leur signature, pour que la
                 // liste montre leur type ; un arrêt laisse les suivants à l'extension.
                 let total = out.fresh.len() as u64;
-                let mut batch = Vec::new();
-                for (i, &(v, id)) in out.fresh.iter().enumerate() {
-                    if job.cancelled() {
-                        break;
-                    }
-                    if i == 0 {
-                        report(tr!("Identification des objets enfants", "Identification of child objects"), 0, total);
-                    }
-                    job.set(i as u64, total);
-                    let key = (v as u16, id);
-                    job.set_item(place_of(&new.volumes[v], id));
-                    // Une lecture qui panique ne coûte que le type de ce fichier.
-                    let ident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| identify(&new, key))).unwrap_or_default();
-                    batch.push((key, ident));
-                    if batch.len() >= 2000 {
-                        bus.send(Msg::Idents(std::mem::take(&mut batch)));
-                    }
+                if total > 0 && !job.cancelled() {
+                    report(tr!("Identification des objets enfants", "Identification of child objects"), 0, total);
                 }
-                bus.send(Msg::Idents(batch));
+                let done = AtomicU64::new(0);
+                in_parallel(
+                    &job,
+                    &out.fresh,
+                    usize::MAX,
+                    2000,
+                    |i, &(v, id)| {
+                        let key = (v as u16, id);
+                        if i % 16 == 0 {
+                            job.set_item(place_of(&new.volumes[v], id));
+                        }
+                        // Une lecture qui panique ne coûte que le type de ce fichier.
+                        let ident = catch_unwind(AssertUnwindSafe(|| identify(&new, key))).unwrap_or_default();
+                        job.set(done.fetch_add(1, Ordering::Relaxed) + 1, total);
+                        Some((key, ident))
+                    },
+                    |batch| bus.send(Msg::Idents(batch)),
+                );
             }
             None => {
                 match open {
@@ -1533,11 +1548,14 @@ pub fn spawn_listing(bus: Bus, job: Job, ev: Arc<Evidence>, items: Vec<Key>, pat
         // Dates à l'heure locale du poste d'origine, sans fuseau appliqué (FAT, ZIP…) :
         // écrites 0 dans un bodyfile (qui ne connaît que l'UTC). Comptées pour le dire.
         let local_unknown = std::cell::Cell::new(0usize);
+        // MD5 calculés sur un contenu incomplet : écrits 0 dans un bodyfile, qui n'a pas de place pour le dire.
+        let mut md5_incomplets = 0usize;
         // Empreintes de la liste : (incomplètes, illisibles), pour le bilan.
         let mut incompletes: Vec<String> = Vec::new();
         let mut illisibles: Vec<String> = Vec::new();
         let result = (|| -> std::io::Result<(usize, String)> {
-            let file = std::fs::File::create(hash::long_path(&path))?;
+            // Écrite à côté, puis mise à sa place : un fichier déjà là n'est ni vidé ni modifié.
+            let file = Ecriture::new(&path)?;
             let mut out = HashingWriter::new(std::io::BufWriter::new(file));
             let mut rows = 0usize;
             match kind {
@@ -1614,7 +1632,15 @@ pub fn spawn_listing(bus: Bus, job: Job, ev: Arc<Evidence>, items: Vec<Key>, pat
                         let vol = &ev.volumes[k.0 as usize];
                         let n = vol.node(k.1);
                         let name = format!("{}{}{}", vol.short_place(), vol.catalog.path(k.1), if n.is_deleted() { " (deleted)" } else { "" }).replace(['|', '\n', '\r'], "_");
-                        let md5 = ctx.hashes.get(k).map_or("0".to_string(), |h| h.md5.clone());
+                        // Un MD5 d'octets manquants n'est pas celui du fichier : il ne se compare à rien.
+                        let md5 = match ctx.hashes.get(k) {
+                            Some(h) if h.complete() => h.md5.clone(),
+                            Some(_) => {
+                                md5_incomplets += 1;
+                                "0".to_string()
+                            }
+                            None => "0".to_string(),
+                        };
                         let mode = if n.is_dir { "d/drwxrwxrwx" } else { "r/rrwxrwxrwx" };
                         writeln!(out, "{md5}|{name}|{}|{mode}|0|0|{}|{}|{}|{}|{}", n.fs_ref, n.size, secs(n, n.stamp(2)), secs(n, n.stamp(1)), secs(n, n.changed()), secs(n, n.stamp(0)))?;
                         rows += 1;
@@ -1622,8 +1648,9 @@ pub fn spawn_listing(bus: Bus, job: Job, ev: Arc<Evidence>, items: Vec<Key>, pat
                 }
             }
             out.flush()?;
-            out.inner.get_ref().sync_all()?;
-            Ok((rows, out.finish()))
+            let (buffered, sha) = out.into_parts();
+            buffered.into_inner().map_err(|e| e.into_error())?.terminer()?;
+            Ok((rows, sha))
         })();
         match result {
             Ok((rows, sha)) => {
@@ -1651,6 +1678,11 @@ pub fn spawn_listing(bus: Bus, job: Job, ev: Arc<Evidence>, items: Vec<Key>, pat
                 )));
                 report_problems(&bus, tr!("Liste des éléments sélectionnés", "List of selected items"), tr!("empreinte(s) INCOMPLÈTE(S) : des octets n'ont pas pu être lus (image tronquée ?)", "INCOMPLETE hash(es): bytes could not be read (truncated image?)"), &incompletes);
                 report_problems(&bus, tr!("Liste des éléments sélectionnés", "List of selected items"), tr!("fichier(s) illisible(s), sans empreinte", "unreadable file(s), without hash"), &illisibles);
+                if md5_incomplets > 0 {
+                    bus.send(Msg::Log(trf!(
+                        "ATTENTION : {md5_incomplets} MD5 incomplet(s), calculé(s) alors que des octets n'ont pas pu être lus, écrit(s) 0 dans le bodyfile : ce format ne permet pas de dire qu'une empreinte est incomplète.", "WARNING: {md5_incomplets} incomplete MD5(s), computed while bytes could not be read, written 0 in the bodyfile: this format does not allow to say that a hash is incomplete."
+                    )));
+                }
                 let n = local_unknown.get();
                 if kind == ListingKind::Bodyfile && n > 0 {
                     bus.send(Msg::Log(trf!(
@@ -1674,9 +1706,6 @@ pub(crate) struct HashingWriter<W: std::io::Write> {
 impl<W: std::io::Write> HashingWriter<W> {
     pub(crate) fn new(inner: W) -> Self {
         HashingWriter { inner, digest: oexplore_engine::hash::Sha256Stream::new() }
-    }
-    pub(crate) fn finish(self) -> String {
-        self.digest.finish()
     }
     /// L'écrivain d'origine et le SHA-256 de tout ce qui y a été écrit.
     pub(crate) fn into_parts(self) -> (W, String) {
@@ -1745,36 +1774,26 @@ pub fn spawn_save_affaire(bus: Bus, job: Job, snapshot: crate::affaire::Snapshot
         }
         drop(snapshot);
         job.set(1, 3);
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
         let written = (|| -> Result<String, String> {
-            // Fichier provisoire neuf : un provisoire laissé par un enregistrement
-            // interrompu, ou un lien posé à son nom, est retiré, jamais suivi ni
-            // écrasé (la garde a vérifié l'affaire, pas ce nom voisin).
-            let _ = std::fs::remove_file(hash::long_path(&tmp));
-            let file = hash::create_new(&tmp).map_err(|e| trf!("{} : {e}", "{}: {e}", tmp.display()))?;
+            let file = Ecriture::new(&path).map_err(|e| e.to_string())?;
             let mut out = HashingWriter::new(std::io::BufWriter::with_capacity(1 << 20, file));
             crate::affaire::write(&affaire, &mut out).map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
             let (buffered, sha) = out.into_parts();
             let file = buffered.into_inner().map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
-            drop(file);
             if job.cancelled() {
                 return Err(tr!("arrêté à la demande", "stopped on request").into());
             }
             job.set(2, 3);
-            std::fs::rename(hash::long_path(&tmp), hash::long_path(&path)).map_err(|e| trf!("renommage de {} : {e}", "renaming of {}: {e}", tmp.display()))?;
+            file.terminer().map_err(|e| e.to_string())?;
             Ok(sha)
         })();
         match written {
             Ok(sha256) => {
                 job.set(3, 3);
-                bus.send(Msg::AffaireSaved { path, sha256, summary: affaire.summary(), evidence });
+                bus.send(Msg::AffaireSaved { path, sha256, summary: affaire.summary(), evidence, numeros: affaire.numeros() });
             }
             Err(e) => {
-                let _ = std::fs::remove_file(hash::long_path(&tmp));
                 let previous = if path.exists() { tr!(" ; l'affaire déjà enregistrée à cet endroit est intacte", "; the case already saved at this location is intact") } else { "" };
                 bus.send(Msg::Log(trf!("ATTENTION : affaire non enregistrée dans {} ({e}){previous}.", "WARNING: case not saved in {} ({e}){previous}.", path.display())));
             }
@@ -2032,12 +2051,18 @@ mod tests {
         let items: Vec<Key> = (1..ev.volumes[0].catalog.nodes.len() as u32).map(|i| (0u16, i)).collect();
         let dated = items.iter().filter(|k| ev.volumes[0].node(k.1).stamp(1).is_some()).count();
         assert!(dated > 0);
+        let (entier, incomplet) = (items[0], items[1]);
         let run = |fuseau: Option<crate::dates::Fuseau>, name: &str| {
             let (tx, rx) = std::sync::mpsc::channel();
             let bus = Bus::new(tx, egui::Context::default());
             let job = Job::new(7, JobKind::Export, "bodyfile");
-            let ctx = ListingContext { horloge: crate::dates::Horloge::new(fuseau.as_ref()), ..Default::default() };
+            let h = |md5: &str, missing: u64| Hashes { md5: md5.into(), sha1: String::new(), sha256: String::new(), missing };
+            let hashes = [(entier, h("aa11", 0)), (incomplet, h("bb22", 512))].into_iter().collect();
+            let ctx = ListingContext { horloge: crate::dates::Horloge::new(fuseau.as_ref()), hashes, ..Default::default() };
             let path = dir.join(name);
+            // La liste remplace un fichier existant sans l'écrire en place : son autre nom garde son contenu.
+            std::fs::write(&path, b"d'avant").unwrap();
+            std::fs::hard_link(&path, dir.join(format!("{name}.autre"))).unwrap();
             spawn_listing(bus, job, ev.clone(), items.clone(), path.clone(), ListingKind::Bodyfile, ctx);
             let mut logs = Vec::new();
             loop {
@@ -2047,6 +2072,7 @@ mod tests {
                     _ => {}
                 }
             }
+            assert_eq!(std::fs::read(dir.join(format!("{name}.autre"))).unwrap(), b"d'avant");
             (std::fs::read_to_string(path).unwrap(), logs)
         };
         // Sans fuseau, comme avec un fuseau appliqué à la preuve : FAT n'enregistre pas de fuseau,
@@ -2055,6 +2081,10 @@ mod tests {
             let (text, logs) = run(fuseau, nom);
             assert!(text.lines().all(|l| l.split('|').nth(8) == Some("0")), "{nom} : {text}");
             assert!(logs.iter().any(|l| l.contains("écrite(s) 0 dans le bodyfile") && l.contains("même quand un fuseau est appliqué")), "{nom} : {logs:?}");
+            // Point 15 de la revue du 27 décembre : le MD5 d'un contenu incomplet n'y va pas.
+            let md5 = |k: &Key| text.lines().nth(items.iter().position(|x| x == k).unwrap()).unwrap().split('|').next().unwrap().to_string();
+            assert_eq!((md5(&entier).as_str(), md5(&incomplet).as_str()), ("aa11", "0"), "{nom}");
+            assert!(logs.iter().any(|l| l.contains("1 MD5 incomplet(s)")), "{nom} : {logs:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2153,7 +2183,7 @@ mod tests {
             pending: crate::affaire::Items::default(),
             contenu: contenu.couverture.iter().map(|(k, c)| (*k, c.clone())).collect(),
             index: Some((index.clone(), contenu.shas.clone())),
-            fuseau: None,
+            fuseau: None, numeros: Default::default(),
         };
         spawn_save_affaire(bus.clone(), Job::new(2, JobKind::AffaireSave, "Enregistrement"), snapshot, path.clone());
         let msgs = messages_jusqu_a_la_fin(&rx, 2);

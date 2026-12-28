@@ -284,19 +284,14 @@ impl Fiche {
         }
     }
 
-    /// Valeur d'un champ du résumé, d'après son nom.
+    /// Valeur d'un champ du résumé, d'après son nom (sert aux essais, ici et dans l'application).
     pub fn valeur(&self, nom: &str) -> Option<&Valeur> {
         self.resume.iter().find(|c| c.nom == nom).map(|c| &c.valeur)
     }
 
-    /// Tableau d'après son titre (sans le nombre de lignes).
+    /// Tableau d'après son titre, sans le nombre de lignes (de même).
     pub fn table(&self, titre: &str) -> Option<&Tableau> {
         self.tableaux.iter().find(|t| t.titre == titre)
-    }
-
-    /// Ce qu'elle contient, en quelques mots : « 3 fichiers · 2 trackers ».
-    pub fn sommaire(&self) -> String {
-        self.tableaux.iter().map(|t| format!("{} : {}", t.titre, t.lignes.len() + t.omises)).collect::<Vec<_>>().join(" · ")
     }
 }
 

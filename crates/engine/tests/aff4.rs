@@ -833,7 +833,7 @@ fn encrypted_container(inner: &[u8], password: &str) -> Vec<u8> {
     let (vol, enc, kb) = ("aff4://vol-chiffre", "aff4://flux-chiffre", "aff4://sac-cles");
     let vek: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
     let salt = b"sel-de-seize-oct".to_vec();
-    let kek = oexplore_engine::cipher::pbkdf2_sha256(password.as_bytes(), &salt, 1000, 32);
+    let kek = oexplore_engine::cipher::pbkdf2_sha256_cancellable(password.as_bytes(), &salt, 1000, 32, &AtomicBool::new(false)).unwrap();
     // RFC 3394, enveloppe.
     let kc = aes::Aes256::new(GenericArray::from_slice(&kek));
     let mut a = 0xA6A6_A6A6_A6A6_A6A6u64;

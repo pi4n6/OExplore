@@ -187,10 +187,15 @@ pub fn detect_fs(src: &dyn ImageSource) -> FsKind {
         return FsKind::Swap;
     }
     if looks_like_fat(&b) {
-        // Le type FAT dépend uniquement du nombre de clusters.
+        // Le type de FAT dépend du nombre de clusters ; une taille de FAT 16 bits
+        // nulle n'existe qu'en FAT32 et l'emporte (petite FAT32 : même règle que
+        // `fat::scan`, qui lit la table).
+        if le16(&b, 22) == 0 && le32(&b, 36) != 0 {
+            return FsKind::Fat32;
+        }
         let bps = le16(&b, 11) as u64;
         let spc = b[13] as u64;
-        let fat_size = if le16(&b, 22) != 0 { le16(&b, 22) as u64 } else { le32(&b, 36) as u64 };
+        let fat_size = le16(&b, 22) as u64;
         let total = if le16(&b, 19) != 0 { le16(&b, 19) as u64 } else { le32(&b, 32) as u64 };
         let root_secs = (le16(&b, 17) as u64 * 32).div_ceil(bps);
         let data = total.saturating_sub(le16(&b, 14) as u64 + b[16] as u64 * fat_size + root_secs);
@@ -250,6 +255,36 @@ pub fn declared_fs_len(kind: FsKind, src: &dyn ImageSource) -> Option<u64> {
     (len > 0).then_some(len)
 }
 
+/// Étendue que le système de fichiers couvre par ses unités d'allocation, en
+/// octets : au-delà, ni l'arborescence ni l'espace non alloué ne montrent rien.
+/// Plus courte que `declared_fs_len` quand les secteurs comptés ne font pas un
+/// nombre entier de clusters.
+fn covered_fs_len(kind: FsKind, src: &dyn ImageSource) -> Option<u64> {
+    let declared = declared_fs_len(kind, src)?;
+    let b = read_vec(src, 0, 512).ok()?;
+    let covered = match kind {
+        FsKind::Ntfs => {
+            let cluster = crate::fs::ntfs::cluster_size(&b, src.len())?;
+            declared - declared % cluster
+        }
+        FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 => {
+            let bps = le16(&b, 11) as u64;
+            let cluster = b[13] as u64 * bps;
+            let fat_size = if le16(&b, 22) != 0 { le16(&b, 22) as u64 } else { le32(&b, 36) as u64 };
+            let start = (le16(&b, 14) as u64 + b[16] as u64 * fat_size + (le16(&b, 17) as u64 * 32).div_ceil(bps.max(1))) * bps;
+            let data = declared.checked_sub(start)?;
+            declared - data.checked_rem(cluster)?
+        }
+        FsKind::ExFat => {
+            let (heap, count) = (le32(&b, 88) as u64, le32(&b, 92) as u64);
+            let sector = 1u64 << b[108];
+            (heap * sector).checked_add(count.checked_mul(sector << b[109].min(25))?)?.min(declared)
+        }
+        _ => declared,
+    };
+    (covered > 0).then_some(covered)
+}
+
 /// Comme `detect_fs`, pour une partition : un volume NTFS dont le premier
 /// secteur est détruit se reconnaît encore à la copie de secours de son secteur
 /// d'amorçage, en fin de volume. (Pas pour une image entière : la copie de
@@ -266,6 +301,12 @@ fn mbr_type(t: u8) -> &'static str {
         0x01 => "FAT12",
         0x04 | 0x06 | 0x0E => "FAT16",
         0x05 | 0x0F | 0x85 => tr!("étendue", "extended"),
+        0x15 | 0x1F | 0x91 | 0x9B | 0xC5 | 0xD5 => tr!("étendue cachée", "hidden extended"),
+        0x11 => tr!("FAT12 cachée", "hidden FAT12"),
+        0x14 | 0x16 | 0x1E => tr!("FAT16 cachée", "hidden FAT16"),
+        0x17 => tr!("NTFS / exFAT cachée", "hidden NTFS / exFAT"),
+        0x1B | 0x1C => tr!("FAT32 cachée", "hidden FAT32"),
+        0x42 => tr!("disque dynamique Windows", "Windows dynamic disk"),
         0x07 => "NTFS / exFAT",
         0x0B | 0x0C => "FAT32",
         0x27 => tr!("récupération Windows", "Windows recovery"),
@@ -273,6 +314,9 @@ fn mbr_type(t: u8) -> &'static str {
         0x83 => "Linux",
         0x8E => tr!("LVM Linux", "Linux LVM"),
         0xA5 => "FreeBSD",
+        0xA6 => "OpenBSD",
+        0xA9 => "NetBSD",
+        0xBF => "Solaris",
         0xAF => "Apple HFS+ / APFS",
         0xEE => tr!("protection GPT", "GPT protective"),
         0xEF => tr!("système EFI", "EFI system"),
@@ -301,6 +345,36 @@ fn guid_string(g: &[u8]) -> String {
     )
 }
 
+fn ldm_metadata() -> &'static str {
+    tr!("disque dynamique Windows, métadonnées", "Windows dynamic disk, metadata")
+}
+
+fn ldm_data() -> &'static str {
+    tr!("disque dynamique Windows, données", "Windows dynamic disk, data")
+}
+
+/// Disque dynamique de Windows : sa table ne décrit qu'une zone, ses volumes
+/// sont dans une base à part (`ldm`). La zone est remplacée par eux ; si la
+/// base ne se lit pas, elle reste, et une note le dit.
+fn dynamic_volumes(src: &dyn ImageSource, unit: u64, parts: &mut Vec<PartEntry>, notes: &mut Vec<String>) {
+    let zone = |p: &PartEntry| p.type_desc.ends_with("(0x42)") || p.type_desc == ldm_data();
+    if !parts.iter().any(zone) {
+        return;
+    }
+    let metadata = parts.iter().find(|p| p.type_desc == ldm_metadata()).map(|p| (p.offset, p.len));
+    match crate::ldm::partitions(src, unit, metadata) {
+        Some(found) => {
+            notes.push(trf!(
+                "Disque dynamique Windows : {} partition(s) de volumes lue(s) dans la base de Windows (LDM). Un volume réparti sur plusieurs disques n'est pas reconstitué : seul son morceau posé sur ce disque est montré.", "Windows dynamic disk: {} volume partition(s) read from the Windows database (LDM). A volume spread over several disks is not reassembled: only its piece placed on this disk is shown.",
+                found.len()
+            ));
+            parts.retain(|p| !zone(p));
+            parts.extend(found);
+        }
+        None => notes.push(tr!("Disque dynamique Windows : la base qui décrit ses volumes (LDM) est absente ou illisible ; seule la zone qui les contient est montrée, et des volumes peuvent y manquer.", "Windows dynamic disk: the database that describes its volumes (LDM) is missing or unreadable; only the area that contains them is shown, and volumes may be missing from it.").to_string()),
+    }
+}
+
 fn gpt_type(guid: &str) -> &'static str {
     match guid {
         "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" => tr!("système EFI", "EFI system"),
@@ -308,6 +382,8 @@ fn gpt_type(guid: &str) -> &'static str {
         "E3C9E316-0B5C-4DB8-817D-F92DF00215AE" => tr!("réservée Microsoft", "Microsoft reserved"),
         "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC" => tr!("récupération Windows", "Windows recovery"),
         "0FC63DAF-8483-4772-8E79-3D69D8477DE4" => tr!("système de fichiers Linux", "Linux file system"),
+        "5808C8AA-7E8F-42E0-85D2-E1E90434CFB3" => ldm_metadata(),
+        "AF9B60A0-1431-4F62-BC68-3311714A69AD" => ldm_data(),
         "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F" => tr!("swap Linux", "Linux swap"),
         "E6D6D379-F507-44C2-A23C-238F2A3DF928" => tr!("LVM Linux", "Linux LVM"),
         "CA7D7CCB-63ED-4C53-861C-1742536059CC" => "LUKS",
@@ -319,6 +395,22 @@ fn gpt_type(guid: &str) -> &'static str {
         "426F6F74-0000-11AA-AA11-00306543ECAC" => tr!("amorçage Apple", "Apple boot"),
         "21686148-6449-6E6F-744E-656564454649" => tr!("amorçage BIOS", "BIOS boot"),
         _ => "",
+    }
+}
+
+/// Identifiant qu'une table de partitions donne au disque : GUID d'une GPT,
+/// sinon signature d'un MBR (celle que montre Windows). Vide : aucun.
+pub fn disk_identifier(src: &dyn ImageSource) -> String {
+    for sector in [512u64, 4096] {
+        let h = read_vec(src, sector, 92).unwrap_or_default();
+        if slice(&h, 0, 8) == b"EFI PART" {
+            return guid_string(slice(&h, 56, 16));
+        }
+    }
+    let b = read_vec(src, 0, 512).unwrap_or_default();
+    match le32(&b, 440) {
+        n if n != 0 && b.len() == 512 && le16(&b, 510) == 0xAA55 && detect_fs(src) == FsKind::Unknown => format!("{n:08X}"),
+        _ => String::new(),
     }
 }
 
@@ -346,6 +438,8 @@ struct Gpt {
     alternate: u64,
     /// Premier octet utilisable par une partition (après le tableau des entrées).
     first_usable: u64,
+    /// Premier octet du tableau des entrées.
+    table_start: u64,
 }
 
 impl Gpt {
@@ -393,7 +487,7 @@ fn gpt_at(src: &dyn ImageSource, sector: u64, lba: u64) -> Option<Gpt> {
             name: name.trim_end_matches('\0').to_string(),
         });
     }
-    Some(Gpt { parts, keys, header_ok, table_ok, alternate: le64(&h, 32), first_usable: le64(&h, 40).saturating_mul(sector) })
+    Some(Gpt { parts, keys, header_ok, table_ok, alternate: le64(&h, 32), first_usable: le64(&h, 40).saturating_mul(sector), table_start: entries_lba.saturating_mul(sector) })
 }
 
 /// Vrai si le MBR `b` est protecteur (une entrée de type 0xEE, posée devant
@@ -551,61 +645,186 @@ fn parse_apm(src: &dyn ImageSource) -> Option<Vec<PartEntry>> {
     Some(parts)
 }
 
-/// Table MBR et chaîne d'EBR, adresses comptées en secteurs de `unit` octets
-/// (512 d'ordinaire ; 4 096 sur un disque 4Kn ou derrière un boîtier USB qui
-/// présente des secteurs de 4 Kio).
-fn parse_mbr(src: &dyn ImageSource, b: &[u8], unit: u64) -> Option<Vec<PartEntry>> {
-    if le16(b, 510) != 0xAA55 {
+/// Table MBR lue, ses partitions logiques comprises.
+struct Mbr {
+    parts: Vec<PartEntry>,
+    /// Toutes ses entrées sont cohérentes : c'est une table de partitions, même
+    /// si rien n'est reconnu dans ses partitions.
+    sound: bool,
+    notes: Vec<String>,
+}
+
+/// Types d'une partition étendue, telle que la suivent Windows, Linux et macOS.
+fn is_extended(t: u8) -> bool {
+    matches!(t, 0x05 | 0x0F | 0x85)
+}
+
+/// Types qu'un gestionnaire d'amorçage donne à une partition étendue pour la
+/// cacher : aucun système ne la suit alors, mais ses partitions sont là.
+fn is_hidden_extended(t: u8) -> bool {
+    matches!(t, 0x15 | 0x1F | 0x91 | 0x9B | 0xC5 | 0xD5)
+}
+
+/// Partitions logiques d'une partition étendue : une chaîne d'EBR, chacun
+/// décrivant d'ordinaire une partition et l'adresse de l'EBR suivant. Les quatre
+/// entrées de chaque EBR sont lues, dans n'importe quel ordre, comme le fait le
+/// noyau Linux : certains outils n'écrivent pas la partition en premier.
+fn logical_parts(src: &dyn ImageSource, start: u64, len: u64, unit: u64, notes: &mut Vec<String>) -> Vec<PartEntry> {
+    /// Autant que Linux en suit ; bien au-delà de ce qu'écrivent les outils.
+    const EBR_MAX: usize = 256;
+    let mut parts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut ebr = start;
+    loop {
+        if !seen.insert(ebr) || seen.len() > EBR_MAX {
+            notes.push(trf!("Partition étendue : la chaîne de ses partitions logiques revient sur elle-même à l'octet {ebr} ; les {} déjà lues sont gardées.", "Extended partition: the chain of its logical partitions loops back on itself at byte {ebr}; the {} already read are kept.", parts.len()));
+            break;
+        }
+        let s = read_vec(src, ebr, 512).unwrap_or_default();
+        if s.len() < 512 || le16(&s, 510) != 0xAA55 {
+            notes.push(trf!(
+                "Partition étendue : chaîne des partitions logiques interrompue à l'octet {ebr} (pas de table à cet endroit : image tronquée, ou secteur effacé). {} partition(s) logique(s) lue(s) avant ; celles qui suivaient peuvent manquer.", "Extended partition: chain of logical partitions interrupted at byte {ebr} (no table at this place: truncated image, or erased sector). {} logical partition(s) read before; those that followed may be missing.",
+                parts.len()
+            ));
+            break;
+        }
+        let mut next = None;
+        for i in 0..4 {
+            let e = &s[446 + i * 16..462 + i * 16];
+            let (t, rel, l) = (e[4], le32(e, 8) as u64 * unit, le32(e, 12) as u64 * unit);
+            if t == 0 || l == 0 {
+                continue;
+            }
+            if is_extended(t) {
+                next = next.or((rel != 0).then_some(rel));
+                continue;
+            }
+            let offset = ebr + rel;
+            // Troisième et quatrième entrées : inutilisées, elles portent parfois des restes.
+            if i >= 2 && (offset < start || offset + l > start + len) {
+                continue;
+            }
+            parts.push(PartEntry { offset, len: l, type_desc: trf!("{} (0x{t:02X}, logique)", "{} (0x{t:02X}, logical)", mbr_type(t)).trim_start().to_string(), name: String::new() });
+        }
+        match next {
+            Some(rel) => ebr = start + rel,
+            None => break,
+        }
+    }
+    parts
+}
+
+/// Table MBR et partitions logiques, adresses comptées en secteurs de `unit`
+/// octets (512 d'ordinaire ; 4 096 sur un disque 4Kn ou derrière un boîtier USB
+/// qui présente des secteurs de 4 Kio).
+///
+/// Une entrée incohérente (octet d'état inconnu, partition qui commence hors du
+/// disque) ne fait pas perdre les autres : la table est alors lue si l'une de
+/// ses partitions porte un système de fichiers reconnu, ce que ne peut pas
+/// donner un secteur d'amorçage pris pour une table, et l'entrée est signalée.
+///
+/// `from_zero` : une partition qui commence au secteur 0 est celle qu'écrivent
+/// les images ISO amorçables (« isohybrides ») pour se couvrir elles-mêmes ;
+/// elle est ignorée. Ailleurs, elle est tenue pour incohérente.
+fn parse_mbr(src: &dyn ImageSource, b: &[u8], unit: u64, from_zero: bool) -> Option<Mbr> {
+    if b.len() < 512 || le16(b, 510) != 0xAA55 {
         return None;
     }
     let total = src.len();
-    let mut parts = Vec::new();
-    let mut plausible = false;
+    let (mut parts, mut notes) = (Vec::new(), Vec::new());
+    let (mut plausible, mut sound) = (false, true);
     for i in 0..4 {
         let e = &b[446 + i * 16..462 + i * 16];
         let (status, ptype) = (e[0], e[4]);
         let start = le32(e, 8) as u64 * unit;
         let len = le32(e, 12) as u64 * unit;
-        if ptype == 0 || len == 0 {
+        if ptype == 0 || len == 0 || (start == 0 && from_zero) {
             continue;
         }
-        if (status != 0 && status != 0x80) || start == 0 || start >= total {
-            return None; // ce n'est pas une table de partitions
+        let entry = |note: &str| PartEntry { offset: start, len, type_desc: format!("{} (0x{ptype:02X}){note}", mbr_type(ptype)).trim_start().to_string(), name: String::new() };
+        let known_status = matches!(status, 0 | 0x80);
+        if !known_status || start == 0 || start >= total {
+            sound = false;
+            let what = entry("");
+            if !known_status && start >= total {
+                notes.push(trf!("Table MBR : l'entrée {} est incohérente (octet d'état 0x{status:02X}, {}) ; elle est ignorée.", "MBR table: entry {} is inconsistent (status byte 0x{status:02X}, {}); it is ignored.", i + 1, describe(&what)));
+            } else if start == 0 {
+                notes.push(trf!("Table MBR : l'entrée {} commence au secteur 0, celui de la table elle-même ; elle est ignorée.", "MBR table: entry {} starts at sector 0, that of the table itself; it is ignored.", i + 1));
+            } else if start >= total {
+                // Après la fin de ce qui est lu (image tronquée) : citée, et signalée à l'ouverture.
+                parts.push(what);
+            } else if leads_somewhere(src, std::slice::from_ref(&what)) {
+                notes.push(trf!("Table MBR : l'entrée {} a un octet d'état inconnu (0x{status:02X}) ; sa partition porte un système de fichiers reconnu, elle est lue.", "MBR table: entry {} has an unknown status byte (0x{status:02X}); its partition carries a recognized file system, it is read.", i + 1));
+                parts.push(what);
+            } else {
+                notes.push(trf!("Table MBR : l'entrée {} est incohérente (octet d'état 0x{status:02X}, {}) ; elle est ignorée.", "MBR table: entry {} is inconsistent (status byte 0x{status:02X}, {}); it is ignored.", i + 1, describe(&what)));
+            }
+            continue;
         }
         plausible = true;
-        if matches!(ptype, 0x05 | 0x0F | 0x85) {
-            // Partition étendue : chaîne d'EBR, chacun décrivant un lecteur logique.
-            let mut ebr = start;
-            for _ in 0..128 {
-                let Ok(s) = read_vec(src, ebr, 512) else { break };
-                if s.len() < 512 || le16(&s, 510) != 0xAA55 {
-                    break;
-                }
-                let (lt, ls, ll) = (s[450], le32(&s, 454) as u64 * unit, le32(&s, 458) as u64 * unit);
-                if lt != 0 && ll != 0 {
-                    parts.push(PartEntry {
-                        offset: ebr + ls,
-                        len: ll,
-                        type_desc: trf!("{} (0x{lt:02X}, logique)", "{} (0x{lt:02X}, logical)", mbr_type(lt)).trim_start().to_string(),
-                        name: String::new(),
-                    });
-                }
-                let next = le32(&s, 470) as u64 * unit;
-                if s[466] == 0 || next == 0 {
-                    break;
-                }
-                ebr = start + next;
+        if is_extended(ptype) {
+            parts.extend(logical_parts(src, start, len, unit, &mut notes));
+        } else if is_hidden_extended(ptype) {
+            // Suivie seulement si elle mène à des partitions ; sinon, une partition comme une autre.
+            let inside = logical_parts(src, start, len, unit, &mut Vec::new());
+            if leads_somewhere(src, &inside) {
+                notes.push(trf!("Table MBR : l'entrée {} est une partition étendue cachée (type 0x{ptype:02X}), qu'aucun système ne suit ; ses {} partition(s) logique(s) sont lues.", "MBR table: entry {} is a hidden extended partition (type 0x{ptype:02X}), which no system follows; its {} logical partition(s) are read.", i + 1, inside.len()));
+                parts.extend(inside);
+            } else {
+                parts.push(entry(""));
             }
         } else {
-            parts.push(PartEntry {
-                offset: start,
-                len,
-                type_desc: format!("{} (0x{ptype:02X})", mbr_type(ptype)).trim_start().to_string(),
-                name: String::new(),
-            });
+            parts.push(entry(""));
         }
     }
-    plausible.then_some(parts)
+    let readable = sound || leads_somewhere(src, &parts);
+    (readable && (plausible || !parts.is_empty())).then_some(Mbr { parts, sound, notes })
+}
+
+/// Vrai si l'une des entrées du MBR annonce une GPT (type 0xEE).
+fn announces_gpt(b: &[u8]) -> bool {
+    b.len() >= 512 && le16(b, 510) == 0xAA55 && (0..4).any(|i| b[446 + i * 16 + 4] == 0xEE)
+}
+
+/// Table MBR, dans la taille de secteur où ses adresses mènent à quelque chose :
+/// celle qui est connue (`known`, sinon 512) d'abord. Un disque partitionné dans
+/// un boîtier USB qui présente des secteurs de 4 Kio, puis branché directement
+/// (ou l'inverse), a une table comptée dans l'autre unité : le système du poste
+/// n'y trouve alors aucune partition.
+fn read_mbr(src: &dyn ImageSource, b: &[u8], known: Option<u64>) -> Option<(Mbr, u64)> {
+    let first = known.unwrap_or(512);
+    let table = parse_mbr(src, b, first, false).filter(|t| !t.parts.is_empty());
+    // Un MBR protecteur ne décrit rien : c'est la GPT qui compte.
+    if announces_gpt(b) || table.as_ref().is_some_and(|t| leads_somewhere(src, &t.parts)) {
+        return table.map(|t| (t, first));
+    }
+    for other in [512u64, 4096].into_iter().filter(|&u| u != first) {
+        if let Some(mut t) = parse_mbr(src, b, other, false).filter(|t| t.sound) {
+            let n = recognized(src, &t.parts);
+            if n > 0 {
+                t.notes.push(trf!(
+                    "Table MBR : aucune partition n'est reconnue en comptant ses adresses en secteurs de {first} octets ; en secteurs de {other} octets, {n} sur {} le sont. \
+                     Elles sont lues ainsi : disque à secteurs de 4 Kio (4Kn), ou partitionné ou acquis derrière un boîtier USB qui présente une autre taille de secteur que le disque.", "MBR table: no partition is recognized when counting its addresses in {first}-byte sectors; in {other}-byte sectors, {n} out of {} are. They are read that way: disk with 4 KiB sectors (4Kn), or partitioned or acquired behind a USB enclosure that presents a different sector size from the disk's.",
+                    t.parts.len()
+                ));
+                return Some((t, other));
+            }
+        }
+    }
+    table.map(|t| (t, first))
+}
+
+/// Ajoute à `parts` les partitions de `others` qui ne chevauchent aucune des
+/// siennes, avec la mention `tag`. Rend la description de chacune.
+fn add_missing(parts: &mut Vec<PartEntry>, others: &[PartEntry], tag: &str) -> Vec<String> {
+    let mut added = Vec::new();
+    for o in others {
+        if !parts.iter().any(|p| o.offset < p.offset.saturating_add(p.len) && p.offset < o.offset.saturating_add(o.len)) {
+            added.push(describe(o));
+            parts.push(PartEntry { type_desc: format!("{} — {tag}", o.type_desc), ..o.clone() });
+        }
+    }
+    added
 }
 
 /// Détecte le schéma de partition. Sans table reconnue, l'image entière est
@@ -660,12 +879,22 @@ fn recognized(src: &dyn ImageSource, parts: &[PartEntry]) -> usize {
         .count()
 }
 
+/// Vrai si l'une des partitions porte un système de fichiers reconnu.
+fn leads_somewhere(src: &dyn ImageSource, parts: &[PartEntry]) -> bool {
+    parts.iter().any(|p| recognized(src, std::slice::from_ref(p)) > 0)
+}
+
+/// Entrée du MBR qui ne fait qu'annoncer une GPT.
+fn is_protective(p: &PartEntry) -> bool {
+    p.type_desc.ends_with("(0xEE)")
+}
+
 /// Lit la table de partitions. `sector` : taille de secteur logique que le
 /// format ou le support a dite (E01, VHDX, périphérique lu en direct). Une
 /// table MBR compte ses adresses dans cette unité : sur un disque 4Kn, ou
 /// derrière un boîtier USB qui présente des secteurs de 4 Kio, c'est 4 096.
-/// Sans taille connue, 512 ; et si aucune partition n'est reconnue ainsi
-/// alors qu'elles le sont toutes en 4 096, c'est 4 096, et c'est signalé.
+/// Sans taille connue, 512 ; et si aucune partition n'est reconnue ainsi alors
+/// qu'il y en a dans l'autre unité, c'est l'autre, et c'est signalé.
 pub fn read_partitions(src: &dyn ImageSource, sector: Option<u64>) -> Partitions {
     let known = sector.filter(|s| matches!(s, 512 | 1024 | 2048 | 4096));
     let whole = || vec![PartEntry { offset: 0, len: src.len(), type_desc: tr!("image entière", "whole image").into(), name: String::new() }];
@@ -679,58 +908,105 @@ pub fn read_partitions(src: &dyn ImageSource, sector: Option<u64>) -> Partitions
     // plus le volume ISO 9660 lui-même s'il n'est pas déjà l'une d'elles.
     let fs = detect_fs(src);
     if fs == FsKind::Iso9660 {
+        let mbr = parse_mbr(src, &b, 512, true).map(|mut t| {
+            t.parts.retain(|p| !is_protective(p));
+            t
+        });
         let table = parse_gpt(src, 512)
+            .filter(|p| !p.is_empty())
             .map(|p| (Scheme::Gpt, p))
             .or_else(|| parse_apm(src).filter(|p| !p.is_empty()).map(|p| (Scheme::Apm, p)))
-            .or_else(|| parse_mbr(src, &b, 512).filter(|p| !p.is_empty()).map(|p| (Scheme::Mbr, p)));
+            .or_else(|| mbr.as_ref().filter(|t| !t.parts.is_empty()).map(|t| (Scheme::Mbr, t.parts.clone())));
         let Some((scheme, mut parts)) = table else { return done(Scheme::None, whole(), 512) };
+        let mut notes = Vec::new();
+        if let Some(t) = mbr {
+            // Une clé amorçable reçoit souvent une partition de données (« persistance ») dans le seul MBR.
+            if scheme != Scheme::Mbr {
+                let added = add_missing(&mut parts, &t.parts, tr!("seulement dans le MBR", "only in the MBR"));
+                if !added.is_empty() {
+                    notes.push(trf!("Image ISO amorçable : partition(s) que seul le MBR décrit : {}.", "Bootable ISO image: partition(s) that only the MBR describes: {}.", added.join(tr!(" ; ", "; "))));
+                }
+            }
+            notes.extend(t.notes);
+        }
         if !parts.iter().any(|p| p.offset == 0) {
             parts.push(PartEntry { offset: 0, len: src.len(), type_desc: tr!("volume ISO 9660 (image entière)", "ISO 9660 volume (whole image)").into(), name: String::new() });
         }
         parts.sort_by_key(|p| p.offset);
-        return done(scheme, parts, 512);
+        return Partitions { scheme, parts, unit: 512, notes };
     }
-    // Un secteur d'amorçage de volume porte aussi la signature 55AA.
+    let table = read_table(src, &b, known);
     if fs != FsKind::Unknown {
-        return done(Scheme::None, whole(), known.unwrap_or(512));
+        // Un secteur d'amorçage de volume porte aussi la signature 55AA : d'ordinaire,
+        // ce volume occupe tout le support (clé ou carte sans table de partitions).
+        // Mais un support formaté ainsi, puis partitionné, garde souvent l'ancien
+        // secteur d'amorçage ou l'ancien superbloc, que l'outil n'efface pas (et
+        // l'inverse arrive aussi). Quand la table mène à de vraies partitions, tout
+        // est montré : elles d'abord, puis le système de fichiers du support entier.
+        let Some((mut found, true)) = table else { return done(Scheme::None, whole(), known.unwrap_or(512)) };
+        found.notes.push(trf!(
+            "Le support porte à la fois une table de partitions {}, qui mène à des partitions reconnues, et la signature d'un système de fichiers {} sur le support entier : l'un des deux est le reste d'un formatage antérieur. Les partitions sont lues, et le support entier est ajouté après elles.", "The medium bears both a {} partition table, which leads to recognized partitions, and the signature of a {} file system on the whole medium: one of the two is left over from an earlier formatting. The partitions are read, and the whole medium is added after them.",
+            found.scheme.label(),
+            fs.label()
+        ));
+        found.parts.push(PartEntry { offset: 0, len: src.len(), type_desc: trf!("support entier ({}, reste d'un autre formatage ?)", "whole medium ({}, left over from another formatting?)", fs.label()), name: String::new() });
+        return found;
     }
-    // GPT : l'en-tête est au secteur 1, dans la taille de secteur annoncée d'abord.
-    let order = if known == Some(4096) { [4096u64, 512] } else { [512u64, 4096] };
-    for unit in order {
-        if let Some((parts, first_usable, notes)) = read_gpt(src, unit, &b) {
-            // Zone avant la première partition : après le tableau des entrées (premier LBA utilisable).
-            return Partitions { scheme: Scheme::Gpt, parts: with_gaps(src, parts, Some(first_usable)), unit, notes };
-        }
-    }
-    if let Some(parts) = parse_apm(src).filter(|p| !p.is_empty()) {
-        return done(Scheme::Apm, with_gaps(src, parts, None), 512);
-    }
-    let unit = known.unwrap_or(512);
-    let Some(parts) = parse_mbr(src, &b, unit).filter(|p| !p.is_empty()) else {
-        // Rien de plausible en 512 octets, sans taille connue : peut-être des secteurs de 4 096.
-        if known.is_none() {
-            if let Some(parts) = parse_mbr(src, &b, 4096).filter(|p| !p.is_empty() && recognized(src, p) > 0) {
-                return Partitions { scheme: Scheme::Mbr, parts: with_gaps(src, parts, Some(4096)), unit: 4096, notes: vec![mbr_4096().into()] };
-            }
-        }
-        return done(Scheme::None, whole(), unit);
-    };
-    // Taille inconnue, rien de reconnu en 512 octets, tout reconnu en 4 096 : c'est 4 096.
-    if known.is_none() && recognized(src, &parts) == 0 {
-        if let Some(wide) = parse_mbr(src, &b, 4096).filter(|p| !p.is_empty() && recognized(src, p) == p.len()) {
-            return Partitions { scheme: Scheme::Mbr, parts: with_gaps(src, wide, Some(4096)), unit: 4096, notes: vec![mbr_4096().into()] };
-        }
-    }
-    let mut found = done(Scheme::Mbr, with_gaps(src, parts, Some(unit)), unit);
-    found.notes.extend(gpt_remnant(src, unit));
-    found
+    table.map_or_else(|| done(Scheme::None, whole(), known.unwrap_or(512)), |t| t.0)
 }
 
-fn mbr_4096() -> &'static str {
-
-    tr!("Table MBR : aucune partition n'est reconnue en comptant ses adresses en secteurs de 512 octets, toutes le sont en secteurs de 4 096. \
-     Elles sont lues ainsi : disque à secteurs de 4 Kio (4Kn), ou acquis derrière un boîtier USB qui présente des secteurs de 4 Kio.", "MBR table: no partition is recognized when counting its addresses in 512-byte sectors, all are in 4,096-byte sectors. They are read that way: disk with 4 KiB sectors (4Kn), or acquired behind a USB enclosure that presents 4 KiB sectors.")
-
+/// Table de partitions GPT, Apple ou MBR. Le second élément est vrai quand elle
+/// est établie, même si le début du support porte aussi un système de fichiers :
+/// GPT principale aux CRC32 justes, annoncée par le MBR ; ou MBR dont une
+/// partition porte un système de fichiers reconnu. Une GPT dont il ne reste que
+/// la copie de secours ne l'est pas : reformater un support entier la laisse.
+fn read_table(src: &dyn ImageSource, b: &[u8], known: Option<u64>) -> Option<(Partitions, bool)> {
+    let mbr = read_mbr(src, b, known);
+    // GPT : l'en-tête est au secteur 1, dans la taille de secteur annoncée d'abord.
+    let first = known.unwrap_or(512);
+    let order = std::iter::once(first).chain([512u64, 4096].into_iter().filter(|&u| u != first));
+    for unit in order {
+        let Some((mut parts, first_usable, mut notes)) = read_gpt(src, unit, b) else { continue };
+        let real: Vec<PartEntry> = mbr.as_ref().map(|(t, _)| t.parts.iter().filter(|p| !is_protective(p)).cloned().collect()).unwrap_or_default();
+        // MBR ordinaire, qui n'annonce pas de GPT, et dont les partitions sont
+        // bien là : le support a été repartitionné par un outil qui n'a pas effacé
+        // l'ancienne GPT. Windows et Linux lisent alors le MBR ; OExplore aussi.
+        let repeated = real.iter().all(|r| parts.iter().any(|p| p.offset == r.offset));
+        if !announces_gpt(b) && !repeated && leads_somewhere(src, &real) {
+            let (t, mbr_unit) = mbr?;
+            let mut mparts = t.parts;
+            let added = add_missing(&mut mparts, &parts, tr!("seulement dans l'ancienne table GPT", "only in the old GPT table"));
+            let mut note = tr!("Le MBR n'annonce pas de GPT et ses partitions sont reconnues, mais une table GPT est aussi présente : reste d'un partitionnement antérieur. Le MBR est lu, comme le font Windows et Linux.", "The MBR does not announce a GPT and its partitions are recognized, but a GPT table is also present: left over from an earlier partitioning. The MBR is read, as Windows and Linux do.").to_string();
+            if !added.is_empty() {
+                note.push_str(&trf!(" Partition(s) de l'ancienne table hors de celles du MBR, ajoutée(s) : {}.", " Partition(s) of the old table outside those of the MBR, added: {}.", added.join(tr!(" ; ", "; "))));
+            }
+            let mut all = t.notes;
+            all.push(note);
+            return Some((Partitions { scheme: Scheme::Mbr, parts: with_gaps(src, mparts, Some(mbr_unit), mbr_unit), unit: mbr_unit, notes: all }, true));
+        }
+        // MBR hybride (Boot Camp, cartes amorçables) : ses entrées répètent d'ordinaire
+        // celles de la GPT ; une partition qu'il est seul à décrire est ajoutée.
+        let extra: Vec<PartEntry> = real.into_iter().filter(|p| leads_somewhere(src, std::slice::from_ref(p))).collect();
+        let added = add_missing(&mut parts, &extra, tr!("seulement dans le MBR", "only in the MBR"));
+        if !added.is_empty() {
+            notes.push(trf!("MBR hybride : partition(s) absente(s) de la GPT, ajoutée(s) : {}.", "Hybrid MBR: partition(s) absent from the GPT, added: {}.", added.join(tr!(" ; ", "; "))));
+        }
+        dynamic_volumes(src, unit, &mut parts, &mut notes);
+        let sure = announces_gpt(b) && !parts.is_empty() && gpt_at(src, unit, 1).is_some_and(|g| g.valid());
+        // Zone avant la première partition : après le tableau des entrées (premier LBA utilisable).
+        return Some((Partitions { scheme: Scheme::Gpt, parts: with_gaps(src, parts, Some(first_usable), unit), unit, notes }, sure));
+    }
+    if let Some(parts) = parse_apm(src).filter(|p| !p.is_empty()) {
+        return Some((Partitions { scheme: Scheme::Apm, parts: with_gaps(src, parts, None, 512), unit: 512, notes: Vec::new() }, true));
+    }
+    let (Mbr { mut parts, mut notes, .. }, unit) = mbr?;
+    dynamic_volumes(src, unit, &mut parts, &mut notes);
+    let sure = leads_somewhere(src, &parts);
+    if announces_gpt(b) && !sure {
+        notes.push(tr!("Le MBR annonce une table GPT, mais ni la table principale ni sa copie de secours en fin de disque ne sont lisibles : les partitions du disque ne sont pas connues. Image tronquée, ou tables effacées ? La zone entière reste consultable en hexadécimal et par le carving.", "The MBR announces a GPT table, but neither the primary table nor its backup copy at the end of the disk is readable: the disk's partitions are not known. Truncated image, or erased tables? The whole area remains viewable in hexadecimal and by carving.").to_string());
+    }
+    notes.extend(gpt_remnant(src, unit));
+    Some((Partitions { scheme: Scheme::Mbr, parts: with_gaps(src, parts, Some(unit), unit), unit, notes }, sure))
 }
 
 /// Complète `disk` d'après la table de partitions : taille de secteur que
@@ -755,47 +1031,185 @@ pub fn table_geometry(src: &dyn ImageSource, scheme: Scheme, unit: u64, disk: &m
     }
 }
 
-/// Ajoute les zones non partitionnées d'au moins 1 Mio : on peut y cacher des
-/// données, et elles seront à couvrir par le carving.
+fn gap_label() -> &'static str {
+    tr!("espace non partitionné", "unpartitioned space")
+}
+
+fn lead_label() -> &'static str {
+    tr!("espace avant la première partition", "space before the first partition")
+}
+
+fn after_label() -> &'static str {
+    tr!("espace après le système de fichiers", "space after the file system")
+}
+
+/// Vrai si ce type de volume est une zone qu'OExplore montre, et non une
+/// partition que décrit la table.
+pub fn is_space(type_desc: &str) -> bool {
+    type_desc == gap_label() || type_desc == lead_label() || type_desc.starts_with(after_label())
+}
+
+/// Une partition que décrit la table d'un disque, pour une liste.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// Son numéro dans l'arborescence d'OExplore, quand le disque est ouvert.
+    pub number: usize,
+    pub offset: u64,
+    pub len: u64,
+    /// Système de fichiers reconnu, sinon le type que déclare la table.
+    pub content: String,
+}
+
+/// Ce que porte un support, en quelques mots (« GPT », « FAT32, sans table de
+/// partitions »), et les partitions de sa table, sans les zones libres. Ne lit
+/// que la table et le début de chaque partition.
+pub fn list_partitions(src: &dyn ImageSource, sector: Option<u64>) -> (String, Vec<Listed>) {
+    let table = read_partitions(src, sector);
+    if table.scheme == Scheme::None {
+        let what = match detect_fs(src) {
+            FsKind::Unknown => table.scheme.label().to_string(),
+            fs => trf!("{}, sans table de partitions", "{}, without a partition table", fs.label()),
+        };
+        return (what, Vec::new());
+    }
+    let parts = table
+        .parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !is_space(&p.type_desc) && !is_protective(p) && !(p.offset == 0 && p.len == src.len()))
+        .map(|(i, p)| {
+            let len = p.len.min(src.len().saturating_sub(p.offset));
+            let fs = if len == 0 { FsKind::Unknown } else { detect_fs_partition(&Window { src, offset: p.offset, len }) };
+            let mut content = if fs == FsKind::Unknown { p.type_desc.clone() } else { fs.label().to_string() };
+            if !p.name.is_empty() {
+                content.push_str(&trf!(" « {} »", " “{}”", p.name));
+            }
+            Listed { number: i + 1, offset: p.offset, len: p.len, content }
+        })
+        .collect();
+    (table.scheme.label().to_string(), parts)
+}
+
+/// À partir de cette taille, une zone hors des partitions ou après un système de
+/// fichiers est montrée sans être lue ; plus petite, seulement si elle porte
+/// autre chose que des zéros.
+const ALWAYS_SHOWN: u64 = 1 << 20;
+
+/// Secteurs que la table de partitions occupe elle-même dans les zones libres :
+/// copie de secours d'une GPT (tableau et en-tête). Une petite zone qui ne porte
+/// que cela ne cache rien.
+fn own_sectors(src: &dyn ImageSource, unit: u64) -> Option<(u64, u64)> {
+    let last = (src.len() / unit).checked_sub(1)?;
+    let at = gpt_at(src, unit, 1).map(|p| p.alternate).filter(|&a| a > 1 && a <= last).unwrap_or(last);
+    let g = gpt_at(src, unit, at).filter(Gpt::valid)?;
+    Some((g.table_start, at.saturating_mul(unit).saturating_add(unit)))
+}
+
+/// Vrai si la zone `from..to` (moins de `ALWAYS_SHOWN`) porte autre chose que
+/// des zéros et que les secteurs de la table elle-même : ceux de `own`, et les
+/// tables d'une partition étendue (EBR : 446 octets nuls, puis quatre entrées et
+/// la signature), qui précèdent chaque partition logique. Une zone illisible est
+/// montrée : rien ne permet de la dire vide.
+fn holds_data(src: &dyn ImageSource, from: u64, to: u64, own: Option<(u64, u64)>) -> bool {
+    let Ok(b) = read_vec(src, from, (to - from) as usize) else { return true };
+    b.chunks(512).enumerate().any(|(i, s)| {
+        let at = from + i as u64 * 512;
+        let table = own.is_some_and(|(a, z)| at >= a && at < z) || (s.len() == 512 && s[510..] == [0x55, 0xAA] && s[..446].iter().all(|&x| x == 0));
+        !table && s.iter().any(|&x| x != 0)
+    })
+}
+
+/// Ajoute les zones non partitionnées : on peut y cacher des données, et elles
+/// seront à couvrir par le carving. Celles d'au moins 1 Mio sont toujours
+/// montrées ; les plus petites, dès qu'elles contiennent autre chose que des
+/// zéros.
 ///
 /// `lead` : début de la zone qui précède la première partition, une fois la
 /// table elle-même passée (secteur 1 d'un MBR, premier LBA utilisable d'une
 /// GPT). Cette zone (entre le MBR et la première partition, d'ordinaire
 /// 1 Mio moins un secteur) est une cachette classique : chargeurs, données
-/// dissimulées. Elle est exposée dès qu'elle fait 1 Mio, ou qu'elle contient
-/// autre chose que des zéros. Elle est rangée après les autres volumes : les
-/// rangs des volumes déjà connus (affaires enregistrées) ne changent pas.
-fn with_gaps(src: &dyn ImageSource, mut parts: Vec<PartEntry>, lead: Option<u64>) -> Vec<PartEntry> {
+/// dissimulées. Elle et les petites zones sont rangées après les autres
+/// volumes : les rangs des volumes déjà connus (affaires enregistrées) ne
+/// changent pas. `unit` : taille de secteur dans laquelle la table compte.
+fn with_gaps(src: &dyn ImageSource, mut parts: Vec<PartEntry>, lead: Option<u64>, unit: u64) -> Vec<PartEntry> {
     let total = src.len();
     parts.sort_by_key(|p| p.offset);
+    let own = own_sectors(src, unit);
     let leading = match (lead, parts.first()) {
         (Some(start), Some(first)) if first.offset > start && start < total => {
-            let len = first.offset.min(total) - start;
-            let shown = len >= 1 << 20 || read_vec(src, start, len as usize).is_ok_and(|b| b.iter().any(|&x| x != 0));
-            shown.then(|| PartEntry { offset: start, len, type_desc: tr!("espace avant la première partition", "space before the first partition").into(), name: String::new() })
+            let end = first.offset.min(total);
+            let shown = end - start >= ALWAYS_SHOWN || holds_data(src, start, end, None);
+            shown.then(|| PartEntry { offset: start, len: end - start, type_desc: lead_label().into(), name: String::new() })
         }
         _ => None,
     };
-    let mut out = Vec::new();
+    let (mut out, mut small) = (Vec::new(), Vec::new());
     let mut pos = 0u64;
-    let gap = |from: u64, to: u64| PartEntry {
-        offset: from,
-        len: to - from,
-        type_desc: tr!("espace non partitionné", "unpartitioned space").into(),
-        name: String::new(),
+    let mut gap = |out: &mut Vec<PartEntry>, from: u64, to: u64| {
+        let g = PartEntry { offset: from, len: to - from, type_desc: gap_label().into(), name: String::new() };
+        if g.len >= ALWAYS_SHOWN {
+            out.push(g);
+        } else if holds_data(src, from, to, own) {
+            small.push(g);
+        }
     };
     for p in parts {
-        if p.offset > pos && p.offset - pos >= 1 << 20 && pos > 0 {
-            out.push(gap(pos, p.offset));
+        // Une partition peut être déclarée après la fin de l'image (tronquée) : l'espace qui la précède s'arrête à cette fin.
+        let until = p.offset.min(total);
+        if until > pos && pos > 0 {
+            gap(&mut out, pos, until);
         }
         pos = pos.max(p.offset.saturating_add(p.len));
         out.push(p);
     }
-    if total > pos && total - pos >= 1 << 20 {
-        out.push(gap(pos, total));
+    if total > pos {
+        gap(&mut out, pos, total);
     }
     out.extend(leading);
+    out.extend(small);
     out
+}
+
+/// Zones d'une partition que son système de fichiers ne couvre pas, à montrer
+/// comme des volumes de plus. `src` : ce qui est lisible de la partition numéro
+/// `number`, qui commence à `offset` sur le disque ; `others` : les autres
+/// partitions (début et fin sur le disque), dont le contenu est déjà montré.
+///
+/// Un système de fichiers réduit, ou posé dans une partition plus grande que
+/// lui, laisse derrière lui un espace que ni son arborescence ni son espace non
+/// alloué ne montrent : restes d'un ancien contenu, ou cachette. Même règle que
+/// pour les zones non partitionnées : montré à partir de 1 Mio, ou s'il porte
+/// autre chose que des zéros. La copie de secours du secteur d'amorçage NTFS et
+/// celle de l'en-tête HFS+, que leur système range là, ne comptent pas.
+pub fn uncovered(kind: FsKind, src: &dyn ImageSource, number: usize, offset: u64, others: &[(u64, u64)]) -> Vec<PartEntry> {
+    let len = src.len();
+    let Some(covered) = covered_fs_len(kind, src).filter(|&c| c < len) else { return Vec::new() };
+    let first = read_vec(src, 0, 4096).unwrap_or_default();
+    let sector = le16(&first, 11) as u64;
+    let declared = declared_fs_len(kind, src).unwrap_or(len);
+    // Le secteur que le système de fichiers range lui-même après sa dernière unité d'allocation.
+    let own = |at: u64, s: &[u8]| match kind {
+        // Juste après les secteurs comptés : la fin de la partition, d'ordinaire.
+        FsKind::Ntfs => [declared, len.saturating_sub(sector)].iter().any(|&copy| at >= copy && at - copy < sector && slice(&first, (at - copy) as usize, s.len()) == s),
+        FsKind::HfsPlus => at + 1024 == len && matches!(slice(s, 0, 2), b"H+" | b"HX"),
+        _ => false,
+    };
+    let mut zones = vec![(offset + covered, offset + len)];
+    for &(a, z) in others {
+        // Une partition qui contient toute celle-ci (support entier) ne montre pas cet espace à part.
+        if a <= offset && z >= offset + len {
+            continue;
+        }
+        zones = zones.into_iter().flat_map(|(from, to)| [(from, to.min(a)), (from.max(z), to)]).filter(|(from, to)| from < to).collect();
+        zones.dedup();
+    }
+    zones.retain(|&(from, to)| {
+        to - from >= ALWAYS_SHOWN
+            || read_vec(src, from - offset, (to - from) as usize)
+                .map_or(true, |b| b.chunks(512).enumerate().any(|(i, s)| s.iter().any(|&x| x != 0) && !own(from - offset + i as u64 * 512, s)))
+    });
+    let what = trf!("{} de la partition {number}", "{} of partition {number}", after_label());
+    zones.into_iter().map(|(from, to)| PartEntry { offset: from, len: to - from, type_desc: what.clone(), name: String::new() }).collect()
 }
 
 #[cfg(test)]
@@ -931,5 +1345,324 @@ mod tests {
         let p = lire(d);
         assert_eq!(p.scheme, Scheme::Mbr);
         assert!(p.notes.iter().any(|n| n.contains("reste d'une ancienne table")), "{:?}", p.notes);
+    }
+
+    // ------------------------------------------------------ MBR, et tables concurrentes
+
+    /// Entrée MBR : (état, type, début, longueur), en secteurs.
+    type Entree = (u8, u8, u32, u32);
+
+    fn table_mbr(d: &mut [u8], secteur: usize, entrees: &[Entree]) {
+        let b = &mut d[secteur * 512..secteur * 512 + 512];
+        for (i, &(etat, t, debut, long)) in entrees.iter().enumerate() {
+            let e = &mut b[446 + i * 16..462 + i * 16];
+            e.fill(0);
+            (e[0], e[4]) = (etat, t);
+            e[8..12].copy_from_slice(&debut.to_le_bytes());
+            e[12..16].copy_from_slice(&long.to_le_bytes());
+        }
+        b[510] = 0x55;
+        b[511] = 0xAA;
+    }
+
+    /// Pose la signature d'un système de fichiers XFS au secteur donné.
+    fn xfs(d: &mut [u8], secteur: usize) {
+        d[secteur * 512..secteur * 512 + 4].copy_from_slice(b"XFSB");
+    }
+
+    /// Partitions déclarées, sans les zones libres : (début, longueur) en secteurs.
+    fn declarees(p: &Partitions) -> Vec<(u64, u64)> {
+        p.parts.iter().filter(|e| !is_space(&e.type_desc)).map(|e| (e.offset / 512, e.len / 512)).collect()
+    }
+
+    #[test]
+    fn identifiant_du_disque() {
+        let id = |d: Vec<u8>| disk_identifier(&MemSource(Arc::from(d)));
+        let mut d = disque(&[entree(1, 40, 44)], &[entree(1, 40, 44)]);
+        d[512 + 56..512 + 72].copy_from_slice(&[0x78, 0x56, 0x34, 0x12, 0xBC, 0x9A, 0xF0, 0xDE, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(id(d), "12345678-9ABC-DEF0-0102-030405060708");
+        let mut d = vec![0u8; 400 * 512];
+        table_mbr(&mut d, 0, &[(0x80, 0x0C, 10, 50)]);
+        assert_eq!(id(d.clone()), "", "signature nulle : aucune");
+        d[440..444].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(id(d), "DEADBEEF");
+        assert_eq!(id(vec![0; 4096]), "");
+    }
+
+    /// Point 7 de la revue du 27 décembre : une zone hors des partitions plus
+    /// petite qu'un mébioctet est montrée dès qu'elle porte autre chose que des
+    /// zéros et que la table elle-même ; elle vient après les autres volumes.
+    #[test]
+    fn petites_zones_non_partitionnees() {
+        let zones = |p: &Partitions| -> Vec<(u64, u64)> { p.parts.iter().filter(|e| e.type_desc == gap_label()).map(|e| (e.offset / 512, e.len / 512)).collect() };
+        // GPT : entre deux partitions, et entre la dernière et la copie de secours.
+        let sain = disque(&[entree(1, 40, 44), entree(2, 50, 60)], &[entree(1, 40, 44), entree(2, 50, 60)]);
+        assert!(zones(&lire(sain.clone())).is_empty(), "la copie de secours de la GPT n'est pas une cachette");
+        let mut d = sain.clone();
+        d[47 * 512 + 100] = 0x42;
+        let p = lire(d.clone());
+        assert_eq!(zones(&p), vec![(45, 5)]);
+        assert_eq!(p.parts.last().map(|e| e.offset), Some(45 * 512), "après les partitions, dont le rang ne change pas");
+        d[63 * 512] = 1;
+        assert_eq!(zones(&lire(d)), vec![(45, 5), (61, 39)]);
+        // Copie de secours abîmée : ce n'est plus celle de la table, la zone est montrée.
+        let mut d = sain;
+        d[99 * 512 + 60] ^= 0xFF;
+        assert_eq!(zones(&lire(d)), vec![(61, 39)]);
+        // MBR : la table d'une partition étendue, seule dans son trou, ne se montre pas.
+        let mut d = vec![0u8; 400 * 512];
+        table_mbr(&mut d, 0, &[(0x80, 0x83, 10, 50), (0, 0x05, 100, 200)]);
+        table_mbr(&mut d, 100, &[(0, 0x83, 10, 40)]);
+        xfs(&mut d, 10);
+        assert!(zones(&lire(d.clone())).is_empty());
+        // Des données dans le code d'amorçage de cette table, ou à côté d'elle.
+        d[100 * 512 + 5] = 7;
+        assert_eq!(zones(&lire(d.clone())), vec![(60, 50)]);
+        d[100 * 512 + 5] = 0;
+        d[399 * 512] = 7;
+        assert_eq!(zones(&lire(d)), vec![(150, 250)]);
+    }
+
+    /// Une entrée abîmée ou hors du disque ne fait plus perdre les autres
+    /// partitions ; un secteur d'amorçage pris pour une table n'en crée pas.
+    #[test]
+    fn mbr_dont_une_entree_est_incoherente() {
+        let mut d = vec![0u8; 400 * 512];
+        table_mbr(&mut d, 0, &[(0x80, 0x0C, 10, 50), (0, 0x83, 100, 100), (0x13, 7, 0x0403_0201, 0x0807_0605)]);
+        // Rien de reconnu : une entrée fausse suffit à douter de toute la table.
+        assert_eq!(lire(d.clone()).scheme, Scheme::None);
+        xfs(&mut d, 100);
+        let p = lire(d.clone());
+        assert_eq!((p.scheme, declarees(&p)), (Scheme::Mbr, vec![(10, 50), (100, 100)]));
+        assert!(p.notes.iter().any(|n| n.contains("l'entrée 3 est incohérente")), "{:?}", p.notes);
+        // État inconnu, mais un système de fichiers est bien là : lue.
+        table_mbr(&mut d, 0, &[(0x80, 0x0C, 10, 50), (0, 0x83, 100, 100), (0x13, 7, 300, 50)]);
+        xfs(&mut d, 300);
+        let p = lire(d.clone());
+        assert_eq!(declarees(&p), vec![(10, 50), (100, 100), (300, 50)]);
+        // Image tronquée : la partition qui commence après la fin est citée, les autres lues.
+        table_mbr(&mut d, 0, &[(0, 0x0C, 10, 50), (0, 0x83, 100, 100), (0, 7, 9000, 50)]);
+        let p = lire(d);
+        assert_eq!(declarees(&p), vec![(10, 50), (100, 100), (9000, 50)]);
+        assert!(p.parts.iter().filter(|e| e.type_desc == gap_label()).all(|e| e.offset + e.len <= 400 * 512), "{:?}", p.parts);
+    }
+
+    /// Partitions logiques : entrées de l'EBR dans l'autre ordre, chaîne qui
+    /// revient sur elle-même, chaîne rompue, partition étendue cachée.
+    #[test]
+    fn partitions_logiques() {
+        let mut d = vec![0u8; 600 * 512];
+        table_mbr(&mut d, 0, &[(0, 0x0C, 10, 50), (0, 0x0F, 100, 400)]);
+        table_mbr(&mut d, 100, &[(0, 0x05, 100, 100), (0, 0x07, 2, 60)]);
+        table_mbr(&mut d, 200, &[(0, 0x83, 2, 60), (0, 0x05, 200, 100)]);
+        table_mbr(&mut d, 300, &[(0, 0x0B, 2, 60)]);
+        let toutes = vec![(10, 50), (102, 60), (202, 60), (302, 60)];
+        let p = lire(d.clone());
+        assert_eq!(declarees(&p), toutes);
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        // Boucle : arrêtée, dite, sans doublon.
+        table_mbr(&mut d, 300, &[(0, 0x0B, 2, 60), (0, 0x05, 100, 100)]);
+        let p = lire(d.clone());
+        assert_eq!(declarees(&p), toutes);
+        assert!(p.notes.iter().any(|n| n.contains("revient sur elle-même")), "{:?}", p.notes);
+        // Chaîne rompue : les précédentes restent, et c'est dit.
+        d[300 * 512 + 510] = 0;
+        let p = lire(d.clone());
+        assert_eq!(declarees(&p), toutes[..3]);
+        assert!(p.notes.iter().any(|n| n.contains("interrompue")), "{:?}", p.notes);
+        // Étendue cachée (0x1F) : suivie si elle mène à un système de fichiers.
+        table_mbr(&mut d, 0, &[(0, 0x0C, 10, 50), (0, 0x1F, 100, 400)]);
+        assert_eq!(declarees(&lire(d.clone())), vec![(10, 50), (100, 400)]);
+        xfs(&mut d, 202);
+        let p = lire(d);
+        assert_eq!(declarees(&p), toutes[..3]);
+        assert!(p.notes.iter().any(|n| n.contains("étendue cachée")), "{:?}", p.notes);
+    }
+
+    /// Un support formaté d'un seul tenant, puis partitionné par un outil qui
+    /// laisse l'ancienne signature : les partitions n'étaient pas vues.
+    #[test]
+    fn ancien_formatage_puis_partitions() {
+        // Superbloc ext4 resté à l'octet 1024, table MBR posée devant.
+        let mut d = vec![0u8; 400 * 512];
+        d[1024 + 56..1024 + 58].copy_from_slice(&0xEF53u16.to_le_bytes());
+        assert_eq!(declarees(&lire(d.clone())), vec![(0, 400)]);
+        table_mbr(&mut d, 0, &[(0, 0x83, 100, 100), (0, 7, 200, 100)]);
+        // Des partitions où rien n'est reconnu ne l'emportent pas sur le volume.
+        assert_eq!(lire(d.clone()).scheme, Scheme::None);
+        xfs(&mut d, 200);
+        let p = lire(d);
+        assert_eq!((p.scheme, declarees(&p)), (Scheme::Mbr, vec![(100, 100), (200, 100), (0, 400)]), "le support entier après elles");
+        assert!(p.notes.iter().any(|n| n.contains("à la fois une table de partitions MBR")), "{:?}", p.notes);
+
+        // De même devant une GPT aux CRC justes, annoncée par le MBR.
+        let a = entree(1, 40, 49);
+        let mut d = disque(&[a], &[a]);
+        (d[0], d[1], d[2]) = (0xEB, 0x58, 0x90);
+        d[11..13].copy_from_slice(&512u16.to_le_bytes());
+        (d[13], d[14], d[16]) = (1, 32, 2);
+        assert_eq!(detect_fs(&MemSource(Arc::from(&d[..512]))), FsKind::Fat12);
+        // Peu de clusters, mais une table de FAT32 (revue du 27 décembre) :
+        // c'est une FAT32, comme la lit `fat::scan`.
+        let mut petite = d[..512].to_vec();
+        petite[36..40].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(detect_fs(&MemSource(Arc::from(petite))), FsKind::Fat32);
+        let p = lire(d.clone());
+        assert_eq!((p.scheme, donnees(&p)), (Scheme::Gpt, vec![(40, 10)]));
+        // L'inverse : support reformaté en entier, dont il ne reste que la copie de secours de la GPT.
+        d[446..510].fill(0);
+        d[512..1024].fill(0);
+        xfs(&mut d, 40);
+        assert_eq!(declarees(&lire(d)), vec![(0, SECTEURS)], "le volume entier, pas l'ancienne table");
+    }
+
+    /// GPT et MBR sur le même disque : MBR ordinaire qui a remplacé une GPT,
+    /// MBR hybride qui décrit une partition de plus.
+    #[test]
+    fn mbr_et_gpt_ensemble() {
+        let (a, b) = (entree(1, 40, 49), entree(2, 60, 64));
+        let mut d = disque(&[a, b], &[a, b]);
+        table_mbr(&mut d, 0, &[(0, 7, 36, 20)]);
+        // MBR sans type 0xEE, mais rien n'y est reconnu : la GPT reste lue.
+        assert_eq!(lire(d.clone()).scheme, Scheme::Gpt);
+        xfs(&mut d, 36);
+        let p = lire(d.clone());
+        assert_eq!((p.scheme, declarees(&p)), (Scheme::Mbr, vec![(36, 20), (60, 5)]), "le MBR, et ce que l'ancienne GPT décrit ailleurs");
+        assert!(p.notes.iter().any(|n| n.contains("reste d'un partitionnement antérieur")), "{:?}", p.notes);
+
+        let mut d = disque(&[a], &[a]);
+        table_mbr(&mut d, 0, &[(0, 0xEE, 1, 39), (0, 7, 40, 10), (0, 0x83, 52, 6)]);
+        xfs(&mut d, 40);
+        xfs(&mut d, 52);
+        let p = lire(d);
+        assert_eq!((p.scheme, declarees(&p)), (Scheme::Gpt, vec![(40, 10), (52, 6)]), "sans doublon de la partition commune");
+        assert!(p.notes.iter().any(|n| n.starts_with("MBR hybride")), "{:?}", p.notes);
+    }
+
+    /// Clé partitionnée dans un boîtier qui présente des secteurs de 4 Kio,
+    /// lue sur un poste qui en annonce 512, et l'inverse.
+    #[test]
+    fn mbr_dans_l_autre_taille_de_secteur() {
+        let mut d = vec![0u8; 800 * 512];
+        table_mbr(&mut d, 0, &[(0, 7, 10, 20), (0, 0x83, 50, 20)]);
+        let lu = |d: &[u8], secteur| {
+            let p = read_partitions(&MemSource(Arc::from(d)), Some(secteur));
+            (p.unit, declarees(&p), p.notes)
+        };
+        assert_eq!(lu(&d, 512).1, vec![(10, 20), (50, 20)]);
+        xfs(&mut d, 400);
+        let (unit, parts, notes) = lu(&d, 512);
+        assert_eq!((unit, parts), (4096, vec![(80, 160), (400, 160)]));
+        assert!(notes.iter().any(|n| n.contains("1 sur 2 le sont")), "{notes:?}");
+        // Reconnue dans l'unité annoncée : elle l'emporte.
+        xfs(&mut d, 50);
+        assert_eq!(lu(&d, 512).0, 512);
+        assert_eq!(lu(&d, 4096).0, 4096);
+    }
+
+    /// Clé amorçable (image ISO « isohybride ») à laquelle une partition de
+    /// données a été ajoutée : l'entrée qui couvre l'image commence au secteur 0
+    /// et faisait rejeter toute la table.
+    #[test]
+    fn iso_amorcable_avec_partition_de_donnees() {
+        let mut d = vec![0u8; 800 * 512];
+        d[0x8000] = 1;
+        d[0x8001..0x8006].copy_from_slice(b"CD001");
+        d[0x8006] = 1;
+        assert_eq!(detect_fs(&MemSource(Arc::from(&d[..]))), FsKind::Iso9660);
+        table_mbr(&mut d, 0, &[(0x80, 0x17, 0, 300), (0, 0x83, 400, 200)]);
+        xfs(&mut d, 400);
+        let p = lire(d);
+        assert_eq!((p.scheme, declarees(&p)), (Scheme::Mbr, vec![(0, 800), (400, 200)]));
+    }
+
+    /// Disque dynamique de Windows : la base écrite ici suit la disposition
+    /// relevée sur des disques de Windows Server 2003 R2 et 2008 R2.
+    #[test]
+    fn disque_dynamique_windows() {
+        let mut d = vec![0u8; 400 * 512];
+        table_mbr(&mut d, 0, &[(0, 0x42, 63, 200)]);
+        let p = lire(d.clone());
+        assert_eq!(declarees(&p), vec![(63, 200)]);
+        assert!(p.notes.iter().any(|n| n.contains("absente ou illisible")), "{:?}", p.notes);
+
+        let guid = "d17c2c04-6afc-46c3-84b7-cdc2f3956c5c";
+        let (base, toc) = (300usize, 5usize);
+        let tete = &mut d[6 * 512..7 * 512];
+        tete[..8].copy_from_slice(b"PRIVHEAD");
+        tete[0x30..0x30 + guid.len()].copy_from_slice(guid.as_bytes());
+        tete[0x11B..0x123].copy_from_slice(&63u64.to_be_bytes());
+        tete[0x12B..0x133].copy_from_slice(&(base as u64).to_be_bytes());
+        tete[0x133..0x13B].copy_from_slice(&100u64.to_be_bytes());
+        // Second exemplaire de la table des matières (le premier est vide, comme sur 2008 R2).
+        let t = &mut d[(base + 2) * 512..(base + 3) * 512];
+        t[..8].copy_from_slice(b"TOCBLOCK");
+        t[0x24..0x2A].copy_from_slice(b"config");
+        t[0x2E..0x36].copy_from_slice(&(toc as u64).to_be_bytes());
+
+        let champ = |v: &[u8]| [&[v.len() as u8], v].concat();
+        let enr = |genre: u8, id: u8, nom: &str, suite: &[u8]| -> Vec<u8> {
+            let mut r = vec![0u8; 8];
+            r[3] = genre;
+            r.extend(champ(&[id]));
+            r.extend(champ(nom.as_bytes()));
+            r.extend(suite);
+            r
+        };
+        let volume = |id, nom: &str| enr(0x51, id, nom, &[]);
+        let composant = |id, genre: u8, vol: u8| enr(0x32, id, "comp", &[champ(b"ACTIVE"), vec![genre, 0, 0, 0, 0], champ(&[1]), vec![0; 16], champ(&[vol])].concat());
+        let partition = |id, debut: u64, dans: u64, long: u8, comp: u8, disque: u8| {
+            enr(0x33, id, "Disk1-01", &[vec![0; 12], debut.to_be_bytes().to_vec(), dans.to_be_bytes().to_vec(), champ(&[long]), champ(&[comp]), champ(&[disque])].concat())
+        };
+        let enregistrements = [
+            enr(0x34, 1, "Disk1", &champ(guid.as_bytes())),
+            enr(0x34, 2, "Disk2", &champ(b"c85a6ce4-edb3-4dbc-a3b9-7fba4b6e6f75")),
+            volume(10, "Donnees"),
+            composant(11, 2, 10),
+            partition(12, 1, 0, 60, 11, 1),
+            volume(20, "Etendu"),
+            composant(21, 2, 20),
+            partition(22, 0, 0, 90, 21, 2),
+            partition(23, 70, 90, 50, 21, 1),
+        ];
+        // Chaque enregistrement en deux fragments de 128 octets.
+        let mut brut = Vec::new();
+        for (g, e) in enregistrements.iter().enumerate() {
+            let mut e = e.clone();
+            e.resize(2 * 112, 0);
+            for (rang, morceau) in e.chunks(112).enumerate().rev() {
+                brut.extend(b"VBLK");
+                brut.extend([0; 4]);
+                brut.extend((g as u32 + 1).to_be_bytes());
+                brut.extend((rang as u16).to_be_bytes());
+                brut.extend(2u16.to_be_bytes());
+                brut.extend(morceau);
+            }
+        }
+        let at = (base + toc) * 512;
+        d[at..at + 4].copy_from_slice(b"VMDB");
+        d[at + 4..at + 8].copy_from_slice(&((brut.len() / 128) as u32).to_be_bytes());
+        d[at + 8..at + 12].copy_from_slice(&128u32.to_be_bytes());
+        d[at + 12..at + 16].copy_from_slice(&512u32.to_be_bytes());
+        d[at + 512..at + 512 + brut.len()].copy_from_slice(&brut);
+        let p = lire(d);
+        let vues: Vec<(u64, u64, &str, &str)> = p.parts.iter().filter(|e| e.type_desc.starts_with("volume dynamique")).map(|e| (e.offset / 512, e.len / 512, e.name.as_str(), e.type_desc.as_str())).collect();
+        assert_eq!(vues, vec![(64, 60, "Donnees", "volume dynamique Windows (simple)"), (133, 50, "Etendu", "volume dynamique Windows (fractionné, morceau 2 sur 2)")]);
+        assert!(!p.parts.iter().any(|e| e.type_desc.contains("0x42")), "la zone est remplacée par ses volumes");
+    }
+
+    /// La liste des partitions d'un disque : sans les zones libres, numérotées
+    /// comme dans l'arborescence.
+    #[test]
+    fn liste_pour_le_choix_d_un_disque() {
+        let mut d = vec![0u8; 8000 * 512];
+        table_mbr(&mut d, 0, &[(0, 0x83, 10, 50), (0, 7, 5000, 100)]);
+        xfs(&mut d, 5000);
+        let (quoi, l) = list_partitions(&MemSource(Arc::from(d)), Some(512));
+        assert_eq!(quoi, "MBR");
+        assert_eq!(l.iter().map(|x| (x.number, x.offset / 512, x.content.as_str())).collect::<Vec<_>>(), vec![(1, 10, "Linux (0x83)"), (3, 5000, "XFS")]);
+        let mut d = vec![0u8; 400 * 512];
+        xfs(&mut d, 0);
+        assert_eq!(list_partitions(&MemSource(Arc::from(d)), None), ("XFS, sans table de partitions".to_string(), Vec::new()));
     }
 }

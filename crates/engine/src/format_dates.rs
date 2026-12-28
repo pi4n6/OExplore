@@ -15,7 +15,6 @@
 //! soit le réglage (`catalog::fmt_time_iso`).
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use crate::catalog::Stamp;
@@ -305,32 +304,14 @@ fn capitale(s: &str) -> String {
 /// Format réglé ; `None` : ISO 8601.
 static REGLE: RwLock<Option<FormatDate>> = RwLock::new(None);
 
-/// Change à chaque nouveau format réglé : de quoi refaire ce qui en dépend.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-
 /// Règle le format de tout ce qui est montré ensuite.
 pub fn regler(f: FormatDate) {
-    let f = (!f.est_iso()).then_some(f);
-    let mut g = REGLE.write().unwrap_or_else(|e| e.into_inner());
-    if *g != f {
-        *g = f;
-        GENERATION.fetch_add(1, Ordering::Relaxed);
-    }
+    *REGLE.write().unwrap_or_else(|e| e.into_inner()) = (!f.est_iso()).then_some(f);
 }
 
 /// Le format réglé.
 pub fn actuel() -> FormatDate {
     avec(|f| f.cloned().unwrap_or_default())
-}
-
-/// Numéro du format réglé : il change avec lui.
-pub fn generation() -> u64 {
-    GENERATION.load(Ordering::Relaxed)
-}
-
-/// Vrai si le format réglé est l'ISO 8601.
-pub fn est_iso() -> bool {
-    avec(|f| f.is_none())
 }
 
 /// Le format réglé (`None` : ISO 8601), sans le copier.

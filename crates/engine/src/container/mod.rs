@@ -36,6 +36,7 @@ mod packed;
 mod pdf;
 mod rtf;
 mod sevenz;
+pub(crate) use sevenz::chiffree as sevenz_chiffree;
 mod sniff;
 pub mod sqlite;
 mod stream;
@@ -47,11 +48,12 @@ mod zipcrypt;
 
 pub use cfb::Cfb;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufReader, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
+use crate::avance;
 use crate::catalog::{printable_name, Catalog, DataLoc, ExternalData, Node, Run, Status, Volume, F_EMBEDDED};
 use crate::sig::Ident;
 use crate::source::ImageSource;
@@ -147,11 +149,6 @@ impl Format {
             Format::Vdi => "VDI",
             Format::RawDisk => tr!("disque brut", "raw disk"),
         }
-    }
-
-    /// Flux compressé d'un seul fichier : son enfant unique est le fichier décompressé.
-    pub fn is_stream(self) -> bool {
-        matches!(self, Format::Gzip | Format::Bzip2 | Format::Xz | Format::Lzma | Format::Zstd | Format::Lzip | Format::Lz4 | Format::Snappy | Format::Lzfse | Format::MozLz4)
     }
 }
 
@@ -485,17 +482,6 @@ pub enum CrcSkip {
     Unreadable,
 }
 
-impl CrcSkip {
-    pub fn label(self) -> &'static str {
-        match self {
-            CrcSkip::Off => tr!("vérification automatique désactivée", "automatic verification disabled"),
-            CrcSkip::Size => tr!("au-dessus du seuil de taille", "above the size threshold"),
-            CrcSkip::Budget => tr!("volume à vérifier par archive dépassé", "volume to verify per archive exceeded"),
-            CrcSkip::Unreadable => tr!("lecture impossible ou interrompue pendant l'inventaire", "cannot read, or reading interrupted during the inventory"),
-        }
-    }
-}
-
 /// CRC-32 attendu d'une entrée, et pourquoi il n'a pas été recalculé.
 #[derive(Clone, Copy, Debug)]
 pub struct CrcPending {
@@ -542,8 +528,9 @@ pub fn split_path(raw: &str) -> Vec<String> {
     raw.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").map(|p| if p == ".." { "(..)".to_string() } else { printable_name(p) }).collect()
 }
 
-/// Au-delà, l'inventaire d'un conteneur s'arrête (archives piégées).
-pub const MAX_CHILDREN: usize = 250_000;
+/// Au-delà, l'inventaire d'un conteneur s'arrête (archives piégées), et une
+/// anomalie le dit. Un disque de système (image .vmdk, .dd) tient dessous.
+pub const MAX_CHILDREN: usize = 2_000_000;
 
 /// Inventorie un fichier conteneur du volume. Une panique d'un analyseur sur
 /// un fichier piégé devient une erreur.
@@ -634,7 +621,7 @@ pub(crate) fn decoder<'a, R: Read + Send + 'a>(codec: Codec, input: R) -> io::Re
     Ok(match codec {
         Codec::Deflate => Box::new(flate2::read::DeflateDecoder::new(input)),
         Codec::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(input)),
-        Codec::Bzip2 => Box::new(bzip2_rs::DecoderReader::new(input)),
+        Codec::Bzip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(input)),
         Codec::Xz => Box::new(lzma_rust2::XzReader::new(input, true)),
         // Limite en Kio : un dictionnaire démesuré, déclaré par un fichier piégé, est refusé.
         Codec::Lzma => Box::new(lzma_rust2::LzmaReader::new_mem_limit(input, LZMA_MEM_LIMIT_KIB, None).map_err(bad)?),
@@ -714,22 +701,77 @@ struct Cursor {
     reader: Box<dyn Read + Send>,
 }
 
+/// Un enfant greffé : le numéro de sa passe, et son rang dans la passe.
+type ChildKey = (u64, usize);
+
+/// Enfants décodés gardés en mémoire, toutes passes confondues : une grosse
+/// extraction en fait plusieurs, qui se partagent un seul budget.
 #[derive(Default)]
 struct Cache {
-    /// Du moins récent au plus récent.
-    items: Vec<(usize, Arc<Vec<u8>>)>,
+    /// Le contenu, et son dernier usage.
+    items: HashMap<ChildKey, (Arc<Vec<u8>>, u64)>,
+    /// Du moins récent au plus récent : (dernier usage, enfant).
+    order: BTreeMap<u64, ChildKey>,
+    clock: u64,
     bytes: usize,
+}
+
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+
+impl Cache {
+    fn get(&mut self, key: ChildKey) -> Option<Arc<Vec<u8>>> {
+        let (data, used) = self.items.get_mut(&key)?;
+        self.order.remove(used);
+        self.clock += 1;
+        *used = self.clock;
+        self.order.insert(self.clock, key);
+        Some(data.clone())
+    }
+
+    fn put(&mut self, key: ChildKey, data: Arc<Vec<u8>>) {
+        self.remove(key);
+        self.clock += 1;
+        self.bytes += data.len();
+        self.items.insert(key, (data, self.clock));
+        self.order.insert(self.clock, key);
+        while self.bytes > CACHE_BUDGET && self.items.len() > 1 {
+            let Some((_, &old)) = self.order.first_key_value() else { break };
+            self.remove(old);
+        }
+    }
+
+    fn remove(&mut self, key: ChildKey) {
+        if let Some((data, used)) = self.items.remove(&key) {
+            self.bytes -= data.len();
+            self.order.remove(&used);
+        }
+    }
 }
 
 /// Lecteur des enfants greffés lors d'une passe. Les autres clés sont celles
 /// du volume d'avant (système de fichiers, passes précédentes) : elles lui sont
 /// transmises.
 struct Embedded {
+    round: u64,
     prefix: String,
+    /// Le volume d'avant, réduit aux conteneurs dont les enfants se lisent :
+    /// garder tout son catalogue, passe après passe, multiplierait la mémoire
+    /// occupée par le nombre de passes.
     base: Arc<Volume>,
+    /// `parent` : numéro du conteneur dans `base`.
     entries: Vec<Entry>,
-    cache: Mutex<Cache>,
     cursors: Mutex<Vec<Cursor>>,
+}
+
+impl Drop for Embedded {
+    fn drop(&mut self) {
+        if let Ok(mut c) = CACHE.lock() {
+            let mine: Vec<ChildKey> = c.items.keys().filter(|k| k.0 == self.round).copied().collect();
+            for k in mine {
+                c.remove(k);
+            }
+        }
+    }
 }
 
 static NEXT_ROUND: AtomicU64 = AtomicU64::new(1);
@@ -739,13 +781,8 @@ const EMBED_KEY: &str = "\u{1F}c";
 
 impl Embedded {
     fn whole(&self, idx: usize) -> io::Result<Arc<Vec<u8>>> {
-        if let Ok(mut c) = self.cache.lock() {
-            if let Some(p) = c.items.iter().position(|e| e.0 == idx) {
-                let item = c.items.remove(p);
-                let data = item.1.clone();
-                c.items.push(item);
-                return Ok(data);
-            }
+        if let Some(data) = CACHE.lock().ok().and_then(|mut c| c.get((self.round, idx))) {
+            return Ok(data);
         }
         let e = &self.entries[idx];
         let data = match &e.how {
@@ -772,13 +809,8 @@ impl Embedded {
             }
         };
         let data = Arc::new(data);
-        if let Ok(mut c) = self.cache.lock() {
-            c.bytes += data.len();
-            c.items.push((idx, data.clone()));
-            while c.bytes > CACHE_BUDGET && c.items.len() > 1 {
-                let old = c.items.remove(0);
-                c.bytes -= old.1.len();
-            }
+        if let Ok(mut c) = CACHE.lock() {
+            c.put((self.round, idx), data.clone());
         }
         Ok(data)
     }
@@ -980,7 +1012,7 @@ impl Embedded {
     }
 
     fn cached(&self, idx: usize) -> bool {
-        self.cache.lock().is_ok_and(|c| c.items.iter().any(|e| e.0 == idx))
+        CACHE.lock().is_ok_and(|c| c.items.contains_key(&(self.round, idx)))
     }
 }
 
@@ -1007,15 +1039,32 @@ fn sub_runs(runs: &[Run], mut offset: u64, mut len: u64, out: &mut Vec<Run>) {
     }
 }
 
-/// Greffe les inventaires sur une copie du volume : chaque enfant devient un
-/// nœud virtuel sous son conteneur. Rend le volume et les nœuds ajoutés.
-fn graft(base: &Arc<Volume>, listings: Vec<(u32, Listing)>) -> (Volume, Vec<u32>, Vec<(u32, u64, CrcPending)>) {
-    let mut catalog = Catalog { nodes: base.catalog.nodes.clone(), children: Vec::new() };
-    let first = catalog.nodes.len() as u32;
-    let prefix = format!("{EMBED_KEY}{}:", NEXT_ROUND.fetch_add(1, Ordering::Relaxed));
+/// Les nœuds que donnent des inventaires, prêts à être ajoutés au volume.
+struct Greffe {
+    nodes: Vec<Node>,
+    /// Par inventaire, dans l'ordre : numéros des nœuds ajoutés, `début..fin`.
+    bornes: Vec<(u32, u32)>,
+    pending: Vec<(u32, u64, CrcPending)>,
+    /// Lecteur de ces enfants ; `None` : aucun n'en a besoin.
+    external: Option<Arc<dyn ExternalData>>,
+}
+
+/// Prépare la greffe des inventaires : chaque enfant devient un nœud virtuel
+/// sous son conteneur. Le volume n'est pas touché.
+fn prepare(base: &Volume, listings: Vec<(u32, Listing)>) -> Greffe {
+    let first = base.catalog.nodes.len() as u32;
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut bornes = Vec::with_capacity(listings.len());
+    let round = NEXT_ROUND.fetch_add(1, Ordering::Relaxed);
+    let prefix = format!("{EMBED_KEY}{round}:");
     let mut entries: Vec<Entry> = Vec::new();
     let mut pending: Vec<(u32, u64, CrcPending)> = Vec::new();
+    fn add(nodes: &mut Vec<Node>, first: u32, n: Node) -> u32 {
+        nodes.push(n);
+        first + nodes.len() as u32 - 1
+    }
     for (parent, listing) in listings {
+        let debut = first + nodes.len() as u32;
         let parent_len = base.data_len(parent);
         let parent_data = base.node(parent).data.clone();
         let mut dirs: HashMap<(u32, String), u32> = HashMap::new();
@@ -1035,7 +1084,7 @@ fn graft(base: &Arc<Volume>, listings: Vec<(u32, Listing)>) -> (Volume, Vec<u32>
                     None => {
                         let mut n = Node::dir(at, part.clone(), Status::Virtual);
                         n.flags = F_EMBEDDED;
-                        let d = catalog.add(n);
+                        let d = add(&mut nodes, first, n);
                         dirs.insert((at, part.clone()), d);
                         d
                     }
@@ -1043,7 +1092,8 @@ fn graft(base: &Arc<Volume>, listings: Vec<(u32, Listing)>) -> (Volume, Vec<u32>
             }
             if child.is_dir {
                 // Entrée « dossier » explicite : ses dates.
-                let n = &mut catalog.nodes[at as usize];
+                // Un dossier créé par cette greffe : le chemin a au moins un élément.
+                let n = &mut nodes[(at - first) as usize];
                 n.created = child.created.or(n.created);
                 n.modified = child.modified.or(n.modified);
                 n.accessed = child.accessed.or(n.accessed);
@@ -1109,36 +1159,40 @@ fn graft(base: &Arc<Volume>, listings: Vec<(u32, Listing)>) -> (Volume, Vec<u32>
             // Rang de l'entrée dans le conteneur, à partir de 1.
             node.fs_ref = rank as u64 + 1;
             node.data = data;
-            let id = catalog.add(node);
+            let id = add(&mut nodes, first, node);
             if let Some(p) = child.crc_pending {
                 pending.push((id, size, p));
             }
         }
+        bornes.push((debut, first + nodes.len() as u32));
     }
-    catalog.finish();
-    let fresh: Vec<u32> = (first..catalog.nodes.len() as u32).collect();
-    let external: Option<Box<dyn ExternalData>> = if entries.is_empty() {
-        // Aucun lecteur propre à cette passe : celui d'avant suffit.
-        base.external.as_ref().map(|_| Box::new(Passthrough(base.clone())) as Box<dyn ExternalData>)
-    } else {
-        Some(Box::new(Embedded { prefix, base: base.clone(), entries, cache: Mutex::default(), cursors: Mutex::default() }))
-    };
-    (base.derive(catalog, external), fresh, pending)
+    // Aucun lecteur propre à cette passe : celui d'avant suffit.
+    let external: Option<Arc<dyn ExternalData>> = (!entries.is_empty()).then(|| {
+        let mut parents: Vec<u32> = entries.iter().map(|e| e.parent).collect();
+        parents.sort_unstable();
+        parents.dedup();
+        for e in &mut entries {
+            // Toujours trouvé : la liste vient d'eux. Rang + 1, le numéro dans le volume réduit.
+            e.parent = parents.partition_point(|&p| p < e.parent) as u32 + 1;
+        }
+        Arc::new(Embedded { round, prefix, base: base.reduced(&parents), entries, cursors: Mutex::default() }) as Arc<dyn ExternalData>
+    });
+    Greffe { nodes, bornes, pending, external }
 }
 
-/// Lecture déléguée au volume d'avant la greffe.
-struct Passthrough(Arc<Volume>);
-
-impl ExternalData for Passthrough {
-    fn read_at(&self, key: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        match &self.0.external {
-            Some(ext) => ext.read_at(key, offset, buf),
-            None => Ok(0),
-        }
-    }
-    fn missing(&self, key: &str, offset: u64, len: u64) -> u64 {
-        self.0.external.as_ref().map_or(len, |ext| ext.missing(key, offset, len))
-    }
+/// Le volume, augmenté des nœuds préparés. Les numéros des nœuds existants ne
+/// changent pas. Un volume que personne d'autre ne tient (celui d'une greffe
+/// précédente) est repris sans être recopié.
+fn graft(base: Arc<Volume>, added: Vec<Node>, external: Option<Arc<dyn ExternalData>>) -> Volume {
+    let external = external.or_else(|| base.external.clone());
+    let (mut nodes, shell) = match Arc::try_unwrap(base) {
+        Ok(mut v) => (std::mem::take(&mut v.catalog.nodes), v),
+        Err(b) => (b.catalog.nodes.clone(), b.derive(Catalog::default(), None)),
+    };
+    nodes.extend(added);
+    let mut catalog = Catalog { nodes, children: Vec::new() };
+    catalog.finish();
+    Volume { catalog, external, ..shell }
 }
 
 // --------------------------------------------------------------- extraction
@@ -1230,8 +1284,17 @@ pub struct Options {
     /// Ouvrir aussi les documents (bureautique, RTF, PDF) : images, pièces
     /// jointes, objets incorporés, parties internes. Vrai par défaut.
     pub documents: bool,
-    /// Au-delà, plus aucun enfant n'est ajouté (archives piégées).
-    pub max_total: usize,
+    /// Objets enfants qu'un même fichier de départ peut donner, à toute
+    /// profondeur, avant d'être tenu pour une archive piégée (« bombe ») : les
+    /// conteneurs qu'il contient encore ne sont alors plus ouverts, et les
+    /// autres fichiers continuent d'être extraits. Un gros fichier a droit à
+    /// davantage : un objet pour `BYTES_PER_CHILD` octets. Il n'y a pas de
+    /// limite au nombre total d'objets enfants d'une extraction.
+    pub max_per_target: usize,
+    /// Objets inventoriés mis en attente avant d'être rangés dans
+    /// l'arborescence : au moins autant, et au moins un quart du catalogue
+    /// (chaque rangement le parcourt en entier). Ne change pas le résultat.
+    pub batch: usize,
     /// Entrées d'archive dont le CRC-32 est recalculé pendant l'inventaire.
     pub crc: CrcPolicy,
     /// Mots de passe essayés sur les archives chiffrées.
@@ -1240,7 +1303,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { recursive: true, max_depth: 8, documents: true, max_total: 2_000_000, crc: CrcPolicy::Max(CrcPolicy::DEFAULT_MAX), passwords: Passwords::default() }
+        Options { recursive: true, max_depth: 8, documents: true, max_per_target: 2_000_000, batch: 500_000, crc: CrcPolicy::Max(CrcPolicy::DEFAULT_MAX), passwords: Passwords::default() }
     }
 }
 
@@ -1255,8 +1318,9 @@ pub struct Report {
     /// Conteneurs illisibles ou anomalies, avec leur chemin.
     pub problems: Vec<String>,
     pub interrupted: bool,
-    /// La limite d'objets a été atteinte.
-    pub capped: bool,
+    /// Extraction arrêtée avant la fin parce que la mémoire du poste était
+    /// presque pleine : (occupée par OExplore, mémoire vive du poste).
+    pub memory_full: Option<(u64, u64)>,
     /// Entrées dont le CRC-32 n'a pas été recalculé : à vérifier à la demande.
     pub unverified: Vec<Unverified>,
     /// Chaque conteneur extrait : où il est, son format et le nombre d'objets enfants.
@@ -1299,8 +1363,8 @@ impl Report {
         if !self.problems.is_empty() {
             s.push_str(&trf!(" ; {} anomalie(s)", "; {} anomaly(ies)", self.problems.len()));
         }
-        if self.capped {
-            s.push_str(tr!(" ; limite d'objets atteinte, extraction arrêtée", "; object limit reached, extraction stopped"));
+        if self.memory_full.is_some() {
+            s.push_str(tr!(" ; arrêtée avant la fin, mémoire du poste presque pleine", "; stopped before the end, this computer's memory almost full"));
         }
         if self.interrupted {
             s.push_str(tr!(" ; interrompue", "; interrupted"));
@@ -1328,7 +1392,7 @@ fn wanted(vol: &Volume, id: u32, opts: &Options) -> Option<(Option<Format>, Vec<
     // L'identification complète, celle du traitement « Identifier les types » :
     // répertoire d'un ZIP ou d'un fichier OLE lu au besoin (un DOCX dont `word/`
     // est loin reste un document), signatures lointaines (ISO, VHD fixe, DMG).
-    let ident = crate::sig::identify_head_in(vol, id, &head);
+    let ident = crate::sig::identify_start_in(vol, id, &head);
     let format = detect_node(vol, id, &head, &ext).or_else(|| disk_format(vol, id, &ident));
     // Thumbs.db est un fichier OLE, mais une base de miniatures, pas un document.
     let document = is_document_container(&ident) && !is_database_container(&ident, &ext);
@@ -1355,99 +1419,190 @@ fn examine(vol: &Arc<Volume>, id: u32, opts: &Options, extra: Extra, cancel: &At
     .unwrap_or_else(|_| Some(Err(tr!("structure incohérente : la lecture a été interrompue", "inconsistent structure: reading was interrupted").into())))
 }
 
+/// Octets du fichier de départ pour un objet enfant : au-dessous de ce rapport
+/// (et passé `Options::max_per_target`), il donne plus d'objets que sa taille
+/// n'en explique. Une entrée d'archive coûte au moins une centaine d'octets.
+const BYTES_PER_CHILD: u64 = 64;
+
+/// Un fichier à examiner : volume, nœud, et rang du fichier de départ dont il est tiré.
+type Cible = (usize, u32, usize);
+
+/// Extraction en cours : la preuve augmentée au fur et à mesure.
+struct Extraction {
+    volumes: Vec<Arc<Volume>>,
+    changed: bool,
+    report: Report,
+    fresh: Vec<(usize, u32)>,
+    /// Par volume : inventaires pas encore rangés, avec leur fichier de départ.
+    waiting: BTreeMap<usize, Vec<(u32, usize, Listing)>>,
+    /// Objets de `waiting`.
+    count: usize,
+}
+
+impl Extraction {
+    /// Range les inventaires en attente dans l'arborescence ; les fichiers
+    /// ajoutés sont à examiner à leur tour (`next`).
+    fn settle(&mut self, next: &mut Vec<Cible>, progress: Progress) {
+        self.count = 0;
+        for (v, list) in std::mem::take(&mut self.waiting) {
+            progress(tr!("Rangement des objets enfants dans l'arborescence", "Placing child objects in the tree"), 0, 0);
+            let mut origins = Vec::with_capacity(list.len());
+            let mut listings = Vec::with_capacity(list.len());
+            for (id, origin, l) in list {
+                origins.push((id, origin));
+                listings.push((id, l));
+            }
+            let base = self.volumes[v].clone();
+            // Les nœuds sont numérotés sur 32 bits : chaque objet en crée un, et au plus un dossier par élément de son chemin.
+            let most: usize = listings.iter().flat_map(|(_, l)| &l.children).map(|c| c.path.len()).sum();
+            let fits = base.catalog.nodes.len().saturating_add(most) < u32::MAX as usize;
+            let ready = fits.then(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(&base, listings))).ok()).flatten();
+            let Some(g) = ready else {
+                // Ne devrait jamais arriver ; le volume reste tel qu'il était.
+                for (id, _) in origins {
+                    self.report.problems.push(trf!("{}{} : rangement des objets enfants impossible", "{}{}: cannot place the child objects", base.place(), base.catalog.path(id)));
+                }
+                continue;
+            };
+            self.report.unverified.extend(g.pending.into_iter().map(|(node, size, pending)| Unverified { vol: v, node, size, pending }));
+            let first = base.catalog.nodes.len() as u32;
+            for (&(_, origin), &(a, b)) in origins.iter().zip(&g.bornes) {
+                for id in (a..b).filter(|&id| !g.nodes[(id - first) as usize].is_dir) {
+                    self.fresh.push((v, id));
+                    next.push((v, id, origin));
+                }
+            }
+            // La référence de la liste est rendue : le volume d'une greffe
+            // précédente, que rien d'autre ne tient, est repris sans copie.
+            let slot = std::mem::replace(&mut self.volumes[v], Arc::new(base.derive(Catalog::default(), None)));
+            drop(base);
+            self.volumes[v] = Arc::new(graft(slot, g.nodes, g.external));
+            self.changed = true;
+        }
+    }
+}
+
 /// Extrait les objets enfants des fichiers `targets` (et, si demandé, des
 /// conteneurs qu'ils contiennent). La preuve n'est pas modifiée : le résultat
 /// est une nouvelle `Evidence` où chaque conteneur porte ses enfants. Un
 /// conteneur déjà extrait ne l'est pas deux fois. `current` est prévenu de
 /// chaque fichier avant son examen, `progress` de l'avancement.
+///
+/// Le nombre d'objets extraits n'est pas limité : seuls le sont ceux d'une
+/// archive piégée (`Options::max_per_target`), et l'extraction s'arrête, en
+/// gardant ce qu'elle a fait, quand la mémoire du poste est presque pleine.
+///
+/// Les fichiers sont examinés sur plusieurs fils, si le réglage le permet ;
+/// leurs résultats sont rangés dans l'ordre, un par un (voir `avance`) : les
+/// objets portent les mêmes numéros que sur un seul fil.
 pub fn expand(ev: &Evidence, targets: &[(usize, u32)], opts: &Options, extra: Extra, cancel: &AtomicBool, progress: Progress, current: Current) -> Expanded {
-    let mut report = Report::default();
-    let mut volumes: Vec<Arc<Volume>> = ev.volumes.clone();
-    let mut changed = false;
-    let mut fresh: Vec<(usize, u32)> = Vec::new();
-    let mut todo: Vec<(usize, u32)> = targets.to_vec();
+    let mut x = Extraction { volumes: ev.volumes.clone(), changed: false, report: Report::default(), fresh: Vec::new(), waiting: BTreeMap::new(), count: 0 };
+    let mut todo: Vec<Cible> = targets.iter().enumerate().map(|(i, &(v, id))| (v, id, i)).collect();
+    // Objets enfants déjà tirés de chaque fichier de départ, à toute profondeur.
+    let mut drawn: Vec<usize> = vec![0; targets.len()];
+    let trapped = |n: usize, origin: usize| n > opts.max_per_target && n as u64 > ev.volumes[targets[origin].0].data_len(targets[origin].1) / BYTES_PER_CHILD;
+    let mut traps: BTreeSet<usize> = BTreeSet::new();
     let mut formats: HashMap<&'static str, usize> = HashMap::new();
     for depth in 0..opts.max_depth.max(1) {
         if todo.is_empty() || cancel.load(Ordering::Relaxed) {
             break;
         }
-        // Par volume : les inventaires de la passe.
-        let mut by_vol: HashMap<usize, Vec<(u32, Listing)>> = HashMap::new();
+        let mut next: Vec<Cible> = Vec::new();
         let total = todo.len() as u64;
         let label = if depth == 0 { tr!("Extraction des objets enfants", "Child object extraction").to_string() } else { trf!("Extraction des objets enfants, niveau {}", "Child object extraction, level {}", depth + 1) };
-        for (i, &(v, id)) in todo.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                report.interrupted = true;
-                break;
-            }
-            progress(&label, i as u64, total);
-            let vol = &volumes[v];
-            current(vol, id);
-            let result = examine(vol, id, opts, extra, cancel);
-            let place = || format!("{}{}", vol.place(), vol.catalog.path(id));
-            match result {
-                None => {}
-                // Arrêt demandé pendant l'inventaire : ce n'est pas une anomalie du fichier.
-                Some(Err(_)) if cancel.load(Ordering::Relaxed) => {
-                    report.interrupted = true;
+        // Ce que les examens lisent : les volumes tels qu'ils sont rangés à cet instant.
+        let volumes = RwLock::new(x.volumes.clone());
+        let examiner = |i: usize| {
+            let (v, id, _) = todo[i];
+            let vol = volumes.read().unwrap_or_else(|e| e.into_inner())[v].clone();
+            current(&vol, id);
+            examine(&vol, id, opts, extra, cancel)
+        };
+        avance::avec(crate::limits::threads(), todo.len(), &examiner, |examens| {
+            for (i, &(v, id, origin)) in todo.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    x.report.interrupted = true;
                     break;
                 }
-                Some(Err(e)) => {
-                    if e.starts_with(locked()) {
-                        report.locked.push((v, id));
-                    }
-                    report.problems.push(trf!("{} : {e}", "{}: {e}", place()));
+                if trapped(drawn[origin], origin) {
+                    traps.insert(origin);
+                    continue;
                 }
-                Some(Ok(mut l)) => {
-                    for n in l.notes.drain(..) {
-                        if n.starts_with(sealed()) {
-                            report.sealed.push((v, id));
-                        }
-                        report.problems.push(trf!("{} : {n}", "{}: {n}", place()));
-                    }
-                    if l.children.is_empty() {
-                        continue;
-                    }
-                    if report.children + l.children.len() > opts.max_total {
-                        report.capped = true;
+                progress(&label, i as u64, total);
+                let result = examens.prendre(i);
+                let vol = &x.volumes[v];
+                // Désigné deux fois, et rangé entre-temps : ses objets y sont déjà.
+                if !vol.catalog.children(id).is_empty() {
+                    continue;
+                }
+                let place = || format!("{}{}", vol.place(), vol.catalog.path(id));
+                match result {
+                    None => {}
+                    // Arrêt demandé pendant l'inventaire : ce n'est pas une anomalie du fichier.
+                    Some(Err(_)) if cancel.load(Ordering::Relaxed) => {
+                        x.report.interrupted = true;
                         break;
                     }
-                    report.containers += 1;
-                    report.children += l.children.len();
-                    report.extracted.push(Extracted { vol: v, node: id, format: l.format, children: l.children.len() });
-                    *formats.entry(l.format).or_default() += 1;
-                    by_vol.entry(v).or_default().push((id, l));
+                    Some(Err(e)) => {
+                        if e.starts_with(locked()) {
+                            x.report.locked.push((v, id));
+                        }
+                        x.report.problems.push(trf!("{} : {e}", "{}: {e}", place()));
+                    }
+                    Some(Ok(mut l)) => {
+                        for n in l.notes.drain(..) {
+                            if n.starts_with(sealed()) {
+                                x.report.sealed.push((v, id));
+                            }
+                            x.report.problems.push(trf!("{} : {n}", "{}: {n}", place()));
+                        }
+                        if l.children.is_empty() {
+                            continue;
+                        }
+                        let n = l.children.len();
+                        drawn[origin] += n;
+                        x.report.containers += 1;
+                        x.report.children += n;
+                        x.report.extracted.push(Extracted { vol: v, node: id, format: l.format, children: n });
+                        *formats.entry(l.format).or_default() += 1;
+                        x.count += n;
+                        x.waiting.entry(v).or_default().push((id, origin, l));
+                        if x.count >= opts.batch.max(x.volumes.iter().map(|v| v.catalog.nodes.len()).sum::<usize>() / 4) {
+                            // Le rangement reprend les volumes sans les copier si rien d'autre ne les tient.
+                            let _repos = examens.repos();
+                            let mut volumes = volumes.write().unwrap_or_else(|e| e.into_inner());
+                            volumes.clear();
+                            x.settle(&mut next, progress);
+                            volumes.clone_from(&x.volumes);
+                        }
+                        if let Some(full) = crate::limits::almost_full() {
+                            x.report.memory_full = Some(full);
+                            break;
+                        }
+                    }
                 }
             }
-        }
+        });
+        drop(volumes);
         progress(&label, total, total);
-        let mut next = Vec::new();
-        for (v, listings) in by_vol {
-            progress(tr!("Rangement des objets enfants dans l'arborescence", "Placing child objects in the tree"), 0, 0);
-            let names: Vec<u32> = listings.iter().map(|l| l.0).collect();
-            let base = volumes[v].clone();
-            let Ok((grafted, added, pending)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| graft(&base, listings))) else {
-                // Ne devrait jamais arriver ; le volume reste tel qu'il était.
-                for id in names {
-                    report.problems.push(trf!("{}{} : rangement des objets enfants impossible", "{}{}: cannot place the child objects", base.place(), base.catalog.path(id)));
-                }
-                continue;
-            };
-            report.unverified.extend(pending.into_iter().map(|(node, size, pending)| Unverified { vol: v, node, size, pending }));
-            for id in added {
-                if !grafted.node(id).is_dir {
-                    fresh.push((v, id));
-                    next.push((v, id));
-                }
-            }
-            volumes[v] = Arc::new(grafted);
-            changed = true;
-        }
-        if report.capped || report.interrupted || !opts.recursive {
+        x.settle(&mut next, progress);
+        if x.report.memory_full.is_some() || x.report.interrupted || !opts.recursive {
             break;
         }
         todo = next;
     }
+    for origin in traps {
+        let (v, id) = targets[origin];
+        let vol = &ev.volumes[v];
+        x.report.problems.push(trf!(
+            "{}{} : {} objets enfants tirés de ce seul fichier ({}), bien plus que sa taille ne l'explique : archive piégée ? Les conteneurs qu'il contient encore n'ont pas été ouverts ; pour les ouvrir, lancez l'extraction sur eux.", "{}{}: {} child objects drawn from this single file ({}), far more than its size explains: booby-trapped archive? The containers it still holds were not opened; to open them, run the extraction on them.",
+            vol.place(),
+            vol.catalog.path(id),
+            drawn[origin],
+            crate::catalog::fmt_size(vol.data_len(id))
+        ));
+    }
+    let Extraction { volumes, changed, mut report, fresh, .. } = x;
     report.formats = formats.into_iter().collect();
     report.formats.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     let ev = changed.then(|| ev.with_volumes(volumes));
@@ -1494,8 +1649,7 @@ pub fn flag_nodes(ev: &Evidence, items: &[(usize, u32)], flag: u32) -> Option<Ev
             }
         }
         catalog.finish();
-        let external: Option<Box<dyn ExternalData>> = base.external.as_ref().map(|_| Box::new(Passthrough(base.clone())) as Box<dyn ExternalData>);
-        *slot = Arc::new(base.derive(catalog, external));
+        *slot = Arc::new(base.derive(catalog, base.external.clone()));
         changed = true;
     }
     changed.then(|| ev.with_volumes(volumes))
@@ -1505,5 +1659,5 @@ pub fn flag_nodes(ev: &Evidence, items: &[(usize, u32)], flag: u32) -> Option<Ev
 /// en-tête), sans rien extraire.
 pub fn is_container(vol: &Volume, id: u32) -> bool {
     let node = vol.node(id);
-    !node.is_dir && vol.read_head(id, HEAD).ok().is_some_and(|h| detect_node(vol, id, &h, &node.ext()).is_some() || disk_format(vol, id, &crate::sig::identify_head_in(vol, id, &h)).is_some())
+    !node.is_dir && vol.read_head(id, HEAD).ok().is_some_and(|h| detect_node(vol, id, &h, &node.ext()).is_some() || disk_format(vol, id, &crate::sig::identify_start_in(vol, id, &h)).is_some())
 }

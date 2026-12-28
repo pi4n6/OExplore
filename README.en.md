@@ -15,7 +15,7 @@ modified.
 
 ![OExplore: an NTFS image, with the file list, the MFT properties and the hash log](docs/capture.png)
 
-> **Status: version 0.2.1, under development.** OExplore has not yet been
+> **Status: version 0.3.0, under development.** OExplore has not yet been
 > validated by a laboratory. Before using it in a case, compare its results
 > with those of a reference tool (see [Limitations](#limitations)).
 
@@ -65,14 +65,17 @@ modified.
 | Type | Formats |
 |---|---|
 | Raw images | dd, raw, img, bin; split series (`.001`, `.aa`…) |
-| Forensic images | E01 (EnCase, EWF), with its metadata and hashes; AFF4 (physical and logical) |
+| Forensic images | E01 and Ex01 (EnCase, FTK Imager, SMART), with their metadata, their hashes and the checksum of each chunk; AFF4 (physical and logical) |
 | Virtual disks | VHD (fixed, dynamic), VHDX, VMDK (sparse, flat, streamOptimized), QCOW2 (v2, v3, zlib, zstd), VDI, DMG (compressed UDIF) |
 | Optical media | ISO 9660 (Joliet, Rock Ridge, El Torito), hybrid images |
-| Examiner's machine | disk or volume read live, read-only; folder read at low level; folder read in logical mode, through the OS |
+| Examiner's machine | disk or volume read live, read-only; folder read at low level; folder read in logical mode, through the OS, without downloading online-only files (OneDrive, iCloud) |
 
 ### Volumes and file systems
 
-- **MBR**, **GPT** and **APM** partition tables; unpartitioned areas.
+- **MBR**, **GPT** and **APM** partition tables, Windows dynamic disks (LDM);
+  leftovers of an earlier partitioning reported.
+- **Hidden spaces**: areas outside the partitions, and room left after the end
+  of a file system or an ISO, shown as volumes and searched by carving.
 - **NTFS**: `$FILE_NAME`, hard links, alternate data streams, `$I30` and MFT
   slack, `$UsnJrnl`, LZNT1 and WOF (CompactOS) compression, owner (SID),
   `$MFTMirr` fallback.
@@ -80,7 +83,8 @@ modified.
   files and comparison of the FAT copies.
 - **ext2/3/4**: extents, htree, extended attributes, checksums, owner and
   permissions.
-- **HFS+** and **APFS** (containers, volumes, decmpfs compression).
+- **HFS+** and **APFS**: containers, volumes, decmpfs compression, extended
+  attributes (origin of a download, quarantine…).
 - Deleted files, orphans and unallocated space, wherever the file system
   allows.
 
@@ -134,7 +138,8 @@ writing anything, at any depth:
   with those stored in the image; imported hash sets (NSRL, files of
   interest).
 - **Entropy**: detection of encrypted files.
-- **Carving**: structure-based recovery, with one validator per format.
+- **Carving**: structure-based recovery of every format recognized by its
+  content, with one validator per format.
   Nothing is repaired or guessed, and every recovered file carries its
   reliability.
 - **Icon and logo detection**, to hide them from view.
@@ -157,10 +162,10 @@ writing anything, at any depth:
 ### Examination workflow
 
 - **Tags** on files and folders (Ctrl+1 to Ctrl+9).
-- **Cases** saved and reloaded: the evidence is checked, then all results are
-  restored.
-- **Examination report** in PDF or HTML, of the tagged items, with a copy of
-  their files.
+- **Cases** saved and reloaded, under their procedure and case numbers: the
+  evidence is checked, then all results are restored.
+- **Examination report** in PDF or HTML: the evidence, the processing carried
+  out and what was not, the tagged items, with a copy of their files.
 - **Export** of selected items, flat or with the folder tree, with a CSV of
   the displayed columns and the SHA-256 of each copy; item lists as CSV or
   bodyfile (The Sleuth Kit, mactime).
@@ -170,7 +175,7 @@ writing anything, at any depth:
 
 - **Read-only.** Evidence and live disks are only opened for reading. Every
   write destination (export, carving, report) is checked: never onto the
-  evidence, never onto the examined medium.
+  evidence, never onto the examined medium, symbolic and hard links included.
 - **Nothing is overwritten.** An existing exported file or manifest is kept;
   the copy gets another name.
 - **No invented bytes.** An incomplete read (truncated image, unreadable
@@ -321,7 +326,7 @@ stored ones.
 
 ## Quality and validation
 
-- **713 tests**, many of them on disk images and videos made with reference
+- **806 tests**, many of them on disk images and videos made with reference
   tools (mkntfs, mke2fs, mtools, cryptsetup, qemu-img, genisoimage, xorriso,
   ffmpeg, x264, JM…), whose expected values were taken from The Sleuth Kit,
   ntfs-3g, qemu-img or ffmpeg. The scripts that make them are in
@@ -339,15 +344,21 @@ stored ones.
 ```sh
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo deny check
+outils/dependances.sh   # cargo deny, one system at a time
 cargo +nightly fuzz run systemes_de_fichiers   # cargo install cargo-fuzz
 ```
 
 ## Limitations
 
-- **Not supported**: volume shadow copies (VSS), BitLocker unlocking (logical
-  mode only), UDF traversal (recognized only), LVM, RAID, XFS, Btrfs, jbd2
-  journal, ESE log replay.
+- **Not supported**: L01, Lx01, AD1 and pre-AFF4 AFF images (refused, with what
+  to do instead), volume shadow copies (VSS), BitLocker unlocking (logical mode
+  only), UDF traversal (recognized only), LVM, RAID, XFS, Btrfs, ReFS, F2FS,
+  jbd2 journal, ESE log replay. In archives, Deflate64 (ZIP and 7-Zip)
+  and PPMd (ZIP) are not decompressed: the files concerned are listed, and the
+  archive is flagged.
+- **Linux**: the interface cannot be read by screen readers (Orca). The module
+  that allowed it gave every program of the session access to the displayed
+  text; it is still present on Windows and macOS.
 - **Windows and macOS**: development and testing happen mostly on Linux. On
   Windows and macOS, continuous integration builds OExplore and runs its
   tests.

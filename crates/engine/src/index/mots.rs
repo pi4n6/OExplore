@@ -101,15 +101,6 @@ pub fn plier(c: char, out: &mut String) {
     }
 }
 
-/// Forme indexée d'un texte entier (un mot, en principe).
-pub fn forme(texte: &str) -> String {
-    let mut out = String::with_capacity(texte.len());
-    for c in texte.chars() {
-        plier(c, &mut out);
-    }
-    out
-}
-
 /// Caractère qui fait partie d'un mot. Les signes diacritiques combinants
 /// prolongent le mot de la lettre qui les précède.
 fn de_mot(c: char) -> bool {

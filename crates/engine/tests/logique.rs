@@ -121,3 +121,40 @@ fn flux_alternatifs_sous_windows() {
     assert_eq!(vol.read_head(ads, 64).unwrap(), b"flux cache");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sous Windows, un fichier à l'attribut « hors connexion » (celui que portent,
+/// avec d'autres, les fichiers OneDrive en ligne seulement) est listé, jamais
+/// ouvert : ni pendant le parcours, ni après, s'il l'a reçu depuis.
+#[cfg(windows)]
+#[test]
+fn fichier_en_ligne_jamais_lu() {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use oexplore_engine::catalog::F_ONLINE;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileAttributesW(name: *const u16, attributes: u32) -> i32;
+    }
+    let offline = |p: &Path| {
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY : chemin terminé par un zéro.
+        assert!(unsafe { SetFileAttributesW(wide.as_ptr(), 0x1000) } != 0, "{}", std::io::Error::last_os_error());
+    };
+    let dir = scratch("en-ligne");
+    for n in ["avant.txt", "apres.txt", "local.txt"] {
+        fs::write(dir.join(n), b"contenu").unwrap();
+    }
+    offline(&dir.join("avant.txt"));
+    let ev = open_logical(&dir, &|_, _, _| {}).unwrap();
+    offline(&dir.join("apres.txt"));
+    let vol = &ev.volumes[0];
+    let find = |p: &str| vol.catalog.find_path(p).unwrap_or_else(|| panic!("{p} absent"));
+    assert_eq!(vol.read_head(find("/local.txt"), 100).unwrap(), b"contenu");
+    let avant = find("/avant.txt");
+    assert_eq!((vol.node(avant).flags & F_ONLINE, vol.node(avant).size), (F_ONLINE, 7));
+    assert_eq!(vol.completeness(avant).missing, 7);
+    let e = vol.read_head(find("/apres.txt"), 100).expect_err("remis en ligne depuis le parcours").to_string();
+    assert!(e.contains("contenu en ligne"), "{e}");
+}

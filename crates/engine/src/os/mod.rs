@@ -651,13 +651,6 @@ impl Ctx<'_> {
         Ok(buf)
     }
 
-    /// Les `len` derniers octets (journaux texte volumineux).
-    pub fn read_tail(&self, k: Key, len: usize) -> Result<(Vec<u8>, bool), String> {
-        let size = self.size(k);
-        let start = size.saturating_sub(len as u64);
-        Ok((self.read_part(k, start, len)?, start > 0))
-    }
-
     /// Source d'octets d'un fichier (bases ESE, OLE…).
     pub fn source(&self, k: Key) -> crate::catalog::NodeSource {
         crate::catalog::NodeSource { volume: self.vol(k).clone(), id: k.1 }

@@ -279,18 +279,6 @@ fn readable(b: &[u8]) -> String {
     runs.join(" · ").chars().take(500).collect()
 }
 
-/// Lit le chemin d'exécutable en fin d'un fichier uuidtext (chaîne nul-terminée finale).
-pub fn uuidtext_path(b: &[u8]) -> Option<String> {
-    if b.len() < 16 || le32(b, 0) != 0x66778899 {
-        return None;
-    }
-    // Le chemin est la dernière chaîne ASCII nul-terminée du fichier.
-    let end = b.iter().rposition(|&c| c != 0)? + 1;
-    let start = b[..end].iter().rposition(|&c| c == 0).map(|i| i + 1).unwrap_or(0);
-    let s: String = b[start..end].iter().map(|&c| c as char).collect();
-    (s.starts_with('/') && s.len() > 1).then_some(s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -244,6 +244,125 @@ fn archives_imbriquees_en_mode_logique() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Une extraction n'a plus de limite globale (« Limite d'objets atteinte :
+/// l'extraction s'est arrêtée ») : une archive piégée n'arrête que la fouille
+/// de ses propres conteneurs, les autres fichiers sont extraits à fond.
+/// Une entrée d'archive nommée comme l'espace non alloué est un fichier comme
+/// un autre : typée, et son texte indexé.
+#[test]
+fn entree_nommee_comme_l_espace_non_alloue() {
+    let dir = scratch("homonyme");
+    fs::write(dir.join("a.zip"), zip(&[(oexplore_engine::UNALLOCATED_NAME, b"%PDF-1.4\nrien\n%%EOF\n", false)])).unwrap();
+    let ev = open_logical(&dir, &|_, _, _| {}).unwrap();
+    let ev = expand_all(&ev, &Options::default()).ev.unwrap();
+    let vol = &ev.volumes[0];
+    let id = (1..vol.catalog.nodes.len() as u32).find(|&i| vol.node(i).name == oexplore_engine::UNALLOCATED_NAME).unwrap();
+    assert!(!vol.node(id).is_raw_area() && !oexplore_engine::texte::est_non_alloue(vol, id));
+    assert_eq!(oexplore_engine::sig::identify_in(vol, id).0.type_name(), "PDF");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn archive_piegee_sans_arreter_les_autres() {
+    let dir = scratch("piege");
+    // Douze archives de cent fichiers vides chacune, comprimées dans une seule.
+    let noms: Vec<String> = (0..100).map(|i| format!("{i:03}")).collect();
+    let couche = zip(&noms.iter().map(|n| (n.as_str(), &b""[..], false)).collect::<Vec<_>>());
+    let couches: Vec<String> = (0..12).map(|i| format!("c{i:02}.zip")).collect();
+    let piege = zip(&couches.iter().map(|n| (n.as_str(), &couche[..], true)).collect::<Vec<_>>());
+    assert!(piege.len() / 64 < 300, "{} octets", piege.len());
+    fs::write(dir.join("a-piege.zip"), &piege).unwrap();
+    // Rangée après elle, une archive ordinaire et son contenu imbriqué.
+    let interne = zip(&[("au-fond.txt", b"trouve", true)]);
+    fs::write(dir.join("b-saine.zip"), zip(&[("x/interne.zip", &interne, true), ("y.txt", b"y", false)])).unwrap();
+
+    let ev = open_logical(&dir, &|_, _, _| {}).unwrap();
+    let opts = Options { max_per_target: 300, ..Default::default() };
+    // Le plafond tombe au même endroit quel que soit le nombre de fils : ce qu'un
+    // autre fil a examiné d'avance au-delà n'est pas gardé.
+    for fils in [1, 2, 6] {
+        oexplore_engine::limits::set_threads(fils);
+        let out = expand_all(&ev, &opts);
+        assert_eq!(out.report.children, 12 + 300 + 3, "{fils} fils");
+    }
+    oexplore_engine::limits::set_threads(4);
+    let out = expand_all(&ev, &opts);
+    oexplore_engine::limits::set_threads(0);
+    let ev2 = out.ev.unwrap();
+    let paths = |ev: &Evidence| -> Vec<String> { (1..ev.volumes[0].catalog.nodes.len() as u32).map(|i| ev.volumes[0].catalog.path(i)).collect() };
+    let p = paths(&ev2);
+    assert!(p.contains(&"/b-saine.zip/x/interne.zip/au-fond.txt".to_string()), "l'archive saine est extraite à fond : {}", out.report.summary());
+    // Piège : ses douze couches, puis trois d'entre elles (au-delà de 300), pas les suivantes.
+    assert_eq!(p.iter().filter(|x| x.starts_with("/a-piege.zip/")).count(), 12 + 300);
+    assert!(out.report.problems.iter().any(|x| x.contains("/a-piege.zip") && x.contains("archive piégée ?")), "{:?}", out.report.problems);
+    assert_eq!(out.report.problems.len(), 1);
+    assert!(!out.report.interrupted && out.report.memory_full.is_none());
+
+    // Relancée, l'extraction ouvre ce qui restait : chaque fichier a sa propre mesure.
+    let suite = expand_all(&ev2, &opts);
+    assert_eq!(paths(&suite.ev.unwrap()).iter().filter(|x| x.starts_with("/a-piege.zip/")).count(), 12 + 1200);
+    // Sans piège déclaré, tout vient du premier coup.
+    let tout = expand_all(&ev, &Options::default());
+    assert!(tout.report.problems.is_empty() && tout.report.children == 12 + 1200 + 3, "{}", tout.report.summary());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Les objets sont rangés dans l'arborescence par lots : quelle que soit leur
+/// taille, mêmes éléments, mêmes numéros, mêmes contenus. Et le contenu d'un
+/// objet se lit à travers toutes les passes suivantes, sans que le volume
+/// d'avant chacune reste en mémoire.
+#[test]
+fn rangement_par_lots() {
+    let dir = scratch("lots");
+    for i in 0..6 {
+        let texte = format!("contenu {i} ").repeat(400);
+        let interne = zip(&[("fond.txt", texte.as_bytes(), true), ("brut.txt", texte.as_bytes(), false)]);
+        fs::write(dir.join(format!("{i}.tar.gz")), gzip(&tar(&[("d/interne.zip", &interne), ("d/note.txt", texte.as_bytes())]))).unwrap();
+    }
+    let ev = open_logical(&dir, &|_, _, _| {}).unwrap();
+    let vue = |opts: &Options| -> Vec<(String, Vec<u8>)> {
+        let ev = expand_all(&ev, opts).ev.unwrap();
+        let v = &ev.volumes[0];
+        (1..v.catalog.nodes.len() as u32).map(|i| (v.catalog.path(i), if v.node(i).is_dir { Vec::new() } else { v.read_head(i, usize::MAX).unwrap() })).collect()
+    };
+    let reference = vue(&Options::default());
+    assert!(reference.iter().any(|(p, c)| p == "/3.tar.gz/origine.txt/d/interne.zip/fond.txt" && c.starts_with(b"contenu 3 contenu 3 ")), "{:?}", reference.iter().map(|x| &x.0).collect::<Vec<_>>());
+    for batch in [1, 2, 5] {
+        let mut lots = vue(&Options { batch, ..Default::default() });
+        let mut attendu = reference.clone();
+        lots.sort();
+        attendu.sort();
+        assert_eq!(lots, attendu, "lots de {batch}");
+    }
+    // P3 de la revue du 27 décembre : sur plusieurs fils, les objets portent les
+    // mêmes numéros que sur un seul, quelle que soit la taille des lots.
+    for batch in [1, 3, 50_000] {
+        let opts = Options { batch, ..Default::default() };
+        let sur = |fils: usize| {
+            oexplore_engine::limits::set_threads(fils);
+            let v = vue(&opts);
+            oexplore_engine::limits::set_threads(0);
+            v
+        };
+        let seul = sur(1);
+        for fils in [2, 3, 8] {
+            assert_eq!(sur(fils), seul, "lots de {batch}, {fils} fils");
+        }
+    }
+    // Une passe après l'autre : les lecteurs s'enchaînent.
+    let mut cur = open_logical(&dir, &|_, _, _| {}).unwrap();
+    for _ in 0..4 {
+        if let Some(next) = expand_all(&cur, &Options { recursive: false, ..Default::default() }).ev {
+            cur = next;
+        }
+    }
+    let v = &cur.volumes[0];
+    // (`find_path` ne suit pas les éléments virtuels.)
+    let id = (1..v.catalog.nodes.len() as u32).find(|&i| v.catalog.path(i) == "/5.tar.gz/origine.txt/d/interne.zip/fond.txt").unwrap();
+    assert_eq!(v.read_head(id, 10).unwrap(), b"contenu 5 ");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn enfant_stocke_sur_extents_fragmentes() {
     // Un ZIP coupé en deux fragments du volume, dans le désordre.
@@ -645,17 +764,21 @@ fn arret_demande_pendant_l_extraction() {
     let ev = open_logical(&dir, &|_, _, _| {}).unwrap();
     let vol = &ev.volumes[0];
     let targets: Vec<(usize, u32)> = (1..vol.catalog.nodes.len() as u32).map(|i| (0, i)).collect();
-    let cancel = AtomicBool::new(false);
-    // Arrêt demandé pendant l'examen du deuxième fichier.
-    let count = std::sync::atomic::AtomicUsize::new(0);
-    let current = |_: &Volume, _: u32| {
-        if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    };
-    let out = container::expand(&ev, &targets, &Options::default(), &|_, _, _, _| None, &cancel, &|_, _, _| {}, &current);
-    assert!(out.report.interrupted, "{}", out.report.summary());
-    assert!(out.report.containers <= 2, "{}", out.report.summary());
+    for fils in [1, 4] {
+        oexplore_engine::limits::set_threads(fils);
+        let cancel = AtomicBool::new(false);
+        // Arrêt demandé pendant l'examen du deuxième fichier.
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let current = |_: &Volume, _: u32| {
+            if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let out = container::expand(&ev, &targets, &Options::default(), &|_, _, _, _| None, &cancel, &|_, _, _| {}, &current);
+        oexplore_engine::limits::set_threads(0);
+        assert!(out.report.interrupted, "{}", out.report.summary());
+        assert!(out.report.containers <= 2, "{}", out.report.summary());
+    }
 }
 
 /// ZIP : CRC-32 recalculé (entrée altérée marquée), et entrée cachée hors du
@@ -773,6 +896,53 @@ fn unpack_fixture(dir: &std::path::Path, fixture: &str, name: &str) {
     let mut data = Vec::new();
     flate2::read::GzDecoder::new(fs::File::open(&src).unwrap()).read_to_end(&mut data).unwrap();
     fs::write(dir.join(name), data).unwrap();
+}
+
+/// Un bloc bzip2 plein et incompressible (photos, vidéos) était dit endommagé,
+/// et l'archive ne donnait aucun fichier. `plein.tar.bz2` vient de bzip2 1.0.8.
+#[test]
+fn bzip2_d_un_contenu_incompressible() {
+    const PHOTO: &str = "1956a4f528b80f2710cf7ec6996726b9"; // md5sum de l'original
+    let dir = scratch("bzip2");
+    let packed = fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plein.tar.bz2")).unwrap();
+    let mut tar = Vec::new();
+    std::io::Read::read_to_end(&mut bzip2::read::BzDecoder::new(&packed[..]), &mut tar).unwrap();
+    fs::write(dir.join("photos.tar.bz2"), &packed).unwrap();
+    // Deux flux bout à bout (pbzip2, ou `cat a.bz2 b.bz2`).
+    fs::write(dir.join("double.bz2"), [&packed[..], &packed[..]].concat()).unwrap();
+    // Le même flux dans un ZIP, sous la méthode 12 (bzip2).
+    let mut z = zip(&[("photos.tar", &packed, false)]);
+    let central = z.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    for (method, crc, size) in [(8, 14, 22), (central + 10, central + 16, central + 24)] {
+        z[method..method + 2].copy_from_slice(&12u16.to_le_bytes());
+        z[crc..crc + 4].copy_from_slice(&crc32(&tar).to_le_bytes());
+        z[size..size + 4].copy_from_slice(&(tar.len() as u32).to_le_bytes());
+    }
+    fs::write(dir.join("photos.zip"), z).unwrap();
+
+    let ev = open_logical(&dir, &|_, _, _| {}).unwrap();
+    let out = expand_all(&ev, &Options { recursive: true, ..Options::default() });
+    assert!(out.report.problems.is_empty(), "{:?}", out.report.problems);
+    let ev = out.ev.expect("des enfants ajoutés");
+    let vol = &ev.volumes[0];
+    let hash = |p: &str| {
+        let id = (1..vol.catalog.nodes.len() as u32).find(|&i| vol.catalog.path(i) == p).unwrap_or_else(|| panic!("{p} absent"));
+        let h = oexplore_engine::hash::hash_node(vol, id, &AtomicBool::new(false), &|_, _| {}).unwrap().unwrap();
+        assert!(h.complete(), "{p}");
+        h.md5
+    };
+    assert_eq!(hash("/photos.tar.bz2/photos.tar/photo.bin"), PHOTO);
+    assert_eq!(hash("/photos.zip/photos.tar/photo.bin"), PHOTO);
+    let twice = MemSource(Arc::from([&tar[..], &tar[..]].concat()));
+    let want = oexplore_engine::hash::hash_source(&twice, &AtomicBool::new(false), &|_, _| {}).unwrap().unwrap();
+    assert_eq!(hash("/double.bz2/double"), want.md5);
+
+    // Un flux vraiment coupé reste signalé.
+    let dir = scratch("bzip2-coupe");
+    fs::write(dir.join("coupe.bz2"), &packed[..packed.len() / 2]).unwrap();
+    let ev = open_logical(&dir, &|_, _, _| {}).unwrap();
+    let out = expand_all(&ev, &Options::default());
+    assert!(out.report.problems.iter().any(|p| p.contains("flux endommagé")), "{:?}", out.report.problems);
 }
 
 /// Les images .iso et .dmg rangées dans une preuve sont des conteneurs : leur
@@ -1255,10 +1425,13 @@ fn archives_7z_decodees() {
         vol.read_node(id, 0, &mut buf).map(|n| buf[..n].to_vec())
     };
     let notes = b"Compte rendu d'audition, 3 mars.\n".repeat(4);
-    for a in ["lzma2", "ppmd", "deflate", "bcj"] {
+    for a in ["lzma2", "ppmd", "deflate", "bzip2", "bcj"] {
         assert_eq!(read(&format!("/{a}.7z/notes.txt")).unwrap(), notes, "{a}");
         assert_eq!(read(&format!("/{a}.7z/dossier/rapport.csv")).unwrap(), b"date;lieu;montant\n2024-03-01;Lyon;17\n", "{a}");
     }
+    // Méthode qu'aucun décodeur ne connaît : les entrées sont listées, et c'est dit d'emblée.
+    assert!(read("/deflate64.7z/notes.txt").is_err());
+    assert!(out.report.problems.iter().any(|p| p.contains("/deflate64.7z : méthode(s) de compression non prise(s) en charge (Deflate64)")), "{:?}", out.report.problems);
     // Sans mot de passe, contenu chiffré : les entrées et leur taille sont connues,
     // leur contenu refusé, sans panique ; l'archive est signalée.
     assert_eq!(vol.data_len(find("/chiffre.7z/notes.txt")), notes.len() as u64);
@@ -1564,6 +1737,8 @@ fn sept_z(name: &str) -> PathBuf {
         ("lzma2.7z", "377abcaf271c0004737a7df9dd00000000000000160000000000000046172210e000a8004b5d00219bc9a7342fcee84346df1e391ebe790fd0fadd74052feae4fdc293110eab4f25a9a590bb8381d801a3882feef566f29800621b19c0623ab415de259bdcd40df8862d9f856e07c13bb3e000e0009800825d0000813307ae0fd2e825bd40bb94641c7eeb6263f6b997922ae1a44ff10005d7d0b6fd35308de0ae29a485ed0c303275202e71e69104308c7c6f109695f81b48fa909487bf4f6b3666f0ca5eea7b0c1714382cd1d9634cf9d84996202cdac5235ce183949fa4bd06d71b1b7c9adcefdebd3fc5f849320fcd1cc56c79b1255a00000000001706530109808a00070b010001212101180c80990000"),
         ("ppmd.7z", "377abcaf271c00042104342cce0000000000000016000000000000007bb0d45500432e097c29c8e2a57c85800cd68e3fae813c1f4793b72c3f193c39ea1bbbca2199ca0188755e4d56db31a00d9ddb1599d6c72e228a1537215903267eb59909284546dfba00e0009400805d0000813307ae0fd240677d40c090d343c52a2d04afe73ae8b6ed988625efe9922dca630b57f49a745b7d80c1df1fb3227292849726078536880a76cae7d9fdbba2c5a3cf18d40d6dd83c9ec80c6851b9a4c8f1623263f75dda89275319af8bacba5b3931712dc7acdb38881cc4e06bcee474029f18b99a66d60e1d37c03f000000001706460109808800070b010001212101180c80950000"),
         ("deflate.7z", "377abcaf271c0004e3177af4cb00000000000000160000000000000051dba38273cecf2d284955284acd4b295548514f2c4dc92cc9cccfd3513056c84d2c2ad6e372a6bd8294c49254eb9cccd452ebdcfcbc92c4bc122e230323135d03635d03436b9fcafc3c6b43732e00e0008c00785d0000813307ae0fd280ebbd40c090cee5cb329f194fddf8af962918d5f7393e5d47efbd3055bea7ad4b41b1e383760e948684ac26c7debd8cfa29363fe8c4460d5e8680937beab682ff2998d6423cdb9f55eaa6c55691073739eb5faf623c80e4afce95b43826808394b0fa1d4bb923281aae765c04a00000000017064b0109808000070b010001212101180c808d0000"),
+        ("bzip2.7z", "377abcaf271c0004397642d8fb00000000000000220000000000000025762581425a6839314159265359abb48b11000024dd80001040877c8808042627de202000682553d40d07a86d10300554a3d46d4f53691800693570661405088443e0c1f40e5920dd23c13286c8bc38346dcff9142c91f4941d1bf11265b33c7302e39f3c132b7c1f0b0a172a46450b6257b177245385090abb48b1100000813307ae0fd4d27c594215f6af2bcb76f653815aa340debed7134b446ffedacb112a875188c08efd45a58d133db2b6a652d668688fa509e38d111404c3edb0eab0ed6e1d55c2413e4a5ffa8ec8b9bc583be8bdc75d8fe133faaac6acb97d61003279b1d6aa3af7f91fd9fc138fd048e7be1ba05298bf5f070678a6f0200000001706790109808200070b01000123030101055d001000000c80aa0a01c2bacc270000"),
+        ("deflate64.7z", "377abcaf271c00042b5dedfecf000000000000002200000000000000799a40aebdca2b0e80300c0050cf29ea308cec4382a8c4728926ad58c25a323ac1edb9054f3f2617bcaa0c6ca64eea538e790bb18498f07c4d31edd361ed76812eca0378a6c1d5abe902051af567fd237c0000813307ae0fd29aba3d40c090cee5df4529839a69fc275174e0daa7a5478f3ccaa2a1ada44a2c2a1b68f887acc9080c997159ca8899d6481e24afedf663867ea2cf52ad3d4bca3fb3b0c7ac6aebd684e5c94b744bd1f16d74f9ee33edf4caae1c5e3ba9d976539824ad9f7d2f6764294b573127f32cb6b2258d0efe310000000017064d0109808200070b01000123030101055d001000000c80aa0a01607573250000"),
         ("bcj.7z", "377abcaf271c0004ff0cb333dc000000000000001600000000000000b4a3ea39e000a8004b5d00219bc9a7342fcee84346df1e391ebe790fd0fadd74052feae4fdc293110eab4f25a9a590bb8381d801a3882feef566f29800621b19c0623ab415de259bdcd40df8862d9f856e07c13bb3e000e0009800815d0000813307ae0fd2e825bd40bb94641c7eeacb1003ed94495ee1d443df7501dc118cbef13a50614e5e3c5b720c5c30cfb92eae8fc4508a72bd25e07bf02c3b54c82b351adb9f20b6a3afe7cd076b27e33b77706df81c5cd7d26a6c84cc24bd1fa1effba3bb34b5f3bc5935840218c424279f819ea6eed29f1e3373c1c12584000000001706530109808900070b010001212101180c80990000"),
         ("chiffre.7z", "377abcaf271c00043818194e05010000000000001600000000000000bdaa3aeab5d90ffdcef844748f74e294457831de7251c85ef358c731e9a4cc46e8ad1b76c791d93bc81e458ab48b289115cba83a78b5780c3c899138335a14bdd226bb9a5b43308172397c5bc0ec30b23f5c92fb03d60dfac7862fbf33af611bbf788603e000b0009d5d0000813307ae0fd390265bd267db6a2f0e6cbf72e2a1e35e75982bfb3a8dc25676a780f9c6e9aedd910519da28389e5815dd79686c34b533ebf2dd27c5306787382cdc393f8dba7288d405d3238d564a46ad65dbbd1f5b5dbd67fb29f31e01b57f688e5c8c96e7a5df2f312a37f660a0b649743b37e042699e526c4466be617391a64a0959f5c84670ef515bb347ef4bcdcb80526df792b96ab35800000000170660010980a500070b010001212101180c80b10000"),
         ("entetes.7z", "377abcaf271c0004e754990020010000000000002a000000000000002ea08f5ddef39210aafcd1a83585c5d9d139bbc22525b65215fd462f6432ce82909848f58bbf3374e1eeb182c793e8caa5dee1c0efa35167226eab87110ad242a6737218c18430ebf7e51ec6e6584a5dc6d2874495cce47bc3d06266188aeba47b7cacbd4274651f510f41f6312c957be72b64e36c0967429e9e9172547665318ade8613e18cfa74000d51f9fa8b43c5e80d3423958a7a58c12b81200c9e998ee84e3bd6ed481bdc947a316b33770910b8adffec5b424cd197da00b7ae406bcc1abbc097e5147835d2f4f07bfcff13f99dcceaa0756cf819ce2056798d74a9a6f1a6f2b024f42a1787ced00fd266de2f56344a4fc24b38f696447ef247d87214556e8a3d2124bd15e7b0bc175df3effc6271a3638c1c3ff2b62a92f403eb6fa554aa39c0170660010980c000070b0100012406f1070112530ffec84dca637e91b7ec68f6827f332b890c80b10000"),

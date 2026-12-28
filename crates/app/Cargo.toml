@@ -12,7 +12,7 @@ publish = false
 oexplore-engine = { path = "../engine" }
 oexplore-images-cles = { path = "../images-cles" }
 # « persistence » : réglages d'affichage gardés d'un lancement à l'autre (app.ron).
-eframe = { version = "0.33", default-features = false, features = ["glow", "x11", "wayland", "default_fonts", "accesskit", "persistence"] }
+eframe = { version = "0.33", default-features = false, features = ["glow", "x11", "wayland", "default_fonts", "persistence"] }
 egui_extras = "0.33"
 egui_dock = "0.18"
 rfd = "0.17"
@@ -61,3 +61,8 @@ epaint_default_fonts = "0.33.3"
 # une dépendance du moteur, à la même version : aucun paquet nouveau. Sert
 # aussi aux essais (décompression des images d'essai du moteur).
 flate2 = "1"
+
+# Lecteurs d'écran (AccessKit) : Windows et macOS seulement. Sous Linux, il
+# passerait par D-Bus, un bus partagé avec les autres programmes de la session.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["accesskit"] }

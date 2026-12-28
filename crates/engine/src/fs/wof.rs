@@ -287,6 +287,12 @@ pub fn xpress_huffman(input: &[u8], out_len: usize) -> Option<Vec<u8>> {
 /// commençant là où la lecture du précédent s'est arrêtée. C'est le format
 /// des fichiers Prefetch compressés (« MAM ») de Windows 8 et suivants.
 pub fn xpress_huffman_stream(input: &[u8], out_len: usize) -> Option<Vec<u8>> {
+    xpress_huffman_longueur(input, out_len).map(|(out, _)| out)
+}
+
+/// Comme `xpress_huffman_stream`, avec le nombre d'octets compressés lus : rien
+/// d'autre ne dit où un tel flux s'arrête (carving).
+pub(crate) fn xpress_huffman_longueur(input: &[u8], out_len: usize) -> Option<(Vec<u8>, usize)> {
     let mut out: Vec<u8> = Vec::with_capacity(out_len.min(64 << 20));
     let mut pos = 0usize;
     while out.len() < out_len {
@@ -338,7 +344,7 @@ pub fn xpress_huffman_stream(input: &[u8], out_len: usize) -> Option<Vec<u8>> {
         }
         pos = bits.pos;
     }
-    Some(out)
+    Some((out, pos))
 }
 
 // ------------------------------------------------------------------ LZX

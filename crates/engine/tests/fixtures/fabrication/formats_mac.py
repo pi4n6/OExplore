@@ -295,8 +295,8 @@ def e01(raw):
     out += section("sectors", pos + 76 + len(body), 76 + len(body)) + body
     for kind in ("table", "table2"):
         pos = len(out)
-        th = struct.pack("<IIQ", len(chunks), 0, 0)
-        th += struct.pack("<II", zlib.adler32(th), 0)
+        th = struct.pack("<IIQI", len(chunks), 0, 0, 0)
+        th += struct.pack("<I", zlib.adler32(th))
         ent = b"".join(struct.pack("<I", o | 0x80000000) for o in offsets)
         tb = th + ent + struct.pack("<I", zlib.adler32(ent))
         out += section(kind, pos + 76 + len(tb), 76 + len(tb)) + tb

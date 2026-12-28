@@ -1,5 +1,5 @@
-# Politique des dépendances, vérifiée par `cargo deny check` (et en intégration
-# continue). Un logiciel d'analyse forensique lit des données hostiles : ses
+# Politique des dépendances, vérifiée par `outils/dependances.sh` (cargo deny,
+# système par système ; de même en intégration continue). Un logiciel d'analyse forensique lit des données hostiles : ses
 # dépendances (décodeurs, décompresseurs) font partie de la surface d'attaque
 # et doivent être suivies.
 
@@ -50,6 +50,9 @@ exceptions = [
     # Polices par défaut d'egui (interface) : licences de polices, sans effet
     # sur le code.
     { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
+    # Décodeur bzip2 en Rust : la licence de bzip2 lui-même, permissive (celle
+    # de la BSD, avec une clause sur les versions modifiées), compatible LGPL 3.
+    { allow = ["bzip2-1.0.6"], crate = "libbz2-rs-sys" },
 ]
 
 [licenses.private]
@@ -71,6 +74,9 @@ deny = [
     { crate = "hyper", reason = "OExplore ne fait aucune requête réseau" },
     { crate = "ureq", reason = "OExplore ne fait aucune requête réseau" },
     { crate = "curl", reason = "OExplore ne fait aucune requête réseau" },
+    # D-Bus (Linux) : par lui, un autre programme de la session peut lire ce
+    # que l'interface affiche.
+    { crate = "zbus", reason = "OExplore ne s'ouvre pas aux autres programmes de la session" },
 ]
 
 [sources]

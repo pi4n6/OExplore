@@ -39,21 +39,24 @@ pub enum Step {
     Icons,
 }
 
-/// Ordre par défaut : 1, 2, 3, 4, 5, 3, 1, 2, 6, 7. Les étapes refaites après le
-/// carving et l'extraction des objets enfants voient ce qu'ils ont ajouté :
-/// systèmes dans un disque virtuel, navigateurs dans une archive… L'indexation
-/// vient en dernier : elle profite des types identifiés, des objets enfants
-/// extraits et du verdict de l'entropie (un fichier chiffré n'est pas lu).
-pub const DEFAULT: [Step; 10] = [Step::Os, Step::Browser, Step::Signatures, Step::Carving, Step::Expand, Step::Signatures, Step::Os, Step::Browser, Step::Index, Step::Entropy];
+/// Ordre par défaut : 4, 3, 5, 3, 1, 2, 6, 7, 9 (demandé le 26 décembre 2026).
+/// Le carving et l'extraction des objets enfants d'abord : l'analyse du système
+/// et la navigation web voient ce qu'ils ont ajouté (système dans un disque
+/// virtuel, navigateur dans une archive…). L'indexation vient après l'entropie :
+/// elle profite de son verdict (un fichier chiffré n'est pas lu), des types
+/// identifiés et des objets enfants extraits.
+pub const DEFAULT: [Step; 9] = [Step::Carving, Step::Signatures, Step::Expand, Step::Signatures, Step::Os, Step::Browser, Step::Entropy, Step::Index, Step::Icons];
 
 /// Ordres par défaut des versions précédentes : un enchaînement enregistré
 /// tel quel dans les réglages n'a pas été choisi, il passe à l'ordre par
 /// défaut actuel (`migrate`).
-const ANCIENS_DEFAUTS: [&[Step]; 2] = [
+const ANCIENS_DEFAUTS: [&[Step]; 3] = [
     // Avant l'indexation du contenu.
     &[Step::Os, Step::Browser, Step::Signatures, Step::Carving, Step::Expand, Step::Signatures, Step::Os, Step::Browser, Step::Entropy],
     // Indexation après l'entropie.
     &[Step::Os, Step::Browser, Step::Signatures, Step::Carving, Step::Expand, Step::Signatures, Step::Os, Step::Browser, Step::Entropy, Step::Index],
+    // Jusqu'au 26 décembre 2026.
+    &[Step::Os, Step::Browser, Step::Signatures, Step::Carving, Step::Expand, Step::Signatures, Step::Os, Step::Browser, Step::Index, Step::Entropy],
 ];
 
 /// Un ordre par défaut d'une version précédente devient l'ordre par défaut
@@ -68,8 +71,8 @@ pub fn migrate(steps: &mut Vec<Step>) {
 pub const MAX_STEPS: usize = 32;
 
 impl Step {
-    /// Dans l'ordre de leur numéro (1 à 9). Les empreintes des fichiers et les
-    /// icônes, ajoutées ensuite, ne font pas partie de l'ordre par défaut.
+    /// Dans l'ordre de leur numéro (1 à 9). Les empreintes des fichiers ne font
+    /// pas partie de l'ordre par défaut.
     pub const ALL: [Step; 9] = [Step::Os, Step::Browser, Step::Signatures, Step::Carving, Step::Expand, Step::Entropy, Step::Index, Step::Hashes, Step::Icons];
 
     /// Le nom du traitement, tel qu'au menu Traitements.
@@ -109,9 +112,9 @@ impl Step {
             }
             Step::Carving => {
                 tr!("Les volumes que la portée couvre en entier (toute l'image : tous ; une partition choisie : la sienne), avec les types, \
-                 l'alignement et l'espace balayé de la fenêtre du carving (par défaut : tous les types, 512 octets, espace non alloué seulement). \
+                 l'alignement et l'espace balayé de Réglages > Paramètres > Carving (par défaut : tous les types, 512 octets, espace non alloué seulement). \
                  Passée si la portée n'est qu'un dossier ou des fichiers (le carving balaie l'espace libre d'un volume entier), et en mode logique, \
-                 sans image brute à balayer.", "The volumes the scope covers in full (whole image: all; a chosen partition: its own), with the types, the alignment and the scanned space from the carving window (by default: all types, 512 bytes, unallocated space only). Skipped if the scope is only a folder or files (carving scans the free space of a whole volume), and in logical mode, without a raw image to scan.")
+                 sans image brute à balayer.", "The volumes the scope covers in full (whole image: all; a chosen partition: its own), with the types, the alignment and the scanned space from Settings > Preferences > Carving (by default: all types, 512 bytes, unallocated space only). Skipped if the scope is only a folder or files (carving scans the free space of a whole volume), and in logical mode, without a raw image to scan.")
             }
             Step::Expand => tr!("Les fichiers de la portée, avec les options de la fenêtre d'extraction (par défaut : conteneurs imbriqués et documents compris).", "The files of the scope, with the options of the extraction window (by default: nested containers and documents included)."),
             Step::Entropy => tr!("Les fichiers de la portée ; ceux au profil chiffré s'ouvrent dans un onglet.", "The files of the scope; those with an encrypted profile open in a tab."),
@@ -120,8 +123,8 @@ impl Step {
                  sans l'espace non alloué ni le slack). Ensuite, le filtre « Recherche dans le contenu » des onglets y cherche aussitôt.", "The files of the scope not yet indexed, with the settings of the “Index the content” window (by default: without programs, without unallocated space or slack). Then the tabs' “Content search” filter searches them at once.")
             }
             Step::Hashes => {
-                tr!("Les fichiers de la portée : MD5, SHA-1 et SHA-256 ; ceux déjà calculés ne le sont pas de nouveau. Ensuite, les filtres « MD5 » \
-                 (doublons compris) et « Jeu d'empreintes » des onglets s'en servent.", "The files of the scope: MD5, SHA-1 and SHA-256; those already computed are not computed again. Then the tabs' “MD5” (duplicates included) and “Hash set” filters use them.")
+                tr!("Les fichiers de la portée : MD5, SHA-1 et SHA-256 ; ceux déjà calculés ne le sont pas de nouveau. Ensuite, les filtres « Empreinte numérique » \
+                 (doublons compris) et « Jeu d'empreintes » des onglets s'en servent.", "The files of the scope: MD5, SHA-1 and SHA-256; those already computed are not computed again. Then the tabs' “Hash” (duplicates included) and “Hash set” filters use them.")
             }
             Step::Icons => {
                 tr!("Les images de la portée, avec les réglages de Réglages > Paramètres > Icônes et logos ; celles déjà examinées ne le sont pas \
@@ -400,9 +403,9 @@ mod tests {
 
     #[test]
     fn ordre_par_defaut_de_la_demande() {
-        // 1 OS, 2 navigation, 3 signatures, 4 carving, 5 objets enfants, 3, 1, 2, 7 indexation, 6 entropie.
+        // 4 carving, 3 signatures, 5 objets enfants, 3, 1 OS, 2 navigation, 6 entropie, 7 indexation, 9 icônes.
         let numbers: Vec<usize> = DEFAULT.iter().map(|s| s.number()).collect();
-        assert_eq!(numbers, vec![1, 2, 3, 4, 5, 3, 1, 2, 7, 6]);
+        assert_eq!(numbers, vec![4, 3, 5, 3, 1, 2, 6, 7, 9]);
         // L'ordre par défaut d'une version précédente passe au nouvel ordre ; un ordre choisi reste.
         for ancien in ANCIENS_DEFAUTS {
             let mut v = ancien.to_vec();
@@ -412,10 +415,10 @@ mod tests {
         let mut choisi = vec![Step::Entropy, Step::Index];
         migrate(&mut choisi);
         assert_eq!(choisi, [Step::Entropy, Step::Index]);
-        assert!(order_text(&DEFAULT).starts_with("1. Analyser l'OS ; 2. Extraire les éléments de navigation web ; 3. Identifier"));
-        // Empreintes des fichiers et icônes : proposées, pas dans l'ordre par défaut.
+        assert!(order_text(&DEFAULT).starts_with("1. Récupérer par carving ; 2. Identifier les types par signature ; 3. Extraire les objets enfants"));
+        // Empreintes des fichiers : proposées, pas dans l'ordre par défaut.
         assert_eq!((Step::Hashes.number(), Step::Icons.number()), (8, 9));
-        assert!(!DEFAULT.contains(&Step::Hashes) && !DEFAULT.contains(&Step::Icons));
+        assert!(!DEFAULT.contains(&Step::Hashes));
     }
 
     #[test]

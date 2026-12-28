@@ -391,6 +391,8 @@ pub fn ranger(ev: &Evidence, elements: &mut [Element]) {
 pub struct Contexte {
     pub image_hash: Option<Hashes>,
     pub integrity: Option<Vec<oexplore_engine::source::Check>>,
+    /// Le dernier traitement de chaque sorte (ceux d'une affaire rechargée compris).
+    pub runs: crate::affaire::Runs,
     pub horloge: crate::dates::Horloge,
     /// Pour l'image des aperçus, comme les vignettes : mots de passe des
     /// archives de la session, service de diffusion (ffmpeg), scènes d'une
@@ -420,13 +422,12 @@ enum Copie {
 /// Le contenu du rapport, d'après les éléments rangés, leurs copies et les
 /// images de leurs aperçus (par élément ; `None` : aperçu impossible).
 fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Element], copies: &[Copie], apercus: &HashMap<Key, Option<Arc<Apercu>>>, etabli: &str) -> Rapport {
-    let mut identification = vec![
+    let identification = vec![
         Champ::new(tr!("N° de procédure", "Procedure no."), demande.procedure.clone()),
         Champ::new(tr!("N° de l'affaire", "Case no."), demande.affaire.clone()),
         Champ::new(tr!("Rapport établi le", "Report drawn up on"), crate::app::when(etabli)),
         Champ::new(tr!("Logiciel", "Software"), format!("OExplore {}", crate::journal::version())),
     ];
-    identification.push(Champ::mono(tr!("Dossier du rapport", "Report folder"), demande.dossier.display().to_string()));
     let mut groupes: Vec<Groupe> = Vec::new();
     let (mut faites, mut echecs, mut incompletes) = (0usize, 0usize, 0usize);
     for (i, (e, copie)) in elements.iter().zip(copies).enumerate() {
@@ -540,6 +541,9 @@ fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Elemen
         z => trf!("Les dates enregistrées en UTC sont à l'heure du fuseau {z}, avec leur décalage", "Dates recorded in UTC are in the time of time zone {z}, with their offset"),
     };
     let notes = vec![
+        tr!("Les traitements cités sont le dernier de chaque sorte, dans cette session ou dans l'affaire rechargée. Un traitement arrêté ou interrompu, ou limité à une partie de la preuve, \
+         ne permet pas de conclure à l'absence d'un élément.", "The processing listed is the last one of each kind, in this session or in the reloaded case. Processing that was stopped or interrupted, or limited to a part of the evidence, does not allow concluding that an item is absent.")
+            .to_string(),
         tr!("L'aperçu de chaque fichier, à gauche de ses informations, est l'image que montre le panneau Aperçu d'OExplore (l'image elle-même réduite, la première page d'un PDF, une ou \
          plusieurs scènes d'une vidéo, une page dessinée d'après le texte ou le document), enregistrée en JPEG : il illustre l'élément, sa copie seule fait foi.", "The preview of each file, to the left of its information, is the image shown by OExplore's Preview panel (the image itself reduced, the first page of a PDF, one or several scenes of a video, a page drawn from the text or the document), saved as JPEG: it illustrates the item, only its copy is authoritative.")
             .to_string(),
@@ -571,6 +575,7 @@ fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Elemen
         distincts,
         identification,
         preuve: crate::report::champs_preuve(ev, ctx.image_hash.as_ref(), ctx.integrity.as_deref(), &ctx.horloge),
+        traitements: crate::report::champs_traitements(&ctx.runs),
         presentation,
         groupes,
         notes,
@@ -764,12 +769,30 @@ mod tests {
         oexplore_engine::open_evidence(&img, &|_, _, _| {}).unwrap()
     }
 
+    /// Image découpée : le rapport cite ses segments par leur nom, sans le
+    /// dossier du poste d'examen où ils se trouvent.
+    #[test]
+    fn segments_cites_sans_leur_dossier() {
+        let dir = std::env::temp_dir().join(format!("oexplore-rapport-segments-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 1..=3 {
+            std::fs::write(dir.join(format!("scelle.00{i}")), vec![i as u8; 4096]).unwrap();
+        }
+        let ev = oexplore_engine::open_evidence(&dir.join("scelle.001"), &|_, _, _| {}).unwrap();
+        assert!(ev.meta.iter().any(|(k, v)| k == "Segments" && v.contains(&dir.display().to_string())), "{:?}", ev.meta);
+        let champs = crate::report::champs_preuve(&ev, None, None, &crate::dates::Horloge::default());
+        assert_eq!(champs.iter().find(|c| c.libelle == "Segments").map(|c| c.valeur.as_str()), Some("3 (scelle.001 à scelle.003)"));
+        assert!(!champs.iter().any(|c| c.libelle == "Chemin" || c.valeur.contains(&dir.display().to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Lance le rapport et attend sa fin : (messages, notices).
     fn lancer(ev: &Arc<Evidence>, demande: &Demande, elements: &[Element]) -> Vec<String> {
         let (tx, rx) = std::sync::mpsc::channel();
         let bus = Bus::new(tx, egui::Context::default());
         let job = Job::new(41, crate::jobs::JobKind::Export, "Rapport d'examen");
-        let ctx = Contexte { image_hash: None, integrity: None, horloge: crate::dates::Horloge::default(), passwords: Passwords::default(), media: None, scenes: 0 };
+        let ctx = Contexte { image_hash: None, integrity: None, runs: Default::default(), horloge: crate::dates::Horloge::default(), passwords: Passwords::default(), media: None, scenes: 0 };
         spawn(bus, job, ev.clone(), demande.clone(), elements.to_vec(), ctx);
         let mut msgs = Vec::new();
         loop {
@@ -839,6 +862,10 @@ mod tests {
                     assert!(h.find("Balise « Documents »").unwrap() < h.find("Balise « Photos »").unwrap());
                     assert!(h.contains("PV 2026/118") && h.contains("Affaire « Martin »"));
                     assert!(h.contains("&lt;script&gt;") && !h.contains("<script>"), "texte saisi échappé");
+                    // Ni dossier du rapport, ni emplacement de la preuve sur le poste d'examen.
+                    assert!(!h.contains("Dossier du rapport") && !h.contains("<th>Chemin</th>"));
+                    assert!(!h.contains(&dir.display().to_string()), "aucun chemin du poste d'examen");
+                    assert!(h.contains("Preuve : ntfs.img") && h.contains("<th>Chemin dans la preuve</th>"));
                     // Ni examinateur (onglet « Examen et traçabilité » retiré), ni commentaire de balise.
                     assert!(!h.contains("Examinateur") && !h.contains("Commentaire"));
                     // Chaque lien désigne une copie qui existe : le titre de chaque élément, et sa copie.
@@ -949,7 +976,7 @@ mod tests {
             Copie::Dossier,
         ];
         let demande = Demande { procedure: String::new(), affaire: String::new(), dossier: dir.join("r"), nom: "r".into(), format: Format::Html };
-        let ctx = Contexte { image_hash: None, integrity: None, horloge: crate::dates::Horloge::default(), passwords: Passwords::default(), media: None, scenes: 0 };
+        let ctx = Contexte { image_hash: None, integrity: None, runs: Default::default(), horloge: crate::dates::Horloge::default(), passwords: Passwords::default(), media: None, scenes: 0 };
         let r = composer(&ev, &demande, &ctx, &elements, &copies, &HashMap::new(), "2026-12-13T19:00:00Z");
         let entrees = &r.groupes[0].entrees;
         let liens: Vec<Option<&str>> = entrees.iter().map(|e| e.lien.as_deref()).collect();

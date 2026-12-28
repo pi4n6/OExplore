@@ -876,6 +876,11 @@ fn geometry(boot: &[u8], vol_len: u64) -> Option<Geometry> {
     (mft_offset < vol_len).then(|| Geometry { cluster, rec_size, mft_offset, mirror_offset: le64(boot, 0x38).saturating_mul(cluster) })
 }
 
+/// Taille de cluster que déclare un secteur d'amorçage NTFS cohérent.
+pub fn cluster_size(boot: &[u8], vol_len: u64) -> Option<u64> {
+    geometry(boot, vol_len).map(|g| g.cluster)
+}
+
 /// Secteur d'amorçage, ou sa copie de secours en fin de volume.
 fn boot_sector(src: &dyn ImageSource, notes: &mut Vec<String>) -> Result<(Geometry, Vec<u8>)> {
     let boot = read_vec(src, 0, 512)?;
@@ -1276,6 +1281,107 @@ fn merge_extensions(bases: &mut HashMap<u64, Rec>, exts: Vec<(u64, Rec)>, lists:
     rejected
 }
 
+/// Clusters que décrit un secteur de `$Bitmap` (512 octets, un bit par cluster).
+const PER_SECTOR: u64 = 4096;
+
+/// Table d'allocation des clusters, et ce qu'on en a vraiment lu.
+///
+/// Un secteur de `$Bitmap` illisible, effacé ou non acquis se lit comme des
+/// zéros : tous les clusters qu'il décrit passeraient pour libres, et le contenu
+/// des fichiers présents pour de l'espace non alloué. Ces secteurs sont
+/// reconnus, et refaits d'après les fichiers présents (`refaire`).
+struct Allocation {
+    bits: Vec<u8>,
+    /// Nombre de clusters décrits.
+    clusters: u64,
+    /// Par secteur de la table : son contenu manque.
+    lost: Vec<bool>,
+    /// Par secteur de la table : un fichier présent occupe l'un de ses clusters.
+    held: Vec<bool>,
+}
+
+impl Allocation {
+    /// Table de `clusters` clusters dont rien n'est encore lu.
+    fn new(clusters: u64) -> Allocation {
+        let n = clusters.div_ceil(PER_SECTOR) as usize;
+        Allocation { bits: vec![0; clusters.div_ceil(8) as usize], clusters, lost: vec![true; n], held: vec![false; n] }
+    }
+
+    /// Lit la table dans `$Bitmap`. Ce qui manque reste marqué perdu.
+    fn read(&mut self, src: &dyn ImageSource, runs: &[Run], size: u64) {
+        let len = size.min(runs_len(runs)).min(self.bits.len() as u64) as usize;
+        let (r, filled) = crate::source::count_filled(|| read_runs(src, runs, 0, &mut self.bits[..len]));
+        let whole = matches!(r, Ok(n) if n == len) && filled == 0;
+        for (i, lost) in self.lost.iter_mut().enumerate() {
+            let (a, z) = (i * 512, (i * 512 + 512).min(self.bits.len()));
+            *lost = z > len || (!whole && {
+                let (r, filled) = crate::source::count_filled(|| read_runs(src, runs, a as u64, &mut self.bits[a..z]));
+                !matches!(r, Ok(n) if n == z - a) || filled > 0
+            });
+        }
+    }
+
+    /// Retient où sont les clusters d'un enregistrement en service.
+    fn hold(&mut self, runs: &[Run], cluster: u64) {
+        for (a, z) in held_clusters(runs, cluster, self.clusters) {
+            self.held[(a / PER_SECTOR) as usize..=((z - 1) / PER_SECTOR) as usize].fill(true);
+        }
+    }
+
+    /// Un secteur entièrement nul, là où des fichiers présents ont des clusters,
+    /// n'est pas une table à jour : il a été effacé, ou remplacé par des zéros à
+    /// l'acquisition. Rend le nombre de clusters que la table ne décrit pas.
+    fn check(&mut self) -> u64 {
+        for (i, lost) in self.lost.iter_mut().enumerate() {
+            *lost |= self.held[i] && self.bits[i * 512..(i * 512 + 512).min(self.bits.len())].iter().all(|&b| b == 0);
+        }
+        let last = self.lost.len().saturating_sub(1);
+        self.lost.iter().enumerate().filter(|(_, l)| **l).map(|(i, _)| if i == last { self.clusters - i as u64 * PER_SECTOR } else { PER_SECTOR }).sum()
+    }
+
+    /// Refait les secteurs perdus d'après les clusters `used` (premier, fin) des fichiers présents.
+    fn rebuild(&mut self, mut used: Vec<(u64, u64)>) {
+        for (i, _) in self.lost.iter().enumerate().filter(|(_, l)| **l) {
+            let z = (i * 512 + 512).min(self.bits.len());
+            self.bits[i * 512..z].fill(0);
+        }
+        used.sort_unstable();
+        let mut done = 0u64;
+        for (a, z) in used {
+            for c in a.max(done)..z {
+                if self.lost[(c / PER_SECTOR) as usize] {
+                    self.bits[(c / 8) as usize] |= 1 << (c % 8);
+                }
+            }
+            done = done.max(z);
+        }
+    }
+}
+
+/// Clusters (premier, fin) que ces extents occupent dans un volume de `clusters` clusters.
+fn held_clusters(runs: &[Run], cluster: u64, clusters: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+    runs.iter().filter(|r| !r.sparse).map(move |r| (r.offset / cluster, (r.offset / cluster).saturating_add(r.len / cluster).min(clusters))).filter(|(a, z)| a < z)
+}
+
+/// Extents de tous les attributs non résidents d'un enregistrement en service,
+/// quel que soit leur type. `raw` : l'enregistrement, déjà rétabli par `parse_record`.
+fn all_runs(raw: &[u8], cluster: u64) -> Vec<Run> {
+    let mut out = Vec::new();
+    let mut off = le16(raw, 0x14) as usize;
+    while le16(raw, 0x16) & 1 != 0 && off + 16 <= raw.len() {
+        let len = le32(raw, off + 4) as usize;
+        if le32(raw, off) == 0xFFFF_FFFF || len < 16 || off + len > raw.len() {
+            break;
+        }
+        let a = &raw[off..off + len];
+        if a[8] != 0 {
+            out.extend(decode_runs(a.get(le16(a, 32) as usize..).unwrap_or(&[]), cluster));
+        }
+        off += len;
+    }
+    out
+}
+
 pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
     let mut notes = Vec::new();
     let (g, boot) = boot_sector(src.as_ref(), &mut notes)?;
@@ -1298,7 +1404,8 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
     let mut parent_refs: Vec<u64> = vec![0]; // parallèle à cat.nodes
     let mut bases: HashMap<u64, Rec> = HashMap::new(); // enregistrements avec liste d'attributs
     let mut exts: Vec<(u64, Rec)> = Vec::new(); // enregistrements d'extension, avec leur numéro
-    let mut bitmap: Vec<u8> = Vec::new();
+    // Jamais plus de clusters que l'image n'en contient (ni une table de plus de 2 Gio).
+    let mut allocation = Allocation::new(total_clusters.min(src.len().div_ceil(cluster)).min(1 << 34));
     let mut sds_runs: Option<(Vec<Run>, u64)> = None;
     let mut tally = Tally::default();
     // Slack de la MFT : (position dans la MFT, longueur) de la fin inutilisée de chaque enregistrement.
@@ -1335,13 +1442,12 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
                 // $Bitmap : table d'allocation des clusters
                 if let Some(s) = rec.streams.iter().find(|s| s.name.is_empty()) {
                     let runs = assemble(&mut s.parts.clone(), cluster, 0).0;
-                    // Un bit par cluster : jamais plus que ce qu'exige le volume.
-                    let needed = (src.len() / cluster.max(1)).div_ceil(8) + 8;
-                    let len = s.size.min(runs_len(&runs)).min(needed).min(1 << 31) as usize;
-                    let mut b = vec![0u8; len];
-                    if read_runs(src.as_ref(), &runs, 0, &mut b).is_ok() {
-                        bitmap = b;
-                    }
+                    allocation.read(src.as_ref(), &runs, s.size);
+                }
+            }
+            if rec.in_use {
+                for p in rec.streams.iter().flat_map(|s| &s.parts).chain(&rec.index_runs) {
+                    allocation.hold(&p.runs, cluster);
                 }
             }
             if rec.base.is_some() {
@@ -1425,7 +1531,7 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
             let mut node = Node::dir(ROOT, MFT_SLACK_NAME, Status::Virtual);
             node.is_dir = false;
             node.size = total;
-            node.flags = F_SYSTEM;
+            node.flags = F_SYSTEM | F_RAW_AREA;
             node.data = DataLoc::Runs(runs.into());
             cat.add(node);
             parent_refs.push(5);
@@ -1495,28 +1601,48 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
         }
     }
 
+    // ---- table d'allocation : ce qui en manque est refait d'après les fichiers présents
+    let undescribed = allocation.check();
+    if undescribed > 0 {
+        let mut used = Vec::new();
+        let mut n = 0u64;
+        while n < count {
+            let batch = BATCH.min(count - n) as usize;
+            let chunk = &mut buf[..batch * rec_size];
+            read_runs(src.as_ref(), &mft, n * rec_size as u64, chunk)?;
+            for raw in chunk.chunks_exact_mut(rec_size) {
+                if parse_record(raw, cluster).is_some_and(|r| r.in_use) {
+                    used.extend(held_clusters(&all_runs(raw, cluster), cluster, allocation.clusters));
+                }
+            }
+            n += batch as u64;
+        }
+        allocation.rebuild(used);
+        let part = if undescribed >= allocation.clusters { tr!("pour tout le volume", "for the whole volume").to_string() } else { trf!("pour {} du volume", "for {} of the volume", fmt_size(undescribed * cluster)) };
+        notes.push(trf!(
+            "Table d'allocation $Bitmap illisible ou effacée {part} : l'espace non alloué y est déduit des fichiers présents (tout cluster qu'aucun d'eux n'occupe). Un fichier dont l'enregistrement est lui aussi perdu y compte donc comme libre.", "Allocation table $Bitmap unreadable or erased {part}: the unallocated space there is deduced from the present files (any cluster that none of them occupies). A file whose record is also lost is therefore counted as free there."
+        ));
+    }
+    let bitmap = &allocation.bits;
+
     // ---- fichiers effacés dont les clusters ont été réattribués
-    if !bitmap.is_empty() {
-        for node in cat.nodes.iter_mut().filter(|n| n.status != Status::Allocated) {
-            if let DataLoc::Runs(runs) = &node.data {
-                let mut checked = 0u64;
-                'runs: for r in runs.iter().filter(|r| !r.sparse) {
-                    let first = r.offset / cluster;
-                    for c in first..first + r.len.div_ceil(cluster) {
-                        if checked >= OVERWRITE_CHECK_CLUSTERS {
-                            break 'runs;
-                        }
-                        checked += 1;
-                        if bit_set(&bitmap, c) {
-                            node.flags |= F_OVERWRITTEN;
-                            break 'runs;
-                        }
+    for node in cat.nodes.iter_mut().filter(|n| n.status != Status::Allocated) {
+        if let DataLoc::Runs(runs) = &node.data {
+            let mut checked = 0u64;
+            'runs: for r in runs.iter().filter(|r| !r.sparse) {
+                let first = r.offset / cluster;
+                for c in first..first + r.len.div_ceil(cluster) {
+                    if checked >= OVERWRITE_CHECK_CLUSTERS {
+                        break 'runs;
+                    }
+                    checked += 1;
+                    if bit_set(bitmap, c) {
+                        node.flags |= F_OVERWRITTEN;
+                        break 'runs;
                     }
                 }
             }
         }
-    } else {
-        notes.push(tr!("$Bitmap illisible : l'espace non alloué n'a pas pu être déterminé.", "Unreadable $Bitmap: the unallocated space could not be determined.").into());
     }
     if orphan_count > 0 {
         notes.push(trf!("{orphan_count} élément(s) effacé(s) sans dossier parent, rangés sous $Orphelins.", "{orphan_count} deleted item(s) without a parent folder, placed under $Orphelins."));
@@ -1565,16 +1691,16 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
             tally.wof_undecoded
         ));
     }
-    let free_runs = bitmap_free_runs(&bitmap, total_clusters.min(bitmap.len() as u64 * 8), cluster, 0);
+    let free_runs = bitmap_free_runs(bitmap, allocation.clusters, cluster, 0);
     cat.finish();
-    let external: Option<Box<dyn ExternalData>> = (!tally.compressed.is_empty() || !tally.wof_files.is_empty()).then(|| {
-        Box::new(NtfsExternal {
+    let external: Option<Arc<dyn ExternalData>> = (!tally.compressed.is_empty() || !tally.wof_files.is_empty()).then(|| {
+        Arc::new(NtfsExternal {
             src: src.clone(),
             files: std::mem::take(&mut tally.compressed),
             last: Mutex::new(None),
             wof: std::mem::take(&mut tally.wof_files),
             last_wof: Mutex::new(None),
-        }) as Box<dyn ExternalData>
+        }) as Arc<dyn ExternalData>
     });
     Ok(FsScan { catalog: cat, label, cluster_size: cluster as u32, free_runs, notes, external, encryption: None })
 }

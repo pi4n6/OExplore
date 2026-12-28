@@ -658,10 +658,6 @@ impl Graph {
         let mut seen = std::collections::HashSet::new();
         self.triples.iter().filter_map(|t| t.s.key()).filter(|k| seen.insert(*k)).collect()
     }
-
-    pub fn has_subject(&self, s: &str) -> bool {
-        self.by_subject.contains_key(s)
-    }
 }
 
 #[cfg(test)]

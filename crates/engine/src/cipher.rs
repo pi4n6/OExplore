@@ -98,8 +98,9 @@ pub fn aes_unwrap(kek: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
     (a == 0xA6A6_A6A6_A6A6_A6A6).then(|| r.concat())
 }
 
-/// PBKDF2-HMAC-SHA256.
-pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32, len: usize) -> Vec<u8> {
+/// PBKDF2-HMAC-SHA256 de la bibliothèque : ce que la version interruptible doit rendre.
+#[cfg(test)]
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32, len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
     pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password, salt, rounds.max(1), &mut out);
     out

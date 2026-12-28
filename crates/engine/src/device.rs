@@ -27,6 +27,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::catalog::fmt_size;
 use crate::geometry::Disk;
 use crate::source::ImageSource;
+use crate::volume::Listed;
 
 /// Taille des blocs lus et gardés en mémoire. C'est un multiple de toutes les
 /// tailles de secteur (512, 4096) : chaque lecture est donc alignée, ce
@@ -309,14 +310,33 @@ pub struct DeviceInfo {
     pub mounts: Vec<String>,
     /// Le système a refusé l'ouverture : droits insuffisants.
     pub denied: bool,
+    /// Pour une partition ou un volume : le disque qui le porte, s'il est connu.
+    pub disk: Option<PathBuf>,
+    /// Position sur ce disque, en octets, si le système la donne.
+    pub start: Option<u64>,
+    /// Ce qu'on y a lu (`with_tables`) : système de fichiers d'une partition,
+    /// table de partitions d'un disque.
+    pub content: String,
+    /// Partition lue dans la table du disque, que le système du poste ne
+    /// présente pas : sans lettre sous Windows (EFI, récupération, ext4 d'une
+    /// carte…), ou table qu'il ne sait pas lire. `path` est alors celui du
+    /// disque, à ouvrir en entier ; ici, le numéro de la partition dans
+    /// l'arborescence du disque ouvert.
+    pub table_only: Option<usize>,
 }
 
 impl DeviceInfo {
     /// Une ligne pour une liste : chemin, taille, modèle, montage.
     pub fn title(&self) -> String {
-        let mut s = self.path.display().to_string();
+        let mut s = match self.table_only {
+            Some(n) => format!("Partition {n}"),
+            None => self.path.display().to_string(),
+        };
         if self.size > 0 {
             s.push_str(&format!(" — {}", fmt_size(self.size)));
+        }
+        if !self.content.is_empty() {
+            s.push_str(&format!(" — {}", self.content));
         }
         if !self.model.is_empty() {
             s.push_str(&format!(" — {}", self.model));
@@ -331,7 +351,66 @@ impl DeviceInfo {
     }
 }
 
-/// Disques et volumes du poste, chaque disque suivi de ses partitions.
+/// Liste du système (`list`) complétée par la table de partitions lue sur
+/// chaque disque, par OExplore lui-même : le contenu de chaque partition, et
+/// les partitions que le système du poste ne présente pas. Un disque qui ne
+/// se laisse pas ouvrir ou lire reste tel que le système le donne. Chaque
+/// disque est lu : à faire dans un fil à part, un disque abîmé peut être lent.
+pub fn with_tables(list: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
+    let (disks, mut volumes): (Vec<DeviceInfo>, Vec<DeviceInfo>) = list.into_iter().partition(|d| d.whole);
+    let mut out = Vec::new();
+    for mut disk in disks {
+        let (own, others): (Vec<_>, Vec<_>) = volumes.into_iter().partition(|v| v.disk.as_ref() == Some(&disk.path));
+        volumes = others;
+        let read = || -> Option<(String, Vec<Listed>)> {
+            let (src, _, info) = DeviceSource::open(&disk.path).ok()?;
+            Some(crate::volume::list_partitions(&src, info.sector.as_ref().map(|s| s.0 as u64)))
+        };
+        // Une table piégée qui ferait paniquer sa lecture ne prive que de ce complément.
+        let found = if disk.denied { None } else { std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok().flatten() };
+        let (what, parts) = found.unwrap_or_default();
+        disk.content = what;
+        let own = merge_table(&disk, own, parts);
+        out.push(disk);
+        out.extend(own);
+    }
+    out.extend(volumes);
+    out
+}
+
+/// Les partitions d'un disque : celles que le système présente (`own`),
+/// reconnues à leur position (à défaut, sous macOS, à leur taille, dans
+/// l'ordre), et celles que seule la table donne.
+fn merge_table(disk: &DeviceInfo, own: Vec<DeviceInfo>, parts: Vec<Listed>) -> Vec<DeviceInfo> {
+    let mut own: Vec<Option<DeviceInfo>> = own.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(own.len().max(parts.len()));
+    for p in parts {
+        let same = |f: &dyn Fn(&DeviceInfo) -> bool| own.iter().position(|v| v.as_ref().is_some_and(f));
+        let i = same(&|v| v.start == Some(p.offset)).or_else(|| same(&|v| v.start.is_none() && v.size == p.len));
+        match i.and_then(|i| own[i].take()) {
+            Some(mut v) => {
+                (v.start, v.content) = (Some(p.offset), p.content);
+                out.push(v);
+            }
+            None => out.push(DeviceInfo {
+                path: disk.path.clone(),
+                size: p.len,
+                removable: disk.removable,
+                disk: Some(disk.path.clone()),
+                start: Some(p.offset),
+                content: p.content,
+                table_only: Some(p.number),
+                ..Default::default()
+            }),
+        }
+    }
+    out.extend(own.into_iter().flatten());
+    out.sort_by_key(|v| v.start.unwrap_or(u64::MAX));
+    out
+}
+
+/// Disques et volumes du poste, tels que le système les présente, chaque
+/// disque suivi de ses partitions (voir `with_tables`).
 pub fn list() -> Vec<DeviceInfo> {
     #[cfg(target_os = "linux")]
     return linux::list();
@@ -418,7 +497,13 @@ fn disk_info(path: &Path, file: &File, len: u64, sector: u64) -> Disk {
     }
 }
 
-/// Ce que le système sait du périphérique ouvert : modèle, montage.
+/// Libellé, dans les informations d'un périphérique lu en direct, du numéro de
+/// série que donne le matériel (celui du boîtier pour certains adaptateurs USB).
+pub fn hardware_serial_label() -> &'static str {
+    tr!("Numéro de série du matériel", "Hardware serial number")
+}
+
+/// Ce que le système sait du périphérique ouvert : modèle, numéro de série, montage.
 fn describe(path: &Path, file: &File) -> Vec<(String, String)> {
     #[cfg(target_os = "linux")]
     return linux::describe(path, file);
@@ -517,6 +602,29 @@ pub fn mac_whole_disk(name: &str) -> Option<String> {
 pub fn disk_numbers(extents: &[u8]) -> Vec<u32> {
     let count = extents.get(..4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default())) as usize;
     (0..count.min(64)).filter_map(|i| extents.get(8 + i * 24..12 + i * 24)).map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default())).collect()
+}
+
+/// Étendues d'un volume Windows, lues dans la même réponse : (disque, position,
+/// longueur), en octets.
+pub fn disk_extents(extents: &[u8]) -> Vec<(u32, u64, u64)> {
+    let word = |at: usize| extents.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()));
+    disk_numbers(extents).into_iter().enumerate().filter_map(|(i, d)| Some((d, word(16 + i * 24)?, word(24 + i * 24)?))).collect()
+}
+
+/// Range chaque volume (Windows) sous le disque qui le porte, dans l'ordre de
+/// leurs positions ; ceux dont le disque n'est pas connu viennent à la fin.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn under_disks(disks: Vec<DeviceInfo>, mut volumes: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
+    volumes.sort_by_key(|v| v.start.unwrap_or(u64::MAX));
+    let mut out = Vec::with_capacity(disks.len() + volumes.len());
+    for d in disks {
+        let (own, others): (Vec<_>, Vec<_>) = volumes.into_iter().partition(|v| v.disk.as_ref() == Some(&d.path));
+        volumes = others;
+        out.push(d);
+        out.extend(own);
+    }
+    out.extend(volumes);
+    out
 }
 
 /// Nom d'un disque macOS sans `/dev/` ni le `r` du périphérique brut :
@@ -680,7 +788,9 @@ mod linux {
         let mut points: Vec<String> = mounts.iter().filter(|m| m.dev == dev).map(|m| m.point.clone()).collect();
         points.dedup();
         let denied = probe && matches!(File::open(&path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
-        Some(DeviceInfo { path, whole, size, model, removable: read_trim(sys.join("removable")) == "1", mounts: points, denied })
+        // `start` compte lui aussi des unités de 512 octets ; un disque entier n'en a pas.
+        let start = read_trim(sys.join("start")).parse::<u64>().ok().and_then(|s| s.checked_mul(512));
+        Some(DeviceInfo { path, whole, size, model, removable: read_trim(sys.join("removable")) == "1", mounts: points, denied, start, ..Default::default() })
     }
 
     pub fn list() -> Vec<DeviceInfo> {
@@ -690,8 +800,12 @@ mod linux {
         disks.sort();
         let mut out = Vec::new();
         for (name, sys) in disks {
+            // Chemin interne d'un disque NVMe à plusieurs chemins : sans fichier dans /dev, le disque lui-même est listé.
+            if read_trim(sys.join("hidden")) == "1" {
+                continue;
+            }
             let Some(disk) = entry(&sys, &name, true, &mounts, true) else { continue };
-            let removable = disk.removable;
+            let (removable, whole) = (disk.removable, disk.path.clone());
             out.push(disk);
             // Les partitions sont les sous-dossiers qui portent un fichier `partition`.
             let mut parts: Vec<(u32, String, PathBuf)> =
@@ -700,6 +814,7 @@ mod linux {
             for (_, pname, psys) in parts {
                 if let Some(mut part) = entry(&psys, &pname, false, &mounts, true) {
                     part.removable = removable;
+                    part.disk = Some(whole.clone());
                     out.push(part);
                 }
             }
@@ -769,6 +884,25 @@ mod linux {
         (!rel.is_empty()).then(|| rel.replace('/', "!"))
     }
 
+    /// Numéro de série du matériel, d'après le dossier d'un disque dans `/sys`
+    /// (celui de son disque pour une partition) : attribut `serial` (NVMe, MMC,
+    /// virtio), page 0x80 d'un disque SCSI ou SATA, sinon celui du périphérique
+    /// USB qui le porte. Vide si le noyau ne le donne pas. Rien n'est demandé au
+    /// support : le noyau l'a lu au branchement.
+    pub fn hardware_serial(sys: &Path) -> String {
+        let disk = if sys.join("partition").exists() { sys.parent().unwrap_or(sys) } else { sys };
+        let plain = |p: PathBuf| Some(read_trim(p)).filter(|s| !s.is_empty());
+        // Page 0x80 : quatre octets d'en-tête, dont la longueur, puis le numéro en ASCII.
+        let page = || {
+            let b = fs::read(disk.join("device/vpd_pg80")).ok()?;
+            let n = *b.get(3)? as usize;
+            let s: String = b.get(4..(4 + n).min(b.len()))?.iter().filter(|c| c.is_ascii_graphic() || **c == b' ').map(|&c| c as char).collect();
+            Some(s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+        let usb = || disk.ancestors().find(|d| d.join("idVendor").exists()).and_then(|d| plain(d.join("serial")));
+        plain(disk.join("serial")).or_else(|| plain(disk.join("device/serial"))).or_else(page).or_else(usb).unwrap_or_default()
+    }
+
     /// Ce que le système dit du périphérique ouvert, et de lui seul : modèle,
     /// montages (ceux de ses partitions pour un disque entier), et marque de
     /// lecture seule du noyau. Aucun autre périphérique n'est ouvert pour cela.
@@ -793,6 +927,10 @@ mod linux {
             if !points.is_empty() {
                 meta.push((tr!("Monté sur", "Mounted on").to_string(), points.join(", ")));
             }
+        }
+        let serial = hardware_serial(&sys);
+        if !serial.is_empty() {
+            meta.push((super::hardware_serial_label().to_string(), serial));
         }
         meta.push((tr!("Protection en écriture (noyau)", "Write protection (kernel)").to_string(), read_only_text(&sys, file)));
         meta
@@ -960,6 +1098,7 @@ mod windows {
     const FSCTL_ALLOW_EXTENDED_DASD_IO: u32 = 0x0009_0083;
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
+    const DRIVE_CDROM: u32 = 5;
     const DRIVE_RAMDISK: u32 = 6;
 
     /// Interroge le pilote ; retourne le nombre d'octets écrits dans `output`.
@@ -1019,31 +1158,43 @@ mod windows {
         disk
     }
 
-    /// Modèle du disque et caractère amovible (STORAGE_DEVICE_DESCRIPTOR).
-    pub fn model(file: &File) -> (String, bool) {
+    /// Modèle du disque, caractère amovible et numéro de série du matériel
+    /// (STORAGE_DEVICE_DESCRIPTOR).
+    pub fn model(file: &File) -> (String, bool, String) {
         let mut out = [0u8; 1024];
         // STORAGE_PROPERTY_QUERY à zéro : propriété « périphérique », requête standard.
         let Some(n) = ioctl(file, IOCTL_STORAGE_QUERY_PROPERTY, &[0u8; 12], &mut out) else {
-            return (String::new(), false);
+            return (String::new(), false, String::new());
         };
         let out = &out[..n.min(out.len())];
         // Les textes sont désignés par leur position dans le tampon ; 0 : absent.
         let text = |field: usize| -> String {
-            let at = le32(out, field) as usize;
+            // Descripteur trop court pour ce champ, texte absent (0) ou sans objet (-1).
+            let at = if field + 4 <= out.len() { le32(out, field) as usize } else { 0 };
             if at == 0 || at >= out.len() {
                 return String::new();
             }
             String::from_utf8_lossy(out[at..].split(|&c| c == 0).next().unwrap_or(&[])).trim().to_string()
         };
-        (format!("{} {}", text(12), text(16)).trim().to_string(), out.get(10).is_some_and(|&b| b != 0))
+        (format!("{} {}", text(12), text(16)).trim().to_string(), out.get(10).is_some_and(|&b| b != 0), text(24))
     }
 
     pub fn describe(_path: &Path, file: &File) -> Vec<(String, String)> {
-        let (model, _) = model(file);
-        if model.is_empty() {
-            Vec::new()
-        } else {
-            vec![(tr!("Modèle", "Model").to_string(), model)]
+        let (model, _, serial) = model(file);
+        [(tr!("Modèle", "Model"), model), (super::hardware_serial_label(), serial)].into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.to_string(), v)).collect()
+    }
+
+    /// Où se trouve un volume : (disque, position), s'il tient en un seul
+    /// morceau sur un seul disque. Ouvert sans aucun droit d'accès, ce qui
+    /// suffit pour cette question : la réponse vient même sans être administrateur.
+    fn position(volume: &str) -> Option<(u32, u64)> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new().access_mode(0).open(volume).ok()?;
+        let mut out = [0u8; 8 + 24 * 32];
+        let n = ioctl(&file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out)?;
+        match disk_extents(&out[..n])[..] {
+            [(disk, start, _)] => Some((disk, start)),
+            _ => None,
         }
     }
 
@@ -1054,8 +1205,8 @@ mod windows {
                 if size == 0 {
                     return; // lecteur sans support
                 }
-                let (model, rem) = model(&file);
-                out.push(DeviceInfo { path: path.into(), whole, size, model, removable: removable || rem, mounts, denied: false });
+                let (model, rem, _) = model(&file);
+                out.push(DeviceInfo { path: path.into(), whole, size, model, removable: removable || rem, mounts, ..Default::default() });
             }
             // Le périphérique existe, mais il faut être administrateur pour le lire.
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -1066,9 +1217,10 @@ mod windows {
     }
 
     pub fn list() -> Vec<DeviceInfo> {
-        let mut out = Vec::new();
-        for n in 0..32 {
-            probe(&mut out, format!(r"\\.\PhysicalDrive{n}"), true, Vec::new(), false);
+        let (mut disks, mut volumes) = (Vec::new(), Vec::new());
+        // Les numéros ne se suivent pas toujours : un lecteur de cartes en prend un par fente.
+        for n in 0..64 {
+            probe(&mut disks, format!(r"\\.\PhysicalDrive{n}"), true, Vec::new(), false);
         }
         // SAFETY : fonction sans argument, qui retourne un masque de bits.
         let mask = unsafe { GetLogicalDrives() };
@@ -1080,11 +1232,16 @@ mod windows {
             let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain(std::iter::once(0)).collect();
             // SAFETY : `root` est une chaîne UTF-16 terminée par un zéro.
             let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
-            if matches!(kind, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_RAMDISK) {
-                probe(&mut out, format!(r"\\.\{letter}:"), false, vec![format!("{letter}:")], kind == DRIVE_REMOVABLE);
+            if matches!(kind, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_CDROM | DRIVE_RAMDISK) {
+                let path = format!(r"\\.\{letter}:");
+                let before = volumes.len();
+                probe(&mut volumes, path.clone(), false, vec![format!("{letter}:")], matches!(kind, DRIVE_REMOVABLE | DRIVE_CDROM));
+                if let (Some(v), Some((disk, start))) = (volumes.get_mut(before), position(&path)) {
+                    (v.disk, v.start) = (Some(format!(r"\\.\PhysicalDrive{disk}").into()), Some(start));
+                }
             }
         }
-        out
+        under_disks(disks, volumes)
     }
 
     pub fn locate(folder: &Path) -> Result<Located> {
@@ -1214,12 +1371,13 @@ mod macos {
         found.sort();
         found
             .into_iter()
-            .map(|(_, slice, name)| {
+            .map(|(disk, slice, name)| {
                 let path = PathBuf::from("/dev").join(name);
                 let opened = File::open(&path);
                 let denied = matches!(&opened, Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
                 let size = opened.ok().and_then(|f| geometry(&f)).map_or(0, |g| g.0);
-                DeviceInfo { path, whole: slice == 0, size, denied, ..Default::default() }
+                let disk = (slice > 0).then(|| PathBuf::from(format!("/dev/rdisk{disk}")));
+                DeviceInfo { path, whole: slice == 0, size, denied, disk, ..Default::default() }
             })
             .filter(|d| d.size > 0 || d.denied)
             .collect()
@@ -1299,6 +1457,50 @@ mod tests {
         assert!(disk_numbers(&[]).is_empty());
     }
 
+    /// Position des volumes, dans la même réponse.
+    #[test]
+    fn etendues_d_un_volume_windows() {
+        let mut b = vec![0u8; 8 + 24];
+        (b[0], b[8]) = (1, 2);
+        b[16..24].copy_from_slice(&1_048_576u64.to_le_bytes());
+        b[24..32].copy_from_slice(&50_000u64.to_le_bytes());
+        assert_eq!(disk_extents(&b), vec![(2, 1_048_576, 50_000)]);
+        assert!(disk_extents(&b[..20]).is_empty() && disk_extents(&[]).is_empty());
+    }
+
+    fn vu(path: &str, disk: Option<&str>, start: Option<u64>, size: u64) -> DeviceInfo {
+        DeviceInfo { path: path.into(), whole: disk.is_none(), disk: disk.map(PathBuf::from), start, size, ..Default::default() }
+    }
+
+    fn lue(number: usize, offset: u64, len: u64, content: &str) -> Listed {
+        Listed { number, offset, len, content: content.into() }
+    }
+
+    /// Carte mémoire de Raspberry Pi sous Windows : seule la partition FAT a une
+    /// lettre ; les autres, lues dans la table, sont listées avec elle.
+    #[test]
+    fn partitions_sans_lettre_listees() {
+        let (d0, d1) = (r"\\.\PhysicalDrive0", r"\\.\PhysicalDrive1");
+        let liste = under_disks(vec![vu(d0, None, None, 500), vu(d1, None, None, 100)], vec![vu(r"\\.\E:", Some(d1), Some(4), 10), vu(r"\\.\C:", Some(d0), Some(30), 400), vu(r"\\.\Z:", Some(r"\\.\PhysicalDrive9"), Some(0), 1)]);
+        assert_eq!(liste.iter().map(|d| d.path.to_string_lossy().into_owned()).collect::<Vec<_>>(), [d0, r"\\.\C:", d1, r"\\.\E:", r"\\.\Z:"]);
+        let own = merge_table(&liste[2], vec![liste[3].clone()], vec![lue(1, 4, 10, "FAT32"), lue(3, 20, 80, "ext4")]);
+        assert_eq!(own.len(), 2);
+        assert_eq!((own[0].path.to_str(), own[0].table_only, own[0].content.as_str()), (Some(r"\\.\E:"), None, "FAT32"));
+        assert_eq!((own[1].path.to_str(), own[1].table_only, own[1].start), (Some(d1), Some(3), Some(20)), "s'ouvre par son disque");
+        assert_eq!(own[1].title(), "Partition 3 — 80 o — ext4");
+    }
+
+    /// macOS ne donne pas la position des tranches : reconnues à leur taille, dans l'ordre.
+    #[test]
+    fn tranches_macos_reconnues_a_leur_taille() {
+        let d = vu("/dev/rdisk2", None, None, 100);
+        let own = vec![vu("/dev/rdisk2s1", Some("/dev/rdisk2"), None, 10), vu("/dev/rdisk2s2", Some("/dev/rdisk2"), None, 10)];
+        let l = merge_table(&d, own, vec![lue(1, 5, 10, "FAT32"), lue(2, 20, 10, "ext4"), lue(3, 40, 7, "XFS")]);
+        assert_eq!(l.iter().map(|x| (x.path.to_str().unwrap(), x.content.as_str(), x.table_only)).collect::<Vec<_>>(), [("/dev/rdisk2s1", "FAT32", None), ("/dev/rdisk2s2", "ext4", None), ("/dev/rdisk2", "XFS", Some(3))]);
+        // Une partition du système absente de la table (étendue, sous Linux) reste listée.
+        assert_eq!(merge_table(&d, vec![vu("/dev/sdb4", Some("/dev/sdb"), Some(3), 1)], Vec::new()).len(), 1);
+    }
+
     /// Formes d'un périphérique Windows que la garde sait comparer (point 4 de
     /// la revue : `//./E:` n'était pas reconnu, et l'écriture était permise).
     #[test]
@@ -1354,6 +1556,30 @@ mod tests {
         assert_eq!(disks("dm-0"), vec!["sdb", "sdc"]);
         assert_eq!(disks("md0p1"), vec!["sdb", "sdc"]);
         assert!(disks("absent").is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Numéro de série du matériel : page 0x80 d'un disque SATA, attribut d'un
+    /// NVMe, descripteur USB d'une clé, et celui du disque pour une partition.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn numero_de_serie_linux() {
+        let base = std::env::temp_dir().join(format!("oexplore-sys-serie-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (sata, nvme, cle) = (base.join("ata1/block/sda"), base.join("nvme0/nvme0n1"), base.join("usb1/1-2/1-2:1.0/host4/block/sdb"));
+        for d in [sata.join("device"), sata.join("sda1"), nvme.join("device"), cle.join("device")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(sata.join("sda1/partition"), "1\n").unwrap();
+        std::fs::write(sata.join("device/vpd_pg80"), b"\x00\x80\x00\x0a  WD-12AB \0\0").unwrap();
+        std::fs::write(nvme.join("device/serial"), "S4EVNX0M123456      \n").unwrap();
+        std::fs::write(base.join("usb1/1-2/idVendor"), "0781\n").unwrap();
+        std::fs::write(base.join("usb1/1-2/serial"), "4C530001\n").unwrap();
+        assert_eq!(linux::hardware_serial(&sata), "WD-12AB");
+        assert_eq!(linux::hardware_serial(&sata.join("sda1")), "WD-12AB");
+        assert_eq!(linux::hardware_serial(&nvme), "S4EVNX0M123456");
+        assert_eq!(linux::hardware_serial(&cle), "4C530001");
+        assert_eq!(linux::hardware_serial(&base), "");
         let _ = std::fs::remove_dir_all(&base);
     }
 

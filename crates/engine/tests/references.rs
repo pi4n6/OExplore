@@ -97,6 +97,38 @@ fn ntfs_comme_tsk_et_ntfscat() {
     let slack = (1..vol.catalog.nodes.len() as u32).find(|&i| vol.node(i).name == oexplore_engine::fs::ntfs::MFT_SLACK_NAME).unwrap();
     assert_eq!(vol.node(slack).size, 164_128);
     assert_eq!(vol.node(slack).status, Status::Virtual);
+    assert!(vol.node(slack).is_raw_area());
+}
+
+/// L'espace non alloué n'est pas un fichier : quand il commence par une photo
+/// effacée, il n'en prend pas le type.
+#[test]
+fn espace_non_alloue_sans_type() {
+    use std::io::{Seek, SeekFrom, Write};
+    let p = fixture("fat.img", "non-alloue");
+    let premier = {
+        let ev = open(&p);
+        let r = ev.volumes[0].free_runs.iter().find(|r| r.len > 0).copied().unwrap();
+        assert!(!r.sparse);
+        ev.volumes[0].offset + r.offset
+    };
+    let mut f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    f.seek(SeekFrom::Start(premier)).unwrap();
+    f.write_all(b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00").unwrap();
+    drop(f);
+    let ev = open(&p);
+    let vol = &ev.volumes[0];
+    let libre = (1..vol.catalog.nodes.len() as u32).find(|&i| vol.node(i).name == oexplore_engine::UNALLOCATED_NAME).unwrap();
+    assert!(vol.node(libre).is_raw_area() && oexplore_engine::texte::est_non_alloue(vol, libre));
+    let debut = vol.read_head(libre, 4096).unwrap();
+    assert_eq!(oexplore_engine::sig::identify(&debut, "").type_name(), "JPEG", "l'espace libre commence bien par un JPEG");
+    let (ident, erreur) = oexplore_engine::sig::identify_in(vol, libre);
+    assert!(erreur.is_none() && ident.ftype.is_none() && !ident.by_content && !ident.mismatch);
+    assert_eq!(ident.category, oexplore_engine::sig::Category::Other);
+    assert!(oexplore_engine::sig::identify_head_in(vol, libre, &debut).ftype.is_none());
+    // Seules les zones brutes sont concernées : les fichiers gardent leur type.
+    assert!((1..vol.catalog.nodes.len() as u32).any(|i| oexplore_engine::sig::identify_in(vol, i).0.by_content));
+    let _ = std::fs::remove_dir_all(p.parent().unwrap());
 }
 
 /// Clusters de 64 Kio sur des secteurs de 512 octets (« format /A:64K ») :
@@ -491,6 +523,40 @@ fn dmg_udif_comme_l_image_brute() {
     assert_eq!(ev.source.bad_sectors().first(), Some(&0));
 }
 
+/// Petits fichiers et petits dossiers rangés dans leur inode (`inline_data`),
+/// écrits par le noyau Linux ; valeurs attendues relevées par md5sum sur le
+/// volume monté. Le contenu de ces dossiers n'apparaissait pas, sans un mot,
+/// et un fichier de plus de 60 octets était coupé.
+#[test]
+fn ext4_contenu_range_dans_l_inode() {
+    let ev = open(&fixture("ext4-inline.img", "ext4-inline"));
+    let vol = &ev.volumes[0];
+    assert_eq!((vol.fs, vol.label.as_str()), (FsKind::Ext4, "INLINE"));
+    for (path, size, md5) in [
+        ("/petit/a", 1, "0cc175b9c0f1b6a831c399e269772661"),
+        ("/petit/fond/b", 60, "3cb5465a7e33b90e250e8e24a764e65a"),
+        ("/moyen/fichier de 61 octets c", 61, "b43ddefb5454570e92a371a73c69fe15"),
+        ("/moyen/fichier de 160 octets c", 160, "1d23113093e3ce30e0a0991a68f3b5b9"),
+        ("/moyen/fichier de 300 octets c", 300, "baaab0671f3f4ccbe7a6827fcac2bf82"),
+        ("/moyen/fichier de 5000 octets c", 5000, "db0c1d85686537aa5dc7ae6d44a00e7a"),
+    ] {
+        let id = find(vol, path);
+        let h = hash::hash_node(vol, id, &AtomicBool::new(false), &|_, _| {}).unwrap().unwrap();
+        assert_eq!((vol.node(id).size, h.md5.as_str(), h.missing), (size, md5, 0), "{path}");
+    }
+    let link = find(vol, "/moyen/lien");
+    assert_eq!(vol.read_head(link, 200).unwrap(), format!("{}abc", "cible/".repeat(12)).as_bytes());
+    // Rien d'autre dans ces dossiers. L'attribut de l'utilisateur est montré, pas
+    // « system.data », qui est la suite du contenu.
+    let mut names: Vec<&str> = vol.catalog.nodes.iter().filter(|n| n.status == Status::Allocated).map(|n| n.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names.iter().filter(|n| n.contains(':')).collect::<Vec<_>>(), [&"fichier de 300 octets c:user.origine"]);
+    assert_eq!(names.iter().filter(|n| !n.is_empty()).count(), 11, "{names:?}");
+    // Effacé, sans nom ; son contenu est resté dans l'inode.
+    let deleted = vol.catalog.nodes.iter().position(|n| n.status == Status::Orphan).expect("inode effacé") as u32;
+    assert_eq!(vol.read_head(deleted, 200).unwrap(), "e".repeat(40).as_bytes());
+}
+
 /// Attributs étendus et propriétaire ext4 (`fixtures/fabrication/xattr.sh`),
 /// relevés avec debugfs (« ea_list », « stat ») : l'un dans l'inode, l'autre
 /// dans le bloc 1123.
@@ -567,4 +633,76 @@ fn ext4_fichier_entierement_creux_garde_sa_taille() {
     let f = find(vol, "/plein.bin");
     assert_eq!(vol.data_len(f), 20_000);
     assert_eq!(sha256(vol, f), "013c7570bf020df59a73952ef135f4faab4f9e624894847ba66696374aeed855");
+}
+
+/// Point 9 de la revue du 27 décembre : le format QCOW2 demande de refuser une
+/// image dont un bit « incompatible » est inconnu. Avec des tables L2 étendues
+/// (bit 4, `qemu-img create -o extended_l2=on`), le disque se lisait de travers,
+/// sans avertissement.
+#[test]
+fn qcow2_a_fonction_inconnue_refuse() {
+    let p = fixture("comp.qcow2", "incompatible");
+    let sain = std::fs::read(&p).unwrap();
+    assert_eq!(sain[7], 3, "image en version 3");
+    let ouvrir = |bits: u8| {
+        let mut d = sain.clone();
+        d[79] |= bits;
+        std::fs::write(&p, d).unwrap();
+        open_evidence(&p, &|_, _, _| {}).map(|_| ()).map_err(|e| format!("{e:#}"))
+    };
+    assert_eq!(ouvrir(0), Ok(()));
+    assert_eq!(ouvrir(1), Ok(()), "« sale » : lue, avec un avertissement");
+    assert!(ouvrir(0x10).unwrap_err().contains("tables L2 étendues"));
+    assert!(ouvrir(0x40).unwrap_err().contains("bits 0x40"));
+    let _ = std::fs::remove_dir_all(p.parent().unwrap());
+}
+
+/// Point 15 de la revue du 27 décembre : une série `.001` dont un segment, autre
+/// que le dernier, n'a pas la taille du premier est signalée ; tout ce qui le
+/// suit serait décalé.
+#[test]
+fn segments_de_tailles_incoherentes_signales() {
+    let p = fixture("fat.img", "tailles");
+    let data = std::fs::read(&p).unwrap();
+    let dir = p.parent().unwrap();
+    let taille = data.len() / 4 + 512;
+    let morceaux: Vec<&[u8]> = data.chunks(taille).collect();
+    let ecrire = |i: usize, d: &[u8]| std::fs::write(dir.join(format!("disque.{:03}", i + 1)), d).unwrap();
+    for (i, m) in morceaux.iter().enumerate() {
+        ecrire(i, m);
+    }
+    let avis = || open(&dir.join("disque.001")).warnings;
+    assert!(!avis().iter().any(|w| w.contains("tailles différentes")), "dernier segment plus court : normal");
+    ecrire(1, &morceaux[1][..taille - 512]);
+    assert!(avis().iter().any(|w| w.contains("tailles différentes") && w.contains(&format!("disque.002 ({} octets)", taille - 512))), "{:?}", avis());
+    ecrire(1, morceaux[1]);
+    ecrire(morceaux.len() - 1, &vec![0; taille + 512]);
+    assert!(avis().iter().any(|w| w.contains("tailles différentes")), "dernier segment plus long que les autres");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Même point : un conteneur que rien ici ne sait lire n'est pas ouvert comme
+/// une image brute vide de partitions ; le refus dit quoi en faire.
+#[test]
+fn conteneurs_non_lus_refuses() {
+    let p = fixture("fat.img", "refus");
+    let dir = p.parent().unwrap();
+    for (nom, debut, attendu) in [
+        ("a.L01", &b"LVF\x09\x0D\x0A\xFF\x00\x01"[..], "L01"),
+        ("a.Lx01", b"LEF2\x0D\x0A\x81\x00", "L01"),
+        ("a.ad1", b"ADSEGMENTEDFILE\x00", "AD1"),
+        ("a.aff", b"AFF10\r\n\x00", "affconvert"),
+        ("a.hdd", b"WithoutFreeSpace", "Parallels"),
+        ("a.dmg", b"encrcdsa\x00\x00\x00\x02", "chiffrée"),
+    ] {
+        let mut d = debut.to_vec();
+        d.resize(65536, 0);
+        std::fs::write(dir.join(nom), d).unwrap();
+        let e = open_evidence(&dir.join(nom), &|_, _, _| {}).map(|_| ()).expect_err(nom);
+        assert!(format!("{e:#}").contains(attendu), "{nom} : {e:#}");
+    }
+    // Une image brute, quelle que soit son extension, s'ouvre toujours.
+    std::fs::copy(&p, dir.join("b.ad1")).unwrap();
+    assert!(open_evidence(&dir.join("b.ad1"), &|_, _, _| {}).is_ok());
+    let _ = std::fs::remove_dir_all(dir);
 }

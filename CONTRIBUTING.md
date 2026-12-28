@@ -27,7 +27,7 @@ Merci de votre intérêt. OExplore sert à des examens dont les résultats peuve
 cargo build --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo deny check
+outils/dependances.sh   # cargo deny, système par système
 ```
 
 L'intégration continue refait ces vérifications sous Linux, Windows et macOS,

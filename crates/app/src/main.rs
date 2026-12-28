@@ -12,6 +12,7 @@ mod app;
 mod auto;
 mod balises;
 mod browserview;
+mod carving;
 mod case;
 mod childview;
 mod contenu;
@@ -51,6 +52,7 @@ mod settings;
 mod tab;
 mod theme;
 mod thumbs;
+mod titre;
 mod tree;
 mod viewer;
 

@@ -223,6 +223,8 @@ pub struct Rapport {
     /// Procédure, affaire, date, logiciel.
     pub identification: Vec<Champ>,
     pub preuve: Vec<Champ>,
+    /// Le dernier traitement de chaque sorte, et ceux qui n'ont pas été faits.
+    pub traitements: Vec<Champ>,
     /// Ce qui précède la liste des éléments : nombre, classement, dossier des copies.
     pub presentation: Vec<String>,
     pub groupes: Vec<Groupe>,
@@ -236,11 +238,45 @@ fn libelle_apercu() -> &'static str {
     tr!("Aperçu", "Preview")
 }
 
-/// Ce que le rapport dit de la preuve : chemin, format, taille, disque,
-/// empreintes et leur vérification, intégrité du format, secteurs illisibles.
+fn titre_traitements() -> &'static str {
+    tr!("Traitements effectués", "Processing carried out")
+}
+
+/// Ce que le rapport dit des traitements : pour chaque sorte, le dernier, avec sa
+/// portée, ses dates et la façon dont il a fini (un traitement arrêté ou
+/// interrompu n'a que des résultats partiels : dit en alerte) ; puis les sortes
+/// de traitements qui n'ont pas été faites, pour que leur absence se voie.
+pub fn champs_traitements(runs: &crate::affaire::Runs) -> Vec<Champ> {
+    use crate::affaire::Kind;
+    let mut v = Vec::new();
+    for k in Kind::ALL {
+        let Some(r) = runs.get(k) else { continue };
+        // État écrit dans la langue de l'interface du moment, gardé tel quel dans une affaire.
+        let entier = matches!(r.etat.as_str(), "terminé" | "finished");
+        let quand = match &r.fin {
+            Some(f) => trf!("du {} au {}", "from {} to {}", crate::app::when(&r.debut), crate::app::when(f)),
+            None => trf!("lancé le {}", "started on {}", crate::app::when(&r.debut)),
+        };
+        let mut texte = trf!("{} ; portée : {} ; {quand}", "{}; scope: {}; {quand}", capitale(&r.etat), r.portee);
+        if !r.details.is_empty() {
+            texte.push_str(&format!("\n{}", r.details));
+        }
+        v.push(Champ::new(capitale(k.label()), texte).ton(if entier { Ton::Normal } else { Ton::Alerte }));
+    }
+    let absents: Vec<&str> = Kind::ALL.into_iter().filter(|&k| k != Kind::Tags && runs.get(k).is_none()).map(Kind::label).collect();
+    if !absents.is_empty() {
+        v.push(Champ::new(tr!("Non effectués", "Not carried out"), absents.join(", ")));
+    }
+    v
+}
+
+/// Ce que le rapport dit de la preuve : format, taille, disque, empreintes et
+/// leur vérification, intégrité du format, secteurs illisibles. Son nom est
+/// sous le titre du rapport ; le dossier du poste d'examen où elle se trouve
+/// n'apporte rien au lecteur : il n'est dit nulle part, pas même dans les
+/// métadonnées qui citent ses fichiers (segments, extents d'un disque virtuel).
 pub fn champs_preuve(ev: &Evidence, image_hash: Option<&Hashes>, integrity: Option<&[oexplore_engine::source::Check]>, horloge: &crate::dates::Horloge) -> Vec<Champ> {
     let mut v = vec![
-        Champ::mono(tr!("Chemin", "Path"), ev.path.display().to_string()),
         Champ::new("Format", ev.format.label()),
         Champ::new(tr!("Taille", "Size"), trf!("{} ({} octets)", "{} ({} bytes)", fmt_size(ev.source.len()), ev.source.len())),
         Champ::new(tr!("Partitionnement", "Partitioning"), ev.scheme.label()),
@@ -250,9 +286,11 @@ pub fn champs_preuve(ev: &Evidence, image_hash: Option<&Hashes>, integrity: Opti
     for (k, val) in ev.disk.rows(ev.source.len()) {
         v.push(Champ::new(k, val));
     }
+    let dossiers = dossiers_du_poste(ev);
     for (k, val) in &ev.meta {
+        let val = dossiers.iter().fold(val.clone(), |v, d| v.replace(d.as_str(), ""));
         let ton = if k == tr!("Attention", "Warning") || k == tr!("Erreurs d'acquisition", "Acquisition errors") { Ton::Alerte } else { Ton::Normal };
-        v.push(Champ::new(k.clone(), val.clone()).ton(ton));
+        v.push(Champ::new(k.clone(), val).ton(ton));
     }
     for h in &ev.stored_hashes {
         v.push(Champ::mono(trf!("Empreinte stockée {}", "Stored hash {}", h.algorithm), h.hex.clone()));
@@ -294,6 +332,27 @@ pub fn champs_preuve(ev: &Evidence, image_hash: Option<&Hashes>, integrity: Opti
         v.push(Champ::new(tr!("Secteurs illisibles", "Unreadable sectors"), trf!("{errors}, lus comme des zéros : {}", "{errors}, read as zeros: {}", list.join(", "))).ton(Ton::Alerte));
     }
     v
+}
+
+/// Dossiers du poste d'examen où sont les fichiers d'une image, séparateur
+/// final compris, du plus long au plus court. Aucun pour un disque ou un
+/// dossier lu en direct : leur chemin est leur nom.
+fn dossiers_du_poste(ev: &Evidence) -> Vec<String> {
+    if ev.is_live() {
+        return Vec::new();
+    }
+    let mut d: Vec<String> = ev
+        .files()
+        .iter()
+        .filter_map(|f| f.parent())
+        // La racine seule (« / », « C:\ ») n'est pas un dossier à taire.
+        .filter(|p| p.components().any(|c| matches!(c, std::path::Component::Normal(_))))
+        .map(|p| p.display().to_string())
+        .map(|p| if p.ends_with(['/', '\\']) { p } else { format!("{p}{}", std::path::MAIN_SEPARATOR) })
+        .collect();
+    d.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    d.dedup();
+    d
 }
 
 // ------------------------------------------------------------------ HTML
@@ -367,6 +426,10 @@ pub fn html(r: &Rapport) -> String {
     champs_html(&mut o, &r.identification);
     o.push_str(tr!("<h2>Preuve examinée</h2>", "<h2>Evidence examined</h2>"));
     champs_html(&mut o, &r.preuve);
+    if !r.traitements.is_empty() {
+        let _ = write!(o, "<h2>{}</h2>", esc(titre_traitements()));
+        champs_html(&mut o, &r.traitements);
+    }
     let _ = trm!(write!(o, "<h2>Éléments balisés ({})</h2>", "<h2>Tagged items ({})</h2>", r.distincts));
     for p in &r.presentation {
         let _ = write!(o, "<p>{}</p>", esc(p));
@@ -434,6 +497,10 @@ pub fn pdf(r: &Rapport, cree: &str) -> (Vec<u8>, usize) {
     champs_pdf(&mut d, &r.identification);
     d.section(tr!("Preuve examinée", "Evidence examined"));
     champs_pdf(&mut d, &r.preuve);
+    if !r.traitements.is_empty() {
+        d.section(titre_traitements());
+        champs_pdf(&mut d, &r.traitements);
+    }
     d.section(&trf!("Éléments balisés ({})", "Tagged items ({})", r.distincts));
     for p in &r.presentation {
         d.texte(p, Fonte::Texte, 9.0, false, Couleur::NOIR);
@@ -492,6 +559,27 @@ pub fn pdf(r: &Rapport, cree: &str) -> (Vec<u8>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Point 15 de la revue du 27 décembre : le rapport dit quels traitements ont
+    /// été faits, sur quoi, et s'ils sont allés au bout ; ceux qui manquent aussi.
+    #[test]
+    fn traitements_effectues_au_rapport() {
+        use crate::affaire::{Kind, Run, Runs};
+        let mut runs = Runs::default();
+        let run = |etat: &str, details: &str| Run { debut: "2026-12-27T10:00:00Z".into(), fin: Some("2026-12-27T10:05:00Z".into()), portee: "toute l'image".into(), details: details.into(), etat: etat.into(), job: 0 };
+        *runs.slot(Kind::Hashes) = Some(run("terminé", ""));
+        *runs.slot(Kind::Carving) = Some(run(crate::affaire::cancelled(), "alignement de 512 octets"));
+        let v = champs_traitements(&runs);
+        assert_eq!(v.iter().map(|c| (c.libelle.as_str(), c.ton)).collect::<Vec<_>>(), [("Empreintes des fichiers", Ton::Normal), ("Carving", Ton::Alerte), ("Non effectués", Ton::Normal)]);
+        assert!(v[0].valeur.starts_with("Terminé ; portée : toute l'image ; du "), "{}", v[0].valeur);
+        assert!(v[1].valeur.starts_with("Arrêté à la demande (résultats partiels)") && v[1].valeur.ends_with("\nalignement de 512 octets"), "{}", v[1].valeur);
+        assert!(v[2].valeur.contains("entropie") && !v[2].valeur.contains("carving") && !v[2].valeur.contains("balises"), "{}", v[2].valeur);
+        let r = Rapport { traitements: v, ..Rapport::default() };
+        let h = html(&r);
+        assert!(h.contains("<h2>Traitements effectués</h2>") && h.contains("<td class=\"alerte\">Arrêté à la demande"), "{h}");
+        assert!(!html(&Rapport::default()).contains("Traitements effectués"));
+        assert!(pdf(&r, "20261227100000").0.len() > pdf(&Rapport::default(), "20261227100000").0.len());
+    }
 
     #[test]
     fn base64_rfc4648() {

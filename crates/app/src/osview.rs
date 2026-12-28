@@ -861,7 +861,7 @@ fn write_export(bus: &Bus, path: &std::path::Path, data: &[u8], message: &str) {
     if !crate::garde::allow(bus, path) {
         return;
     }
-    match std::fs::write(path, data) {
+    match oexplore_engine::ecriture::ecrire(path, data) {
         Ok(()) => bus.send(Msg::Notice(trf!("{} SHA-256 du fichier : {}.", "{} SHA-256 of the file: {}.", message.trim_end(), oexplore_engine::hash::sha256_hex(data)))),
         Err(e) => bus.send(Msg::Log(trf!("Export impossible vers {} : {e}", "Cannot export to {}: {e}", path.display()))),
     }

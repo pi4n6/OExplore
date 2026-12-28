@@ -24,6 +24,8 @@ use crate::source::{read_vec, ImageSource, Source};
 
 const EXTENTS_FL: u32 = 0x8_0000;
 const INLINE_FL: u32 = 0x1000_0000;
+/// Attribut étendu qui porte la suite d'un contenu rangé dans l'inode.
+const INLINE_ATTR: &str = "system.data";
 /// Dossier indexé (htree).
 const INDEX_FL: u32 = 0x1000;
 const MAX_ORPHANS: usize = 200_000;
@@ -330,8 +332,15 @@ impl Ext<'_> {
             return (DataLoc::None, 0);
         }
         let symlink = ino.mode & 0xF000 == 0xA000;
-        if ino.flags & INLINE_FL != 0 || (symlink && ino.size < 60) {
-            return (DataLoc::Inline(ino.block[..(ino.size as usize).min(60)].into()), 0);
+        if ino.flags & INLINE_FL != 0 {
+            let mut content = self.inline_content(ino);
+            // Suite absente ou plus courte que la taille du fichier : inode abîmé.
+            let flag = if (content.len() as u64) < ino.size { F_TORN } else { 0 };
+            content.truncate(ino.size.min(usize::MAX as u64) as usize);
+            return (DataLoc::Inline(content.into()), flag);
+        }
+        if symlink && ino.size < 60 {
+            return (DataLoc::Inline(ino.block[..ino.size as usize].into()), 0);
         }
         let blocks = ino.size.div_ceil(self.bs).min(self.blocks_count);
         let mut runs = Vec::new();
@@ -395,12 +404,20 @@ impl Ext<'_> {
         (DataLoc::Runs(runs.into()), 0)
     }
 
+    /// Contenu rangé dans l'inode lui-même (`inline_data`) : les 60 octets des
+    /// pointeurs de blocs, puis la valeur de l'attribut étendu « system.data ».
+    fn inline_content(&self, ino: &Inode) -> Vec<u8> {
+        let mut content = ino.block.to_vec();
+        content.extend(self.xattrs(ino, &mut 0).into_iter().find(|(name, _)| name == INLINE_ATTR).map(|(_, v)| v).unwrap_or_default());
+        content
+    }
+
     /// Contenu d'un dossier, et nombre d'octets qui n'ont pas pu être lus
     /// (remplacés par des zéros) : un dossier illisible ne doit pas passer
     /// pour un dossier vide.
     fn read_all(&self, data: &DataLoc, size: u64) -> (Vec<u8>, u64) {
         match data {
-            DataLoc::Inline(b) => (b.to_vec(), 0),
+            DataLoc::Inline(b) => (b.to_vec(), size.saturating_sub(b.len() as u64)),
             DataLoc::Runs(r) => {
                 let len = size.min(runs_len(r)).min(256 << 20) as usize;
                 let mut v = vec![0u8; len];
@@ -487,6 +504,18 @@ fn parse_dir_block(blk: &[u8], inodes_count: u64, index_dir: bool, index_root: b
         }
         off = end;
     }
+}
+
+/// Quand un dossier grandit, le noyau partage ses blocs et déplace des entrées
+/// sans effacer les anciennes : même nom et même inode qu'une entrée présente
+/// du dossier, ce sont des copies, pas des fichiers effacés. De même, une
+/// entrée effacée restée en double n'est gardée qu'une fois.
+fn retirer_copies(entries: &mut Vec<(u64, String, u8, bool)>) {
+    if !entries.iter().any(|e| e.3) {
+        return;
+    }
+    let mut vues: HashSet<(u64, String)> = entries.iter().filter(|e| !e.3).map(|e| (e.0, e.1.clone())).collect();
+    entries.retain(|e| !e.3 || vues.insert((e.0, e.1.clone())));
 }
 
 pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
@@ -632,11 +661,20 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
             unreadable_dirs.push(dir_ino);
         }
         let mut entries = Vec::new();
-        let step = if matches!(data, DataLoc::Inline(_)) { bytes.len().max(1) } else { bs as usize };
         let indexed = ino.flags & INDEX_FL != 0;
-        for (i, blk) in bytes.chunks(step).enumerate() {
+        let parts: Vec<&[u8]> = if matches!(data, DataLoc::Inline(_)) {
+            // Dossier rangé dans l'inode : l'inode du parent (4 octets, sans
+            // entrées « . » et « .. »), des entrées jusqu'au 60e octet, et une
+            // seconde suite d'entrées dans « system.data ».
+            let (first, second) = bytes.split_at(bytes.len().min(60));
+            vec![first.get(4..).unwrap_or_default(), second]
+        } else {
+            bytes.chunks(bs as usize).collect()
+        };
+        for (i, blk) in parts.into_iter().enumerate() {
             parse_dir_block(blk, fs.inodes_count, indexed, indexed && i == 0, &mut entries);
         }
+        retirer_copies(&mut entries);
         for (child, name, ftype, del) in entries {
             let deleted = del || parent_deleted;
             let child_ino = fs.inode(child);
@@ -650,11 +688,13 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
                 Some(i) if node.flags & F_OVERWRITTEN == 0 => fs.xattrs(i, &mut ea_elsewhere),
                 _ => Vec::new(),
             };
+            let inline = child_ino.as_ref().is_some_and(|i| i.flags & INLINE_FL != 0);
             for (attr, value) in xattrs {
-                let mut a = node.clone();
-                a.name = format!("{}:{attr}", node.name);
-                a.is_dir = false;
-                a.flags = (a.flags & !F_SYMLINK) | F_ADS;
+                // Déjà lue avec le contenu du fichier, ou les entrées du dossier.
+                if inline && attr == INLINE_ATTR {
+                    continue;
+                }
+                let mut a = super::attribut(&node, &attr);
                 a.size = value.len() as u64;
                 a.data = DataLoc::Inline(Arc::from(value));
                 cat.add(a);
@@ -725,9 +765,15 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
             list.join(", ")
         ));
     }
+    // Ni journal, ni extents, ni 64 bits, ni flex_bg : ext2.
+    let ext2 = le32(&sb, 92) & 0x4 == 0 && incompat & (0x40 | 0x80 | 0x200) == 0;
     notes.push(
-        tr!("ext3/ext4 effacent les pointeurs de blocs à la suppression : le nom et les dates sont retrouvés, le contenu rarement (journal non exploité).", "ext3/ext4 erase block pointers on deletion: the name and dates are found, the content rarely (journal not used).")
-            .into(),
+        if ext2 {
+            tr!("Fichiers effacés d'ext2 : l'emplacement du contenu reste dans l'inode, il est relu tel quel (mêlé à d'autres données si sa place a été reprise). Un volume monté par un Linux récent (pilote ext4) le perd pourtant : restent le nom et les dates.", "ext2 deleted files: the location of the content stays in the inode, it is read as is (mixed with other data if its place was taken over). A volume mounted by a recent Linux (ext4 driver) loses it nonetheless: the name and dates remain.")
+        } else {
+            tr!("ext3/ext4 effacent les pointeurs de blocs à la suppression : le nom et les dates sont retrouvés, le contenu rarement (journal non exploité).", "ext3/ext4 erase block pointers on deletion: the name and dates are found, the content rarely (journal not used).")
+        }
+        .into(),
     );
 
     // ---- espace non alloué
@@ -739,4 +785,21 @@ pub fn scan(src: &Source, progress: &dyn Fn(u64, u64)) -> Result<FsScan> {
     }
     cat.finish();
     Ok(FsScan { catalog: cat, label, cluster_size: bs as u32, free_runs, notes, external: None, encryption: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Contrôle du 27 décembre : une entrée déplacée par le noyau quand le
+    /// dossier grandit laisse derrière elle sa copie, qui n'est pas un fichier
+    /// effacé ; un fichier renommé, ou remplacé par un autre du même nom, en
+    /// laisse bien une.
+    #[test]
+    fn copies_d_entrees_presentes_ecartees() {
+        let e = |i: u64, n: &str, del: bool| (i, n.to_string(), 1u8, del);
+        let mut v = vec![e(12, "a", false), e(12, "a", true), e(13, "b", true), e(14, "a", true), e(13, "b", true), e(12, "ancien", true)];
+        retirer_copies(&mut v);
+        assert_eq!(v, vec![e(12, "a", false), e(13, "b", true), e(14, "a", true), e(12, "ancien", true)]);
+    }
 }

@@ -127,8 +127,8 @@ fn images_alterees_sans_panique_ni_blocage() {
     let variants: u64 = std::env::var("OEXPLORE_MUTATIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
     let seed0: u64 = std::env::var("OEXPLORE_GRAINE").ok().and_then(|v| v.parse().ok()).unwrap_or(0x005E_ED0F_7E57);
     let fixtures = [
-        "ntfs.img", "ext4.img", "fat.img", "ntfs.E01", "gpt_disk.img", "mbr_disk.img", "dyn.vhd", "disque.vhdx", "comp.qcow2", "v2.qcow2", "flux.vmdk",
-        "wof.img", "luks1.img", "luks2.img", "rr.iso", "joliet.iso", "essai.dmg", "xattr.img", "fat-fragmente.img", "ntfs64k.img",
+        "ntfs.img", "ext4.img", "fat.img", "ntfs.E01", "erreurs.Ex01", "gpt_disk.img", "mbr_disk.img", "dyn.vhd", "disque.vhdx", "comp.qcow2", "v2.qcow2", "flux.vmdk",
+        "wof.img", "luks1.img", "luks2.img", "rr.iso", "joliet.iso", "essai.dmg", "xattr.img", "ext4-inline.img", "fat-fragmente.img", "ntfs64k.img",
         // AFF4 : disque derrière une carte (format c-aff4, zone illisible), conteneur logique (pyaff4).
         "mbr_disk.aff4", "logique.aff4",
     ];

@@ -15,7 +15,7 @@ body:
     attributes:
       label: Version et commit / Version and commit
       description: Fenêtre « À propos », ou `oexplore-cli --version`.
-      placeholder: "0.2.0 (abc1234)"
+      placeholder: "0.3.0 (abc1234)"
     validations:
       required: true
   - type: dropdown

@@ -859,6 +859,7 @@ impl Unlock for LuksUnlock {
         let who = trf!("phrase de passe, emplacement de clé {slot}", "passphrase, key slot {slot}");
         let mut enc = self.encryption.clone().unwrap_or_else(|| Encryption::new(crate::crypto::EncKind::Luks2, true, ""));
         enc.unlocked = Some(who.clone());
+        enc.clear_source = true;
         enc.summary = trf!(
             "Volume LUKS{} déverrouillé ({who}) : son contenu est déchiffré à la lecture, en mémoire ; la preuve n'est pas modifiée.", "LUKS{} volume unlocked ({who}): its content is decrypted when read, in memory; the evidence is not modified.",
             self.header.version

@@ -218,8 +218,8 @@ criteria = "safe-to-deploy"
 version = "1.12.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.bzip2-rs]]
-version = "0.1.2"
+[[exemptions.bzip2]]
+version = "0.6.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.calloop]]
@@ -442,10 +442,6 @@ criteria = "safe-to-deploy"
 version = "0.5.4"
 criteria = "safe-to-deploy"
 
-[[exemptions.ewf]]
-version = "0.4.10"
-criteria = "safe-to-deploy"
-
 [[exemptions.fastrand]]
 version = "2.5.0"
 criteria = "safe-to-deploy"
@@ -512,10 +508,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.glifo]]
 version = "0.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.glob]]
-version = "0.3.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.glow]]
@@ -726,6 +718,10 @@ criteria = "safe-to-deploy"
 version = "0.13.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.libbz2-rs-sys]]
+version = "0.2.8"
+criteria = "safe-to-deploy"
+
 [[exemptions.libc]]
 version = "0.2.191"
 criteria = "safe-to-deploy"
@@ -776,10 +772,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.log]]
 version = "0.4.35"
-criteria = "safe-to-deploy"
-
-[[exemptions.lru]]
-version = "0.18.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.lz4_flex]]
@@ -1154,10 +1146,6 @@ criteria = "safe-to-deploy"
 version = "0.9.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.safe-read]]
-version = "0.2.3"
-criteria = "safe-to-deploy"
-
 [[exemptions.same-file]]
 version = "1.0.6"
 criteria = "safe-to-deploy"
@@ -1192,10 +1180,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.sevenz-rust2]]
 version = "0.21.6"
-criteria = "safe-to-deploy"
-
-[[exemptions.sha-1]]
-version = "0.10.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.sha1]]

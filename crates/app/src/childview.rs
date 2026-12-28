@@ -65,8 +65,15 @@ pub fn show(ui: &mut egui::Ui, r: &ChildrenReport, ev: Option<&Evidence>, waitin
     if rep.interrupted {
         ui.colored_label(ui.visuals().warn_fg_color, tr!("Extraction interrompue : le bilan est partiel.", "Extraction interrupted: the summary is partial."));
     }
-    if rep.capped {
-        ui.colored_label(ui.visuals().warn_fg_color, tr!("Limite d'objets atteinte : l'extraction s'est arrêtée.", "Object limit reached: the extraction stopped."));
+    if let Some((used, physical)) = rep.memory_full {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            trf!(
+                "Extraction arrêtée avant la fin : la mémoire du poste était presque pleine ({} occupés par OExplore sur {}). Ce qui est extrait reste. Pour la suite, extrayez par parties (sélection, onglet), ou sur un poste qui a plus de mémoire.", "Extraction stopped before the end: this computer's memory was almost full ({} used by OExplore out of {}). What has been extracted remains. For the rest, extract in parts (selection, tab), or on a computer with more memory.",
+                oexplore_engine::catalog::fmt_size(used),
+                oexplore_engine::catalog::fmt_size(physical)
+            ),
+        );
     }
     ui.horizontal(|ui| {
         if waiting > 0 {

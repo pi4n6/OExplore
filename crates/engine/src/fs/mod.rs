@@ -94,3 +94,23 @@ impl Decompressed {
         Ok((data, tainted))
     }
 }
+
+/// Nœud d'un attribut étendu de `base`, listé à côté de lui sous le nom
+/// « fichier:attribut », comme un flux NTFS. Son contenu reste à donner.
+pub(super) fn attribut(base: &crate::catalog::Node, nom: &str) -> crate::catalog::Node {
+    use crate::catalog::{DataLoc, F_ADS, F_FS_COMPRESSED, F_NO_DATA, F_SYMLINK};
+    let mut n = base.clone();
+    n.name = format!("{}:{}", base.name, crate::catalog::printable_name(nom));
+    n.is_dir = false;
+    n.flags = (n.flags & !(F_SYMLINK | F_NO_DATA | F_FS_COMPRESSED)) | F_ADS;
+    n.size = 0;
+    n.data = DataLoc::None;
+    n
+}
+
+/// Note d'un volume dont `n` attributs étendus d'Apple sont listés.
+pub(super) fn note_attributs(n: usize) -> String {
+    trf!(
+        "{n} attribut(s) étendu(s) (adresse d'origine d'un téléchargement kMDItemWhereFroms, quarantaine, étiquettes du Finder…), listés comme « fichier:attribut ».", "{n} extended attribute(s) (origin address of a download kMDItemWhereFroms, quarantine, Finder tags…), listed as “file:attribute”."
+    )
+}

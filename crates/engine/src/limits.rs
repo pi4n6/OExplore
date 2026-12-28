@@ -72,18 +72,36 @@ pub fn set_threads(n: usize) {
     THREADS.store(n, Ordering::Relaxed);
 }
 
-/// Réglage tel quel (0 : automatique).
-pub fn threads_setting() -> usize {
-    THREADS.load(Ordering::Relaxed)
-}
-
 /// Fils en automatique : un cœur reste à l'interface ; 8 au plus, 1 au moins.
 pub fn auto_threads() -> usize {
     cores().saturating_sub(1).clamp(1, AUTO_MAX_THREADS)
 }
 
+thread_local! {
+    /// Ce fil est l'un de ceux d'un traitement déjà réparti sur plusieurs.
+    static SHARED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Exécute `work` sur l'un des fils d'un traitement déjà réparti : ce qu'il
+/// appelle voit `threads()` à 1, et ne lance pas à son tour d'autres fils (un
+/// lecteur qui décompresse, par exemple). Sans cela, le réglage serait dépassé.
+pub fn one_of_many<T>(work: impl FnOnce() -> T) -> T {
+    /// Rétablit l'état d'avant, même si `work` panique.
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SHARED_OUT.with(|s| s.set(self.0));
+        }
+    }
+    let _back = Back(SHARED_OUT.with(|s| s.replace(true)));
+    work()
+}
+
 /// Fils qu'un traitement peut employer, au moins 1.
 pub fn threads() -> usize {
+    if SHARED_OUT.with(|s| s.get()) {
+        return 1;
+    }
     match THREADS.load(Ordering::Relaxed) {
         0 => auto_threads(),
         n => n,
@@ -110,6 +128,29 @@ pub fn over_limit() -> Option<(u64, u64)> {
     let limit = memory_limit()?;
     let used = memory_in_use()?;
     (used > limit).then_some((used, limit))
+}
+
+/// Part de la mémoire vive du poste qu'un traitement qui remplit la mémoire
+/// peut occuper quand aucun maximum n'est réglé : au-delà, le système se met à
+/// écrire la mémoire sur le disque, puis ferme OExplore.
+const PHYSICAL_SHARE: u64 = 85;
+
+/// Mémoire du poste presque pleine : OExplore en occupe plus de
+/// `PHYSICAL_SHARE` %. Rend (occupée, mémoire vive du poste). `None` aussi quand
+/// un maximum est réglé (c'est alors lui qui compte, voir `over_limit`), ou
+/// quand l'une des deux n'est pas connue.
+pub fn almost_full() -> Option<(u64, u64)> {
+    static PHYSICAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if memory_limit().is_some() {
+        return None;
+    }
+    let physical = (*PHYSICAL.get_or_init(physical_memory))?;
+    let used = memory_in_use()?;
+    crowded(used, physical).then_some((used, physical))
+}
+
+fn crowded(used: u64, physical: u64) -> bool {
+    used > physical / 100 * PHYSICAL_SHARE
 }
 
 /// Erreur d'une lecture refusée par la limite.
@@ -325,11 +366,18 @@ mod tests {
     /// Les réglages sont globaux : un seul essai les touche, pour ne pas se
     /// gêner entre essais qui tournent en même temps.
     #[test]
+    fn memoire_du_poste_presque_pleine() {
+        assert!(!crowded(8 << 30, 16 << 30));
+        assert!(crowded(14 << 30, 16 << 30));
+        assert!(!crowded(0, 0));
+    }
+
+    #[test]
     fn fils_et_memoire() {
         set_threads(0);
         assert!((1..=AUTO_MAX_THREADS).contains(&threads()));
         set_threads(3);
-        assert_eq!((threads(), threads_setting()), (3, 3));
+        assert_eq!((threads(), THREADS.load(Ordering::Relaxed)), (3, 3));
         set_threads(0);
 
         // La limite globale reste celle par défaut (aucune) : les autres essais,

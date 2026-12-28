@@ -51,6 +51,7 @@ oexplore-affaire*
 
 # Éditeurs et systèmes.
 .DS_Store
+._*
 Thumbs.db
 desktop.ini
 *.swp

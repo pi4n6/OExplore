@@ -126,6 +126,10 @@ fn title(ctx: &Ctx) -> String {
             }
         }
     }
+    // Avant « debian_version », qu'Ubuntu et Mint gardent de Debian.
+    if let Some(n) = small(ctx, "/etc/lsb-release").and_then(|(_, t)| kv(&t).get("DISTRIB_DESCRIPTION").cloned()) {
+        return n;
+    }
     for p in ["/etc/redhat-release", "/etc/system-release", "/etc/SuSE-release"] {
         if let Some((_, t)) = small(ctx, p) {
             return t.lines().next().unwrap_or("Linux").trim().to_string();

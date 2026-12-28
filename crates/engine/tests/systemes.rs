@@ -230,7 +230,7 @@ fn sans_systeme_installe() {
     let links = table(&r, "Raccourcis (LNK)", "Raccourcis");
     assert_eq!(links.rows.len(), 2, "{:?}", links.rows);
     let plan_row = links.rows.iter().find(|x| x.cells[3] == "E:\\secret\\plan.docx").unwrap();
-    assert_eq!((plan_row.cells[2].as_str(), plan_row.cells[8].as_str()), ("bob", "amovible, 1A2B-3C4D, CLE"));
+    assert_eq!((plan_row.cells[2].as_str(), plan_row.cells[9].as_str()), ("bob", "amovible, 1A2B-3C4D, CLE"));
     assert_eq!(plan_row.mark, Mark::Notable, "cible sur un support amovible");
     let racine = links.rows.iter().find(|x| x.cells[3] == "C:\\Users\\Public\\x.exe").unwrap();
     assert_eq!((racine.cells[2].as_str(), racine.mark), ("", Mark::Notable));

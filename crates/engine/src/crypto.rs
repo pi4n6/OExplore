@@ -64,11 +64,15 @@ pub struct Encryption {
     pub details: Vec<(String, String)>,
     /// Volume ouvert par OExplore avec un secret : lequel (sans le secret lui-même).
     pub unlocked: Option<String>,
+    /// Une fois ouvert, la source du volume rend son contenu déchiffré (LUKS,
+    /// disque d'un AFF4) : son espace non alloué se fouille comme un autre.
+    /// Faux pour APFS, où seuls les fichiers se déchiffrent, un par un.
+    pub clear_source: bool,
 }
 
 impl Encryption {
     pub fn new(kind: EncKind, certain: bool, summary: impl Into<String>) -> Encryption {
-        Encryption { kind, certain, summary: summary.into(), details: Vec::new(), unlocked: None }
+        Encryption { kind, certain, summary: summary.into(), details: Vec::new(), unlocked: None, clear_source: false }
     }
     pub fn add(&mut self, key: &str, value: impl Into<String>) {
         let value = value.into();
