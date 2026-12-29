@@ -383,7 +383,7 @@ fn enfant_stocke_sur_extents_fragmentes() {
     catalog.add(node);
     catalog.finish();
     let vol = Volume {
-        index: 0,
+        index: 0, naming: Default::default(),
         offset: 0,
         len: 8192,
         part_type: "essai".into(),
@@ -1362,7 +1362,7 @@ fn disque_brut_segmente_dont_un_segment_est_illisible() {
     }
     catalog.finish();
     let vol = Volume {
-        index: 0,
+        index: 0, naming: Default::default(),
         offset: 0,
         len: whole.len() as u64,
         part_type: "essai".into(),

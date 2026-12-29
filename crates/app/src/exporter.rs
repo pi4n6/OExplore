@@ -177,7 +177,7 @@ impl Lieux<'_> {
                 continue;
             }
             let (parent, nom) = if c.1 == ROOT {
-                (self.dest.to_path_buf(), vol.place())
+                (self.dest.to_path_buf(), vol.export_name())
             } else {
                 let n = vol.node(c.1);
                 let parent = self.memo.get(&(c.0, n.parent)).cloned().unwrap_or_else(|| self.dossier_de((c.0, ROOT)));
@@ -589,7 +589,7 @@ mod tests {
         let docs = (0u16, cat.find_path("/Docs").unwrap());
         let autre = (0u16, cat.find_path("/Autre/a.txt").unwrap());
         let dest = Path::new("/dest");
-        let partition = safe_name(&ev.volumes[0].place());
+        let partition = safe_name(&ev.volumes[0].export_name());
 
         // À plat : les fichiers seuls, directement dans le dossier de destination.
         let els = elements(&ev, &[docs, autre], false);
@@ -599,7 +599,14 @@ mod tests {
         let f = |s: &str| (s.to_string(), false);
         assert_eq!(vus, [f("a.txt"), f("a.txt"), f("b.txt"), f("lot.zip")]);
 
-        // Avec l'arborescence : partition, puis chemin d'origine ; dossiers recréés, même vides.
+        // À côté du dossier examiné : la copie n'est jamais rangée dans la preuve elle-même.
+        let voisin = std::fs::canonicalize(&dir).unwrap();
+        let racine = std::fs::canonicalize(&ev.path).unwrap();
+        assert_eq!(racine.parent(), Some(voisin.as_path()));
+        assert!(plan(&ev, &els, &voisin, true).iter().all(|e| !e.dest.starts_with(&racine)));
+        assert!(partition.starts_with("Dossier « "), "{partition}");
+
+        // Avec l'arborescence : dossier ou partition, puis chemin d'origine ; dossiers recréés, même vides.
         let p = plan(&ev, &els, dest, true);
         let vus = rel(&p, dest);
         let attendu = |s: &str| format!("{partition}/{s}");
@@ -644,7 +651,7 @@ mod tests {
         let rep = (0u16, cat.find_path("/Rep").unwrap());
         let dest = Path::new("/d");
         let p = plan(&ev, &elements(&ev, &[rep], false), dest, true);
-        let partition = safe_name(&ev.volumes[0].place());
+        let partition = safe_name(&ev.volumes[0].export_name());
         let vus: Vec<String> = rel(&p, dest).into_iter().map(|(c, _)| c.trim_start_matches(&format!("{partition}/")).to_string()).collect();
         // L'un garde son nom, l'autre est numéroté ; chacun garde son propre fichier.
         let (garde, numerote) = if vus.contains(&"Rep/Sous".to_string()) { ("Sous", "1_SOUS") } else { ("SOUS", "1_Sous") };
@@ -669,7 +676,7 @@ mod tests {
         let cat = &ev.volumes[0].catalog;
         let docs = (0u16, cat.find_path("/Docs").unwrap());
         let autre = (0u16, cat.find_path("/Autre/a.txt").unwrap());
-        let partition = safe_name(&ev.volumes[0].place());
+        let partition = safe_name(&ev.volumes[0].export_name());
         let lancer = |plan: Vec<AExporter>, out: &Path, keys: &[Key]| -> (Vec<String>, String, String) {
             std::fs::create_dir_all(out).unwrap();
             let tableau = crate::tab::TableauExport {
@@ -785,7 +792,7 @@ mod tests {
         // L'exemple : le premier fichier exporté, à son chemin d'origine.
         let premier = elements(&ev, &[docs], false).into_iter().find(|k| !ev.volumes[0].node(k.1).is_dir).unwrap();
         let chemin = ev.volumes[0].catalog.path(premier.1);
-        let cible = chemin.split('/').filter(|c| !c.is_empty()).fold(dir.join(safe_name(&ev.volumes[0].place())), |p, c| p.join(c));
+        let cible = chemin.split('/').filter(|c| !c.is_empty()).fold(dir.join(safe_name(&ev.volumes[0].export_name())), |p, c| p.join(c));
         let exemple = trf!("Par exemple : {}", "For example: {}", cible.display());
         assert!(textes.contains(&exemple), "{exemple} : {textes:#?}");
         assert_eq!(f.conteneurs, 1, "l'archive extraite est signalée");

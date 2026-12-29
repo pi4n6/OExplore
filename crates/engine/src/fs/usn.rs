@@ -191,7 +191,7 @@ mod tests {
         cat.finish();
         let src: crate::source::Source = Arc::new(crate::source::MemSource(Arc::from(Vec::new())));
         let vol = Volume {
-            index: 0,
+            index: 0, naming: Default::default(),
             offset: 0,
             len: 0,
             part_type: String::new(),

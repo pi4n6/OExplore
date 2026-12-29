@@ -21,7 +21,7 @@ pub(crate) fn big_evidence(dirs: usize, files: usize) -> Arc<oexplore_engine::Ev
 pub(crate) fn evidence_of(cat: Catalog) -> Arc<oexplore_engine::Evidence> {
     let source: Source = Arc::new(oexplore_engine::source::MemSource(Arc::from(vec![0u8; 4096])));
     let vol = Volume {
-        index: 0,
+        index: 0, naming: Default::default(),
         offset: 0,
         len: 4096,
         part_type: String::new(),
@@ -175,6 +175,32 @@ fn tableau_export_des_colonnes_affichees() {
     let t = tableau_export(&sh, Some(&hits), &[(0, id)]);
     assert!(t.titres.contains(&"Résultat".to_string()) && !t.titres.contains(&"Particularités".to_string()));
     assert!(t.lignes[&(0, id)].contains(&"3 occurrences".to_string()));
+}
+
+/// Colonne « Emplacement », à l'écran comme au CSV : selon ce qui est
+/// analysé, la partition, le volume lu seul, ou le nom du dossier.
+#[test]
+fn emplacement_selon_ce_qui_est_analyse() {
+    use oexplore_engine::source::{ImageFormat, MemSource};
+    use std::io::Read;
+    let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../engine/tests/fixtures/fat.img.gz");
+    let mut data = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(src).unwrap()).read_to_end(&mut data).unwrap();
+    let lue = |format| oexplore_engine::evidence_from_source(std::path::Path::new("cle"), Arc::new(MemSource(data.clone().into())), format, Vec::new(), Vec::new(), &|_, _, _| {}, &Default::default()).unwrap();
+    let dir = std::env::temp_dir().join(format!("oexplore-emplacement-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("Documents/DOSSIER")).unwrap();
+    std::fs::write(dir.join("Documents/DOSSIER/lisez_moi.txt"), b"x").unwrap();
+    let dossier = oexplore_engine::open_logical(&dir.join("Documents"), &|_, _, _| {}).unwrap();
+    let ctx = egui::Context::default();
+    for (ev, attendu) in [(lue(ImageFormat::Raw), "P1/DOSSIER"), (lue(ImageFormat::Device), "Volume/DOSSIER"), (dossier, "Documents/DOSSIER")] {
+        let key = (0, ev.volumes[0].catalog.find_path("/DOSSIER/lisez_moi.txt").unwrap());
+        let mut sh = Shared::for_tests(Arc::new(ev), &ctx);
+        for e in sh.columns.order.iter_mut() {
+            e.1 = matches!(e.0, Col::Place);
+        }
+        assert_eq!(tableau_export(&sh, None, &[key]).lignes[&key], [attendu]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Liste des éléments sélectionnés en CSV : exactement les colonnes

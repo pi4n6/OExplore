@@ -611,6 +611,17 @@ pub fn disk_extents(extents: &[u8]) -> Vec<(u32, u64, u64)> {
     disk_numbers(extents).into_iter().enumerate().filter_map(|(i, d)| Some((d, word(16 + i * 24)?, word(24 + i * 24)?))).collect()
 }
 
+/// Sorte et numéro du périphérique qui porte un volume Windows, lus dans la
+/// réponse à `IOCTL_STORAGE_GET_DEVICE_NUMBER` : (sorte, numéro), puis le rang
+/// de la partition, sans intérêt ici. Un disque et un lecteur optique peuvent
+/// porter le même numéro : la sorte les distingue.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn storage_number(answer: &[u8]) -> Option<(u32, u32)> {
+    let word = |at: usize| answer.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()));
+    answer.get(..12)?;
+    Some((word(0)?, word(4)?))
+}
+
 /// Range chaque volume (Windows) sous le disque qui le porte, dans l'ordre de
 /// leurs positions ; ceux dont le disque n'est pas connu viennent à la fin.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1090,11 +1101,17 @@ mod windows {
         ) -> i32;
         fn GetLogicalDrives() -> u32;
         fn GetDriveTypeW(root: *const u16) -> u32;
+        fn GetVolumePathNameW(file: *const u16, root: *mut u16, len: u32) -> i32;
+        fn GetVolumeNameForVolumeMountPointW(mount: *const u16, name: *mut u16, len: u32) -> i32;
     }
 
     const IOCTL_DISK_GET_DRIVE_GEOMETRY: u32 = 0x0007_0000;
     const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
     const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
+    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+    /// Sorte de périphérique « disque » (`FILE_DEVICE_DISK`).
+    const DISK: u32 = 7;
     const FSCTL_ALLOW_EXTENDED_DASD_IO: u32 = 0x0009_0083;
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
@@ -1184,12 +1201,20 @@ mod windows {
         [(tr!("Modèle", "Model"), model), (super::hardware_serial_label(), serial)].into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.to_string(), v)).collect()
     }
 
-    /// Où se trouve un volume : (disque, position), s'il tient en un seul
-    /// morceau sur un seul disque. Ouvert sans aucun droit d'accès, ce qui
-    /// suffit pour cette question : la réponse vient même sans être administrateur.
-    fn position(volume: &str) -> Option<(u32, u64)> {
+    /// Ouvre un volume ou un disque sans demander aucun droit : assez pour
+    /// savoir où il se trouve, pas pour en lire le contenu. Ouvrir en lecture
+    /// le volume du système (`\\.\C:`) demande d'être administrateur ; ceci, non.
+    /// Le système de fichiers n'est pas monté non plus : la réponse vient aussi
+    /// pour un volume que Windows ne reconnaît pas.
+    fn open_unread(path: &str) -> Option<File> {
         use std::os::windows::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new().access_mode(0).open(volume).ok()?;
+        std::fs::OpenOptions::new().access_mode(0).open(path).ok()
+    }
+
+    /// Où se trouve un volume : (disque, position), s'il tient en un seul
+    /// morceau sur un seul disque.
+    fn position(volume: &str) -> Option<(u32, u64)> {
+        let file = open_unread(volume)?;
         let mut out = [0u8; 8 + 24 * 32];
         let n = ioctl(&file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out)?;
         match disk_extents(&out[..n])[..] {
@@ -1253,59 +1278,129 @@ mod windows {
         Ok(Located { device: PathBuf::from(device), inner, mount })
     }
 
-    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
-
-    /// Numéros des disques physiques qui portent le volume `volume` (`\\.\X:`) ;
-    /// plusieurs pour un volume réparti. `None` : inconnu.
-    fn volume_disks(volume: &str) -> Option<Vec<u32>> {
-        let file = File::open(volume).ok()?;
-        let mut out = [0u8; 8 + 24 * 32];
-        let n = ioctl(&file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out)?;
-        let disks = disk_numbers(&out[..n]);
-        (!disks.is_empty()).then_some(disks)
+    /// Où se trouve un dossier du poste.
+    enum Place {
+        /// Partage réseau : sur aucun disque du poste.
+        Network,
+        /// Volume local, sous la forme à ouvrir : `\\?\Volume{…}`, sinon `\\.\C:`.
+        Volume(String),
     }
 
-    pub fn shares_disk(device: &Path, dir: &Path) -> Option<bool> {
-        let real = std::fs::canonicalize(dir).ok()?;
-        let text = real.to_string_lossy().to_string();
-        // Partage réseau : sur aucun disque du poste.
-        if text.starts_with(r"\\?\UNC\") || (text.starts_with(r"\\") && !text.starts_with(r"\\?\") && !text.starts_with(r"\\.\")) {
-            return Some(false);
-        }
-        // Volume sans lettre (`\\?\Volume{…}`) : invérifiable ici.
-        let (volume, _) = split_windows_path(&text)?;
-        let target = windows_device_key(&device.to_string_lossy())?;
-        let examined = match target.strip_prefix(r"\\.\PHYSICALDRIVE") {
-            Some(n) => vec![n.parse::<u32>().ok()?],
-            None => volume_disks(&target)?,
-        };
-        Some(volume_disks(&volume)?.iter().any(|d| examined.contains(d)))
+    /// Texte UTF-16 terminé par un zéro, tel que Windows le rend.
+    fn from_wide(text: &[u16]) -> String {
+        String::from_utf16_lossy(text.split(|&c| c == 0).next().unwrap_or_default())
     }
 
-    pub fn carries(device: &Path, dir: &Path) -> Option<bool> {
+    /// Nom unique (`\\?\Volume{…}`) du volume monté en `mount` (`C:\`, ou un
+    /// dossier de montage), quels que soient sa lettre et ses autres montages.
+    fn volume_name(mount: &str) -> Option<String> {
+        let mount = mount.strip_prefix(r"\\?\").unwrap_or(mount);
+        let wide: Vec<u16> = format!("{}\\", mount.trim_end_matches('\\')).encode_utf16().chain([0]).collect();
+        let mut name = [0u16; 64];
+        // SAFETY : chaîne UTF-16 terminée par un zéro ; tampon valide pour la longueur annoncée.
+        let ok = unsafe { GetVolumeNameForVolumeMountPointW(wide.as_ptr(), name.as_mut_ptr(), name.len() as u32) };
+        (ok != 0).then(|| from_wide(&name).trim_end_matches('\\').to_string()).filter(|n| !n.is_empty())
+    }
+
+    /// Le volume qui porte le dossier existant `dir`. Un volume peut être monté
+    /// dans un dossier d'un autre (`C:\montage`), sans lettre à lui : c'est le
+    /// point de montage qui le désigne, pas la lettre qui ouvre le chemin.
+    fn place(dir: &Path) -> Option<Place> {
+        use std::os::windows::ffi::OsStrExt;
         let real = std::fs::canonicalize(dir).ok()?;
         let text = real.to_string_lossy().to_string();
         // Partage réseau (`\\?\UNC\serveur\partage`) : sur aucun volume local.
         if text.starts_with(r"\\?\UNC\") || (text.starts_with(r"\\") && !text.starts_with(r"\\?\") && !text.starts_with(r"\\.\")) {
-            return Some(false);
+            return Some(Place::Network);
         }
-        // Volume sans lettre (`\\?\Volume{…}`) : invérifiable ici.
+        let wide: Vec<u16> = real.as_os_str().encode_wide().chain([0]).collect();
+        let mut root = vec![0u16; wide.len() + 8];
+        // SAFETY : chaîne UTF-16 terminée par un zéro ; tampon valide pour la longueur annoncée.
+        let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
+        let root = if ok != 0 { from_wide(&root) } else { String::new() };
+        if let Some(name) = Some(&root).filter(|r| !r.is_empty()).and_then(|r| volume_name(r)) {
+            return Some(Place::Volume(name));
+        }
+        // Volume sans nom unique : sa lettre, sauf s'il est monté dans un dossier
+        // (la lettre serait alors celle d'un autre volume).
         let (volume, _) = split_windows_path(&text)?;
-        let located = Located { device: PathBuf::from(&volume), inner: String::new(), mount: String::new() };
+        (root.is_empty() || split_windows_path(&root).is_some_and(|(_, inner)| inner == "/")).then_some(Place::Volume(volume))
+    }
+
+    /// Numéro d'un disque entier : 1 pour `\\.\PHYSICALDRIVE1`.
+    fn drive_number(key: &str) -> Option<u32> {
+        key.strip_prefix(r"\\.\PHYSICALDRIVE")?.parse().ok()
+    }
+
+    /// Périphériques physiques qui portent un volume, (sorte, numéro) :
+    /// plusieurs disques pour un volume réparti. Un lecteur optique n'a pas
+    /// d'étendues sur un disque, mais il a son propre numéro. `None` : inconnu.
+    fn carriers(volume: &str) -> Option<Vec<(u32, u32)>> {
+        let file = open_unread(volume)?;
+        let mut out = [0u8; 8 + 24 * 32];
+        let disks = ioctl(&file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out).map(|n| disk_numbers(&out[..n])).unwrap_or_default();
+        if !disks.is_empty() {
+            return Some(disks.into_iter().map(|n| (DISK, n)).collect());
+        }
+        let mut out = [0u8; 12];
+        let n = ioctl(&file, IOCTL_STORAGE_GET_DEVICE_NUMBER, &[], &mut out)?;
+        storage_number(&out[..n.min(out.len())]).map(|d| vec![d])
+    }
+
+    pub fn shares_disk(device: &Path, dir: &Path) -> Option<bool> {
+        let volume = match place(dir)? {
+            Place::Network => return Some(false),
+            Place::Volume(v) => v,
+        };
+        let target = windows_device_key(&device.to_string_lossy())?;
+        let examined = match drive_number(&target) {
+            Some(n) => vec![(DISK, n)],
+            None => carriers(&target)?,
+        };
+        Some(carriers(&volume)?.iter().any(|d| examined.contains(d)))
+    }
+
+    pub fn carries(device: &Path, dir: &Path) -> Option<bool> {
+        let volume = match place(dir)? {
+            Place::Network => return Some(false),
+            Place::Volume(v) => v,
+        };
         // Forme inconnue du périphérique examiné : rien n'est affirmé.
         let target = windows_device_key(&device.to_string_lossy())?;
-        let volume = volume.to_ascii_uppercase();
-        if target == volume {
-            return Some(true);
+        match drive_number(&target) {
+            Some(n) => Some(carriers(&volume)?.contains(&(DISK, n))),
+            // Un volume examiné : le même, sous sa lettre ou sous son nom unique.
+            None => Some(volume.eq_ignore_ascii_case(&target) || volume_name(target.trim_start_matches(r"\\.\")).is_some_and(|n| n.eq_ignore_ascii_case(&volume))),
         }
-        // Un autre volume, désigné par sa lettre, que celui qu'on examine.
-        let Some(number) = target.strip_prefix(r"\\.\PHYSICALDRIVE") else { return Some(false) };
-        let number: u32 = number.parse().ok()?;
-        // Disques qui portent le volume de destination (plusieurs pour un volume réparti).
-        let file = File::open(&located.device).ok()?;
-        let mut out = [0u8; 8 + 24 * 32];
-        let n = ioctl(&file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out)?;
-        Some(disk_numbers(&out[..n]).contains(&number))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Le dossier temporaire est sur son volume et sur son disque, et pas sur
+        /// un autre : établi sans droit de lecture sur le volume, donc aussi
+        /// sans être administrateur (avant, tout était refusé faute de savoir).
+        #[test]
+        fn dossier_temporaire_sur_son_volume() {
+            let dir = std::env::temp_dir();
+            let real = std::fs::canonicalize(&dir).unwrap();
+            let Some((letter, _)) = split_windows_path(&real.to_string_lossy()) else { return };
+            let Some(Place::Volume(volume)) = place(&dir) else { panic!("volume du dossier temporaire inconnu") };
+            let own = Path::new(&letter);
+            assert_eq!(carries(own, &dir), Some(true), "{letter} ({volume})");
+            let disks = carriers(&volume).expect("disque du volume connu");
+            assert_eq!(carriers(&letter), Some(disks.clone()), "par la lettre comme par le nom du volume");
+            assert_eq!(shares_disk(own, &dir), Some(true));
+            for (kind, n) in disks {
+                assert_eq!(kind, DISK);
+                let whole = PathBuf::from(format!(r"\\.\PhysicalDrive{n}"));
+                assert_eq!((carries(&whole, &dir), shares_disk(&whole, &dir)), (Some(true), Some(true)));
+            }
+            // Un autre disque : « non » est établi, et l'écriture permise.
+            let other = Path::new(r"\\.\PhysicalDrive63");
+            assert_eq!((carries(other, &dir), shares_disk(other, &dir)), (Some(false), Some(false)));
+        }
     }
 }
 
@@ -1455,6 +1550,16 @@ mod tests {
         assert_eq!(disk_numbers(&b), vec![1, 3]);
         assert_eq!(disk_numbers(&b[..20]), vec![1], "réponse tronquée : seuls les extents entiers comptent");
         assert!(disk_numbers(&[]).is_empty());
+    }
+
+    /// Un volume sans étendues sur un disque (lecteur optique) : sa sorte et son numéro.
+    #[test]
+    fn numero_de_peripherique_windows() {
+        let mut b = [0u8; 12];
+        (b[0], b[4]) = (2, 1);
+        b[8..].fill(0xFF);
+        assert_eq!(storage_number(&b), Some((2, 1)));
+        assert_eq!(storage_number(&b[..8]), None, "réponse tronquée : rien n'est affirmé");
     }
 
     /// Position des volumes, dans la même réponse.

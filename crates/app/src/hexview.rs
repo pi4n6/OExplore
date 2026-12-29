@@ -17,10 +17,11 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, TextFormat};
-use oexplore_engine::catalog::Run as Extent;
+use oexplore_engine::catalog::{Naming, Run as Extent, Volume};
 use oexplore_engine::search::{self, Hit, Mode, Query};
 use oexplore_engine::source::{read_full, Source};
 
+use crate::support::Support;
 use crate::theme::Palette;
 
 /// Au-delà, la recherche s'arrête : le motif est trop peu sélectif pour être utile.
@@ -38,7 +39,11 @@ pub fn file_offset() -> OffsetCol {
     OffsetCol { label: tr!("Offset fichier", "File offset"), what: tr!("position depuis le début du fichier", "position from the start of the file") }
 
 }
-pub fn partition_offset() -> OffsetCol {
+/// Position dans la partition, ou dans le volume quand il est lu seul.
+pub fn partition_offset(vol: &Volume) -> OffsetCol {
+    if vol.naming != Naming::Partition {
+        return OffsetCol { label: tr!("Offset volume", "Volume offset"), what: tr!("position depuis le début du volume", "position from the start of the volume") };
+    }
     OffsetCol { label: tr!("Offset partition", "Partition offset"), what: tr!("position depuis le début de la partition", "position from the start of the partition") }
 }
 /// Volume déverrouillé dont le contenu déchiffré remplace la source (LUKS,
@@ -46,8 +51,12 @@ pub fn partition_offset() -> OffsetCol {
 pub fn decrypted_offset() -> OffsetCol {
     OffsetCol { label: tr!("Offset déchiffré", "Decrypted offset"), what: tr!("position depuis le début du contenu déchiffré du volume", "position from the start of the volume's decrypted content") }
 }
-pub fn image_offset() -> OffsetCol {
-    OffsetCol { label: tr!("Offset image", "Image offset"), what: tr!("position depuis le début de l'image", "position from the start of the image") }
+pub fn image_offset(quoi: Support) -> OffsetCol {
+    match quoi {
+        Support::Disque => OffsetCol { label: tr!("Offset disque", "Disk offset"), what: tr!("position depuis le début du disque", "position from the start of the disk") },
+        Support::Volume | Support::DossierDuVolume => OffsetCol { label: tr!("Offset volume", "Volume offset"), what: tr!("position depuis le début du volume", "position from the start of the volume") },
+        Support::Image | Support::Dossier => OffsetCol { label: tr!("Offset image", "Image offset"), what: tr!("position depuis le début de l'image", "position from the start of the image") },
+    }
 }
 
 /// Colonnes d'offset de la vue : celle de la source affichée et, pour un

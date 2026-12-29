@@ -120,7 +120,7 @@ impl Step {
             Step::Entropy => tr!("Les fichiers de la portée ; ceux au profil chiffré s'ouvrent dans un onglet.", "The files of the scope; those with an encrypted profile open in a tab."),
             Step::Index => {
                 tr!("Les fichiers de la portée pas encore indexés, avec les réglages de la fenêtre « Indexer le contenu » (par défaut : sans les programmes, \
-                 sans l'espace non alloué ni le slack). Ensuite, le filtre « Recherche dans le contenu » des onglets y cherche aussitôt.", "The files of the scope not yet indexed, with the settings of the “Index the content” window (by default: without programs, without unallocated space or slack). Then the tabs' “Content search” filter searches them at once.")
+                 sans l'espace non alloué ni le slack). Le dossier des fichiers temporaires est proposé et vérifié avant la première étape. Ensuite, le filtre « Recherche dans le contenu » des onglets y cherche aussitôt.", "The files of the scope not yet indexed, with the settings of the “Index the content” window (by default: without programs, without unallocated space or slack). The temporary files folder is proposed and checked before the first step. Then the tabs' “Content search” filter searches them at once.")
             }
             Step::Hashes => {
                 tr!("Les fichiers de la portée : MD5, SHA-1 et SHA-256 ; ceux déjà calculés ne le sont pas de nouveau. Ensuite, les filtres « Empreinte numérique » \

@@ -12,7 +12,7 @@ use eframe::egui::{self, collapsing_header::CollapsingState, Align, AtomExt, Col
 use egui_extras::{Column, TableBuilder};
 use serde::{Deserialize, Serialize};
 use oexplore_engine::browser;
-use oexplore_engine::catalog::{self, fmt_size, Catalog, Completeness, DataLoc, Node, NodeSource, Status, Volume, ROOT};
+use oexplore_engine::catalog::{self, fmt_size, Catalog, Completeness, DataLoc, Naming, Node, NodeSource, Status, Volume, ROOT};
 use oexplore_engine::entropy::Verdict;
 use oexplore_engine::format_dates::{FormatDate, OrdreDate};
 use oexplore_engine::search::Query;
@@ -1977,9 +1977,9 @@ fn volume_offset(vol: &Volume) -> Option<OffsetCol> {
     match vol.fs {
         FsKind::Logical | FsKind::Aff4Logical => None,
         // FileVault : la source reste le conteneur, seul le contenu des fichiers est déchiffré.
-        FsKind::Apfs => Some(partition_offset()),
+        FsKind::Apfs => Some(partition_offset(vol)),
         _ if vol.encryption.as_ref().is_some_and(|e| e.unlocked.is_some()) => Some(decrypted_offset()),
-        _ => Some(partition_offset()),
+        _ => Some(partition_offset(vol)),
     }
 }
 
@@ -2301,6 +2301,11 @@ impl Tab {
         let Some(ev) = &sh.ev else { return "—".into() };
         match &self.target {
             Target::Image => ev.title(),
+            // Le dossier ouvert (à la place d'une image) : « Dossier « Documents » ».
+            Target::Dir(v, n) if crate::tree::opened_folder(ev, *v, *n).is_some() => {
+                let nom = crate::tree::opened_folder(ev, *v, *n).unwrap_or_default();
+                trf!("Dossier « {nom} »", "Folder “{nom}”")
+            }
             Target::Dir(v, ROOT) => {
                 let vol = &ev.volumes[*v as usize];
                 // Un volume de conteneur porte déjà son nom dans `place`.
@@ -2481,8 +2486,16 @@ impl Tab {
         }
         let title = || self.title(sh);
         let is_dir = |v: u16, n: u32| sh.ev.as_ref().is_some_and(|ev| ev.volumes.get(v as usize).is_some_and(|vol| (n as usize) < vol.catalog.nodes.len() && vol.node(n).is_dir));
+        let dossier = |v: u16, n: u32| sh.ev.as_ref().and_then(|ev| crate::tree::opened_folder(ev, v, n));
+        let quoi = crate::support::quoi(sh.ev.as_deref());
+        let sans_partition = |v: u16| sh.ev.as_ref().and_then(|ev| ev.volumes.get(v as usize)).is_some_and(|vol| vol.naming != Naming::Partition);
         match &self.target {
+            Target::Image if quoi != crate::support::Support::Image => trf!("la sélection : {}, choisi dans le panneau de gauche", "the selection: {}, chosen in the left panel", quoi.toute()),
             Target::Image => tr!("la sélection : l'image entière, choisie dans le panneau de gauche", "the selection: the whole image, chosen in the left panel").to_string(),
+            Target::Dir(v, n) if dossier(*v, *n).is_some() => {
+                trf!("la sélection : tout le dossier « {} », choisi dans le panneau de gauche", "the selection: the whole folder “{}”, chosen in the left panel", dossier(*v, *n).unwrap_or_default())
+            }
+            Target::Dir(v, ROOT) if sans_partition(*v) => trf!("la sélection : {} entier, choisi dans le panneau de gauche", "the selection: whole {}, chosen in the left panel", title()),
             Target::Dir(_, ROOT) => trf!("la sélection : {} entière, choisie dans le panneau de gauche", "the selection: whole {}, chosen in the left panel", title()),
             Target::Dir(v, n) if is_dir(*v, *n) => trf!("la sélection : dossier « {} » du panneau de gauche", "the selection: folder “{}” of the left panel", title()),
             Target::Dir(..) => trf!("la sélection : conteneur « {} » du panneau de gauche", "the selection: container “{}” of the left panel", title()),
@@ -2493,8 +2506,12 @@ impl Tab {
 
     /// Description courte de la portée, pour les menus.
     pub fn scope_label(&self, sh: &Shared) -> String {
+        let dossier = |v: u16, n: u32| sh.ev.as_ref().and_then(|ev| crate::tree::opened_folder(ev, v, n));
         match &self.target {
-            Target::Image => tr!("toute l'image", "the whole image").into(),
+            Target::Image => crate::support::quoi(sh.ev.as_deref()).toute().into(),
+            Target::Dir(v, n) if dossier(*v, *n).is_some() => trf!("tout le dossier « {} »", "the whole folder “{}”", dossier(*v, *n).unwrap_or_default()),
+            // « Volume · OS entier », « Partition 2 · Data entière ».
+            Target::Dir(v, ROOT) if sh.ev.as_ref().and_then(|ev| ev.volumes.get(*v as usize)).is_some_and(|vol| vol.naming != Naming::Partition) => trf!("{} entier", "whole {}", self.title(sh)),
             Target::Dir(_, ROOT) => trf!("{} entière", "whole {}", self.title(sh)),
             Target::Dir(v, n) if sh.ev.as_ref().is_some_and(|ev| !ev.volumes[*v as usize].node(*n).is_dir) => {
                 trf!("conteneur « {} » et ses objets enfants", "container “{}” and its child objects", self.title(sh))
@@ -3163,10 +3180,7 @@ impl Tab {
             }
             let path = match (&self.target, &ev) {
                 (Target::Image, Some(ev)) => ev.path.display().to_string(),
-                (Target::Dir(v, n) | Target::File(v, n), Some(ev)) => {
-                    let vol = &ev.volumes[*v as usize];
-                    format!("{}{}", vol.place(), vol.catalog.path(*n))
-                }
+                (Target::Dir(v, n) | Target::File(v, n), Some(ev)) => format!("{}{}", ev.volumes[*v as usize].place(), ev.volumes[*v as usize].catalog.path(*n)),
                 (Target::Hits(h), _) => h.title.clone(),
                 _ => String::new(),
             };
@@ -3509,7 +3523,7 @@ impl Tab {
                     );
                 }
                 if ui
-                    .add_enabled(actif && sh.contenu.index.is_some(), egui::Button::new(tr!("Chercher dans toute l'image", "Search the whole image")))
+                    .add_enabled(actif && sh.contenu.index.is_some(), egui::Button::new(trf!("Chercher dans {}", "Search {}", crate::support::quoi(sh.ev.as_deref()).toute())))
                     .on_hover_text(tr!("Même recherche sur tous les fichiers indexés, résultat dans un nouvel onglet, avec le nombre d'occurrences de chacun", "Same search on all indexed files, result in a new tab, with the number of matches of each"))
                     .clicked()
                 {
@@ -3536,7 +3550,7 @@ impl Tab {
                 ed.changed |= ui.checkbox(&mut self.filter.in_path, tr!("Chemin complet", "Full path")).on_hover_text(tr!("Compare au chemin entier plutôt qu'au seul nom", "Compares with the whole path rather than the name only")).changed();
                 let has_query = self.filter.is_active(Section::Col(Col::Name));
                 if ui
-                    .add_enabled(has_query, egui::Button::new(tr!("Chercher dans toute l'image", "Search the whole image")))
+                    .add_enabled(has_query, egui::Button::new(trf!("Chercher dans {}", "Search {}", crate::support::quoi(sh.ev.as_deref()).toute())))
                     .on_hover_text(tr!("Même recherche dans toutes les partitions, résultat dans un nouvel onglet", "Same search in all partitions, result in a new tab"))
                     .clicked()
                 {
@@ -3713,7 +3727,7 @@ impl Tab {
                 ui.label(tr!("Chemin du dossier contenant", "Path of the containing folder"));
                 ed.typed |= text_field(ui, &mut self.filter.place, tr!("partie du chemin du dossier", "part of the folder path"), &mut ed.changed);
                 // Un dossier ouvert n'a pas de partition.
-                let debut = if sh.ev.as_deref().is_some_and(crate::tree::folder_opened) {
+                let debut = if sh.ev.as_deref().is_some_and(oexplore_engine::Evidence::is_folder) {
                     tr!("Sans tenir compte des majuscules", "Case-insensitive")
                 } else {
                     tr!("Partition comprise, sans tenir compte des majuscules", "Partition included, case-insensitive")
@@ -4170,7 +4184,11 @@ impl Tab {
     /// Onglet « image entière » : la table des partitions et les volumes qu'elles portent.
     fn partitions(&mut self, ui: &mut egui::Ui, sh: &mut Shared) {
         let Some(ev) = sh.ev.clone() else { return };
-        ui.label(trf!("{} — {} — table de partitions : {}", "{} — {} — partition table: {}", ev.format.label(), fmt_size(ev.source.len()), ev.scheme.label()));
+        if ev.is_folder() {
+            ui.label(crate::support::resume(&ev, " — "));
+        } else {
+            ui.label(trf!("{} — {} — table de partitions : {}", "{} — {} — partition table: {}", ev.format.label(), fmt_size(ev.source.len()), ev.scheme.label()));
+        }
         // Secteur, géométrie CHS, type de support : ce que la preuve en dit.
         for (k, v) in ev.disk.rows(ev.source.len()) {
             ui.horizontal_wrapped(|ui| {
@@ -4525,14 +4543,19 @@ impl Tab {
         }
         match self.target {
             Target::Image => {
-                let cols = HexColumns { rel: image_offset(), abs: None };
-                self.hex.show(ui, &ev.source, 1, tr!("Image entière", "Whole image"), &cols, self.zoom, &sh.pal, None);
+                let quoi = crate::support::quoi(Some(&ev));
+                let cols = HexColumns { rel: image_offset(quoi), abs: None };
+                self.hex.show(ui, &ev.source, 1, &crate::report::capitale(quoi.entiere()), &cols, self.zoom, &sh.pal, None);
             }
             Target::Dir(v, _) => {
                 let vol = &ev.volumes[v as usize];
                 // Pour un volume APFS, ce sont les octets du conteneur entier.
-                let caption = trf!("{} entière (aucun fichier sélectionné)", "Whole {} (no file selected)", vol.place());
-                let cols = HexColumns { rel: volume_offset(vol).unwrap_or(partition_offset()), abs: None };
+                let caption = if vol.naming != Naming::Partition {
+                    trf!("{} entier (aucun fichier sélectionné)", "Whole {} (no file selected)", vol.place())
+                } else {
+                    trf!("{} entière (aucun fichier sélectionné)", "Whole {} (no file selected)", vol.place())
+                };
+                let cols = HexColumns { rel: volume_offset(vol).unwrap_or(partition_offset(vol)), abs: None };
                 self.hex.show(ui, &vol.source, 2 << 40 | v as u64, &caption, &cols, self.zoom, &sh.pal, None);
             }
             _ => {

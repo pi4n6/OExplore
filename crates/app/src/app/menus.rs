@@ -117,6 +117,7 @@ impl App {
             ui.menu_button(tr!("Traitements", "Processing"), |ui| {
                 let tab_label = self.scope_label(Scope::Tab);
                 let sel_label = self.scope_label(Scope::Selection);
+                let image_label = self.scope_label(Scope::Image);
                 // Un seul traitement à la fois : tant qu'un traitement tourne,
                 // les autres ne se lancent pas (le menu le dit et les grise).
                 let running = self.running_treatment().map(|j| j.label());
@@ -151,7 +152,7 @@ impl App {
                     let mut auto_scope: Option<Scope> = None;
                     ui.add_enabled_ui(can_auto, |ui| {
                         ui.menu_button(tr!("Lancer les traitements automatiques", "Run automatic processing"), |ui| {
-                            for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &tr!("toute l'image", "the whole image").to_string())] {
+                            for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &image_label)] {
                                 if ui.button(trf!("Sur : {label}", "On: {label}")).clicked() {
                                     auto_scope = Some(scope);
                                     ui.close();
@@ -181,7 +182,7 @@ impl App {
                     ui.add_enabled_ui(free, |ui| {
                     let mut idents_scope: Option<Scope> = None;
                     ui.menu_button(tr!("Identifier les types par signature", "Identify file types by signature"), |ui| {
-                        for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &tr!("toute l'image", "the whole image").to_string())] {
+                        for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &image_label)] {
                             if ui.button(trf!("Sur : {label}", "On: {label}")).clicked() {
                                 idents_scope = Some(scope);
                                 ui.close();
@@ -216,13 +217,13 @@ impl App {
                         )
                         .clicked()
                     {
-                        self.index_dialog.open = true;
+                        self.ouvrir_index();
                         ui.close();
                     }
                     // Éléments de navigation web : historique, favoris, favicons, téléchargements, cookies.
                     let mut nav_scope: Option<Scope> = None;
                     ui.menu_button(tr!("Extraire les éléments de navigation web", "Extract web browsing artifacts"), |ui| {
-                        for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &tr!("toute l'image", "the whole image").to_string())] {
+                        for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &image_label)] {
                             if ui.button(trf!("Sur : {label}", "On: {label}")).clicked() {
                                 nav_scope = Some(scope);
                                 ui.close();
@@ -285,7 +286,7 @@ impl App {
                     let mut launch: Option<(bool, Scope)> = None;
                     for (entropy, title) in [(true, tr!("Détecter les fichiers chiffrés (entropie)", "Detect encrypted files (entropy)")), (false, tr!("Calculer les empreintes des fichiers", "Compute file hashes"))] {
                         ui.menu_button(title, |ui| {
-                            for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &tr!("toute l'image", "the whole image").to_string())] {
+                            for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &image_label)] {
                                 if ui.button(trf!("Sur : {label}", "On: {label}")).clicked() {
                                     launch = Some((entropy, scope));
                                     ui.close();
@@ -308,7 +309,7 @@ impl App {
                     // Tri des icônes et logos : l'examen des images, sur la portée choisie.
                     let mut icons_scope: Option<Scope> = None;
                     ui.menu_button(tr!("Détecter les icônes et logos", "Detect icons and logos"), |ui| {
-                        for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &tr!("toute l'image", "the whole image").to_string())] {
+                        for (scope, label) in [(Scope::Tab, &tab_label), (Scope::Selection, &sel_label), (Scope::Image, &image_label)] {
                             if ui.button(trf!("Sur : {label}", "On: {label}")).clicked() {
                                 icons_scope = Some(scope);
                                 ui.close();
@@ -336,7 +337,7 @@ impl App {
                         }
                     }
                     let raw = self.sh.ev.as_ref().is_some_and(|ev| ev.has_raw_image() || ev.verifier.is_some());
-                    if ui.add_enabled(raw, egui::Button::new(tr!("Empreintes de l'image entière", "Whole image hashes"))).on_disabled_hover_text(tr!("Mode logique : pas d'image brute à hacher. Les empreintes des fichiers restent disponibles.", "Logical mode: no raw image to hash. File hashes remain available.")).on_hover_text(tr!("MD5, SHA-1 et SHA-256 du flux brut de l'image, comparés aux empreintes stockées (MD5, SHA-1, SHA-256) s'il y en a. Pour un conteneur AFF4, vérification de l'arbre d'empreintes qu'il stocke (flux, blocs, carte, image), des empreintes de ses fichiers logiques et des CRC de ses segments", "MD5, SHA-1 and SHA-256 of the image's raw stream, compared with the stored hashes (MD5, SHA-1, SHA-256) if any. For an AFF4 container, verification of the hash tree it stores (stream, blocks, map, image), of the hashes of its logical files and of the CRCs of its segments")).clicked() {
+                    if ui.add_enabled(raw, egui::Button::new(crate::support::quoi(self.sh.ev.as_deref()).empreintes_au_menu())).on_disabled_hover_text(tr!("Mode logique : pas d'image brute à hacher. Les empreintes des fichiers restent disponibles.", "Logical mode: no raw image to hash. File hashes remain available.")).on_hover_text(tr!("MD5, SHA-1 et SHA-256 du flux brut de l'image, comparés aux empreintes stockées (MD5, SHA-1, SHA-256) s'il y en a. Pour un conteneur AFF4, vérification de l'arbre d'empreintes qu'il stocke (flux, blocs, carte, image), des empreintes de ses fichiers logiques et des CRC de ses segments", "MD5, SHA-1 and SHA-256 of the image's raw stream, compared with the stored hashes (MD5, SHA-1, SHA-256) if any. For an AFF4 container, verification of the hash tree it stores (stream, blocks, map, image), of the hashes of its logical files and of the CRCs of its segments")).clicked() {
                         self.start_image_hash();
                         ui.close();
                     }
@@ -387,6 +388,7 @@ impl App {
                         let sel_vols = self.sh.ev.as_ref().map_or_else(Vec::new, |ev| selection.volumes(ev));
                         let sel_title = match sel_vols.as_slice() {
                             [] => tr!("Sur : les volumes de la sélection", "On: the volumes of the selection").to_string(),
+                            [v] if self.sh.ev.as_ref().is_some_and(|ev| ev.volumes[*v].naming == oexplore_engine::catalog::Naming::Volume) => tr!("Sur : le volume de la sélection", "On: the volume of the selection").to_string(),
                             [v] => trf!("Sur : le volume de la sélection ({})", "On: the volume of the selection ({})", self.sh.ev.as_ref().map_or_else(String::new, |ev| ev.volumes[*v].place())),
                             v => trf!("Sur : les {} volumes de la sélection", "On: the {} volumes of the selection", v.len()),
                         };

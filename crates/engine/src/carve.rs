@@ -715,6 +715,7 @@ pub fn graft(vol: &Arc<Volume>, nodes: Vec<Node>) -> Volume {
     catalog.finish();
     Volume {
         index: vol.index,
+        naming: vol.naming,
         offset: vol.offset,
         len: vol.len,
         part_type: vol.part_type.clone(),

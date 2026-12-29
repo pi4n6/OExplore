@@ -2529,7 +2529,7 @@ pub(crate) mod tests {
         let len = data.len() as u64;
         let source: oexplore_engine::source::Source = Arc::new(Mem(data));
         let vol = Volume {
-            index: 0,
+            index: 0, naming: Default::default(),
             offset: 0,
             len,
             part_type: String::new(),

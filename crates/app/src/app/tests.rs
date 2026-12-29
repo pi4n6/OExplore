@@ -541,7 +541,11 @@ fn traitements_automatiques_dans_l_ordre_par_defaut() {
     // Les empreintes de l'image partent à l'ouverture (réglage par défaut) : l'enchaînement attend leur fin.
     let hashing = app.running_treatment().is_some();
     app.start_auto(Scope::Image);
+    // L'indexation est parmi les étapes : l'emplacement des fichiers temporaires est vérifié d'abord.
+    assert!(app.auto.is_none() && app.avant_auto.is_some());
+    app.confirmer_auto(false);
     assert!(app.auto.is_some());
+    assert!(app.sh.contenu.travail_en_service().is_some(), "dossier de travail créé avant la première étape");
     if hashing {
         assert!(app.auto.as_ref().unwrap().current().is_none(), "la première étape attend la fin du traitement en cours");
     }
@@ -717,6 +721,7 @@ fn portee_des_traitements_et_de_la_selection() {
     assert_eq!(app.scope_label(Scope::Selection), "la sélection (1 élément(s))");
     app.settings.auto_steps = vec![Step::Signatures, Step::Expand, Step::Signatures, Step::Carving, Step::Os, Step::Index, Step::Entropy];
     app.start_auto(Scope::Selection);
+    app.confirmer_auto(false);
     // Le choix est figé : changer la sélection ensuite n'y fait rien.
     app.active_tab().unwrap().choisir(vec![lisez]);
     run_until(&mut app, &ctx, "traitements automatiques", |a| a.auto.is_none());
@@ -1278,6 +1283,11 @@ fn interface_en_anglais() {
     // signatures, carving, objets enfants, index, entropie) : leurs lignes du
     // journal et leurs fenêtres de résultats.
     app.start_auto(Scope::Image);
+    for _ in 0..3 {
+        voir(image_app(&mut app, &ctx, Vec::new()), &mut vus);
+    }
+    assert!(vus.iter().any(|t| t == "Temporary files folder") && vus.iter().any(|t| t == "Run the processing"), "fenêtre avant les traitements : {vus:?}");
+    app.confirmer_auto(false);
     run_until(&mut app, &ctx, "traitements automatiques", |a| a.auto.is_none());
     vus.extend(app.log.iter().map(|l| l.1.clone()));
     app.save_affaire();
@@ -1367,4 +1377,199 @@ fn resultats_d_une_preuve_fermee_ecartes() {
     app.close_image();
     let _ = std::fs::remove_dir_all(&a);
     let _ = std::fs::remove_dir_all(&b);
+}
+
+/// Relance l'essai `nom` seul, dans un processus à part, et rend faux ; rend
+/// vrai dans ce processus. Pour un essai qui dépend de ce que tout le programme
+/// partage (preuve connue de la garde, emplacement réglé des fichiers
+/// temporaires), que les essais menés en parallèle changeraient.
+fn a_part(nom: &str) -> bool {
+    const VAR: &str = "OEXPLORE_ESSAI_A_PART";
+    if std::env::var_os(VAR).is_some_and(|v| v == nom) {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("app::tests::{nom}"), "--nocapture", "--test-threads=1"])
+        .env(VAR, nom)
+        .output()
+        .unwrap();
+    let sortie = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && sortie.contains("1 passed"), "{sortie}");
+    false
+}
+
+/// Dossier privé, neuf, pour un essai (0700 : la vérification refuse un
+/// dossier ouvert en écriture à d'autres comptes).
+fn dossier_prive(nom: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("oexplore-{nom}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    crate::prive::creer(&d).unwrap();
+    d
+}
+
+/// Emplacement des fichiers temporaires sur la preuve : les traitements
+/// automatiques ne partent pas, la fenêtre dit pourquoi avant la première
+/// étape (et non à l'indexation, des heures plus tard) ; un autre
+/// emplacement, vérifié à son tour, les fait partir. Une fois par preuve.
+#[test]
+fn fichiers_temporaires_verifies_avant_les_traitements() {
+    if !a_part("fichiers_temporaires_verifies_avant_les_traitements") {
+        return;
+    }
+    let d = dossier_prive("avant-auto");
+    std::fs::create_dir_all(d.join("preuve/sous")).unwrap();
+    std::fs::write(d.join("preuve/note.txt"), b"bonjour le monde").unwrap();
+    crate::prive::creer(&d.join("outils")).unwrap();
+    let (mut app, ctx) = app();
+    app.settings.langue = Langue::Francais;
+    app.open_now(d.join("preuve"), true);
+    run_until(&mut app, &ctx, "ouverture", |a| a.sh.ev.is_some());
+    app.settings.auto_steps = vec![Step::Signatures, Step::Index];
+    app.settings.temporaires = crate::prive::Emplacement::Dossier(d.join("preuve/sous"));
+    // Une image de l'interface : la garde connaît la preuve ouverte.
+    image_app(&mut app, &ctx, Vec::new());
+    app.start_auto(Scope::Image);
+    let mut textes = Vec::new();
+    for _ in 0..3 {
+        textes = image_app(&mut app, &ctx, Vec::new());
+    }
+    let voit = |textes: &[(String, egui::Rect)], quoi: &str| textes.iter().any(|(t, _)| t.contains(quoi));
+    assert!(voit(&textes, "Sur : tout le dossier ouvert"), "{textes:?}");
+    assert!(voit(&textes, "✖ Inutilisable : refusé par la garde du support examiné"), "{textes:?}");
+    assert!(voit(&textes, "Lancer sans l'indexation"));
+    // « Lancer les traitements » est grisé : un clic n'y fait rien.
+    image_app(&mut app, &ctx, viser(&textes, "Lancer les traitements", true));
+    assert!(app.auto.is_none() && app.avant_auto.is_some() && app.runs.get(RunKind::Signatures).is_none());
+    assert!(std::fs::read_dir(d.join("preuve/sous")).unwrap().next().is_none(), "rien n'est écrit sur la preuve");
+    // Un autre emplacement : vérifié aussitôt, et le clic lance.
+    app.settings.temporaires = crate::prive::Emplacement::Dossier(d.join("outils"));
+    for _ in 0..2 {
+        textes = image_app(&mut app, &ctx, Vec::new());
+    }
+    assert!(voit(&textes, "✔ Utilisable : "), "{textes:?}");
+    assert!(voit(&textes, "⚠ Écriture sur le volume du dossier examiné, hors de ce dossier"), "même volume : dit avant, pas après");
+    image_app(&mut app, &ctx, viser(&textes, "Lancer les traitements", true));
+    assert!(app.avant_auto.is_none());
+    run_until(&mut app, &ctx, "traitements automatiques", |a| a.auto.is_none());
+    assert!(app.runs.get(RunKind::Index).is_some_and(|r| r.etat == affaire::done() && r.portee == "tout le dossier ouvert"), "{:#?}", app.log);
+    assert!(app.sh.contenu.travail_en_service().is_some_and(|t| t.starts_with(d.join("outils"))));
+    // Même preuve, dossier de travail en service : rien n'est redemandé, ni ici, ni dans « Indexer le contenu ».
+    app.start_auto(Scope::Image);
+    assert!(app.avant_auto.is_none() && app.auto.is_some());
+    run_until(&mut app, &ctx, "seconds traitements automatiques", |a| a.auto.is_none());
+    app.ouvrir_index();
+    assert!(app.index_dialog.en_service.is_some());
+    app.close_image();
+    assert!(std::fs::read_dir(d.join("outils")).unwrap().next().is_none(), "dossier de travail effacé à la fermeture de la preuve");
+    let _ = std::fs::remove_dir_all(&d);
+    oexplore_engine::langue::regler_sur_ce_fil(None);
+}
+
+/// Sans l'indexation, rien à vérifier : aucun autre traitement n'écrit de
+/// fichier temporaire. Et une indexation dont le dossier est perdu en cours de
+/// route est passée, sans arrêter les étapes suivantes.
+#[test]
+fn indexation_impossible_sans_arreter_les_autres_etapes() {
+    if !a_part("indexation_impossible_sans_arreter_les_autres_etapes") {
+        return;
+    }
+    let d = dossier_prive("index-perdu");
+    let (mut app, ctx) = opened("index-perdu");
+    run_until(&mut app, &ctx, "empreintes de l'image", |a| a.running_treatment().is_none());
+    app.settings.auto_steps = vec![Step::Index, Step::Entropy];
+    app.settings.temporaires = crate::prive::Emplacement::Dossier(d.join("absent"));
+    // « Lancer sans l'indexation ».
+    app.start_auto(Scope::Image);
+    app.confirmer_auto(false);
+    assert!(app.auto.is_none() && app.avant_auto.is_some(), "emplacement introuvable : rien n'est lancé, la fenêtre reste");
+    app.confirmer_auto(true);
+    run_until(&mut app, &ctx, "traitements sans l'indexation", |a| a.auto.is_none());
+    assert!(app.runs.get(RunKind::Index).is_none() && app.runs.get(RunKind::Entropy).is_some_and(|r| r.etat == affaire::done()));
+    // Perdu entre le lancement et l'étape.
+    app.lancer_auto(vec![Step::Index, Step::Signatures], Emprise::Image, "toute l'image".into());
+    run_until(&mut app, &ctx, "indexation passée", |a| a.auto.is_none());
+    let steps = lines(&app, "Traitements automatiques, étape 1 sur 2");
+    assert!(steps.iter().any(|l| l.contains("passée, ATTENTION, dossier des fichiers temporaires inutilisable") && l.contains("introuvable")), "{:#?}", app.log);
+    assert!(app.runs.get(RunKind::Signatures).is_some_and(|r| r.etat == affaire::done()), "{:#?}", app.log);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// L'image d'essai, lue comme le serait un volume du poste (`\\.\D:`).
+fn en_direct(nom: &str) -> oexplore_engine::Evidence {
+    use oexplore_engine::source::{ImageFormat, MemSource};
+    let octets = std::fs::read(image(nom)).unwrap();
+    oexplore_engine::evidence_from_source(std::path::Path::new("/dev/cle1"), Arc::new(MemSource(octets.into())), ImageFormat::Device, Vec::new(), Vec::new(), &|_, _, _| {}, &Default::default()).unwrap()
+}
+
+/// Un dossier ouvert, en mode logique ou en bas niveau : ni le menu
+/// Traitements ni le titre de l'onglet ne parlent de partition ou d'image.
+#[test]
+fn dossier_ouvert_ni_partition_ni_image() {
+    let d = dossier_prive("libelles");
+    std::fs::create_dir_all(d.join("Documents/Factures")).unwrap();
+    std::fs::write(d.join("Documents/note.txt"), b"bonjour").unwrap();
+    let (mut app, ctx) = app();
+    app.settings.langue = Langue::Francais;
+    app.open_now(d.join("Documents"), true);
+    run_until(&mut app, &ctx, "ouverture", |a| a.sh.ev.is_some());
+    assert_eq!(app.active_tab_ref().unwrap().title(&app.sh), "Dossier « Documents »");
+    assert_eq!(app.scope_label(Scope::Tab), "tout le dossier « Documents »");
+    assert_eq!(app.scope_label(Scope::Selection), "la sélection : tout le dossier « Documents », choisi dans le panneau de gauche");
+    assert_eq!(app.scope_label(Scope::Image), "tout le dossier ouvert");
+    // À l'écran : l'onglet, son chemin, et chaque sous-menu de Traitements.
+    for _ in 0..2 {
+        image_app(&mut app, &ctx, Vec::new());
+    }
+    let barre = image_app(&mut app, &ctx, Vec::new());
+    assert!(barre.iter().any(|(t, _)| t.contains("Dossier « Documents »")), "{barre:?}");
+    for menu in ["Lancer les traitements automatiques", "Identifier les types par signature", "Extraire les éléments de navigation web", "Analyser l'OS", "Calculer les empreintes des fichiers", "Détecter les icônes et logos"] {
+        image_app(&mut app, &ctx, viser(&barre, "Traitements", true));
+        let ouvert = image_app(&mut app, &ctx, Vec::new());
+        // Le libellé d'un sous-menu porte une flèche, dessinée à part.
+        image_app(&mut app, &ctx, viser(&ouvert, menu, true));
+        image_app(&mut app, &ctx, Vec::new());
+        let textes = image_app(&mut app, &ctx, Vec::new());
+        let mut nouveaux: Vec<&String> = textes.iter().map(|t| &t.0).filter(|t| t.starts_with("Sur : ") || t.starts_with("Sans système reconnu")).collect();
+        assert!(!nouveaux.is_empty(), "{menu} : {textes:?}");
+        assert!(!textes.iter().any(|(t, _)| t.contains("Partition 1") || (t.starts_with("Sur : ") && (t.contains("artition") || t.contains("image")))), "{menu} : {nouveaux:?}");
+        if menu != "Analyser l'OS" {
+            nouveaux.sort();
+            assert_eq!(nouveaux, ["Sur : la sélection : tout le dossier « Documents », choisi dans le panneau de gauche", "Sur : tout le dossier ouvert", "Sur : tout le dossier « Documents »"], "{menu}");
+        }
+        for _ in 0..2 {
+            image_app(&mut app, &ctx, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        }
+        image_app(&mut app, &ctx, Vec::new());
+    }
+    // Un sous-dossier garde son libellé.
+    let sous = app.sh.ev.as_ref().unwrap().volumes[0].catalog.find_path("/Factures").unwrap();
+    app.push_tab(Target::Dir(0, sous));
+    assert_eq!((app.active_tab_ref().unwrap().title(&app.sh).as_str(), app.scope_label(Scope::Tab).as_str()), ("Factures", "dossier « Factures » et ses sous-dossiers"));
+    app.close_image();
+
+    // Bas niveau : un dossier retrouvé dans le volume du poste qui le porte.
+    let mut ev = en_direct("libelles");
+    let node = ev.volumes[0].catalog.find_path("/DOSSIER").unwrap();
+    ev.focus = Some(oexplore_engine::Focus { path: "/media/cle/DOSSIER".into(), volume: 0, node });
+    let label = ev.volumes[0].label.clone();
+    app.sh.ev = Some(Arc::new(ev));
+    app.push_tab(Target::Dir(0, node));
+    assert_eq!((app.active_tab_ref().unwrap().title(&app.sh).as_str(), app.scope_label(Scope::Tab).as_str()), ("Dossier « DOSSIER »", "tout le dossier « DOSSIER »"));
+    app.push_tab(Target::Dir(0, ROOT));
+    let titre = app.active_tab_ref().unwrap().title(&app.sh);
+    assert_eq!(titre, format!("Volume · {label}"));
+    assert_eq!(app.scope_label(Scope::Tab), format!("{titre} entier"));
+    assert_eq!(app.scope_label(Scope::Image), "tout le volume du dossier ouvert");
+    assert!(app.os_installs().iter().all(|i| !i.title.contains("Partition")), "{:?}", app.os_installs());
+    // Le même volume ouvert lui-même (clé USB lue en direct) : ni partition, ni image.
+    app.sh.ev = Some(Arc::new(en_direct("libelles")));
+    assert_eq!((app.scope_label(Scope::Tab), app.scope_label(Scope::Image).as_str()), (format!("{titre} entier"), "tout le volume"));
+    // Une image, elle, garde ses partitions.
+    let ev = oexplore_engine::open_evidence(&image("libelles"), &|_, _, _| {}).unwrap();
+    app.sh.ev = Some(Arc::new(ev));
+    app.os_installs = None;
+    assert!(app.active_tab_ref().unwrap().title(&app.sh).starts_with("Partition 1 · "));
+    assert_eq!(app.scope_label(Scope::Image), "toute l'image");
+    let _ = std::fs::remove_dir_all(&d);
+    oexplore_engine::langue::regler_sur_ce_fil(None);
 }

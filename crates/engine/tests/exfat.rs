@@ -218,7 +218,7 @@ fn arborescence_et_effaces() {
     let mut cat = scan.catalog;
     cat.finish();
     let vol = oexplore_engine::catalog::Volume {
-        index: 0,
+        index: 0, naming: Default::default(),
         offset: 0,
         len: t.img.len() as u64,
         part_type: String::new(),

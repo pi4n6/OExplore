@@ -446,9 +446,9 @@ pub struct SettingsWindow {
     poste: Option<Option<Fuseau>>,
     /// Demande de l'examinateur pour la preuve ouverte, à traiter par l'application.
     pub demande: Option<DemandeFuseau>,
-    /// Dernier essai d'un emplacement des fichiers temporaires (onglet
-    /// Fichiers temporaires) : l'emplacement essayé, et ce qu'il a donné.
-    essai_temporaires: Option<(crate::prive::Emplacement, Result<crate::prive::Retenu, String>)>,
+    /// Onglet « Fichiers temporaires » : le choix de l'emplacement, et ce que
+    /// son dernier essai a donné.
+    temporaires: crate::temporaires::Choix,
 }
 
 impl SettingsWindow {
@@ -770,7 +770,7 @@ impl SettingsWindow {
     /// travail. Rien n'est créé à l'affichage : seulement quand un dossier est
     /// choisi, ou sur « Essayer cet emplacement ».
     fn temporaires_tab(&mut self, ui: &mut egui::Ui, settings: &mut Settings, pal: &Palette) {
-        use crate::prive::{self, Emplacement};
+        use crate::prive;
         let texte = |ui: &mut egui::Ui, text: &str| {
             ui.add(egui::Label::new(text).wrap());
         };
@@ -786,80 +786,15 @@ impl SettingsWindow {
             tr!("Pendant l'examen, OExplore crée des dossiers de travail : l'index du contenu (Traitements > Indexer le contenu) et les copies \
              des fichiers ouverts avec le logiciel par défaut. Ils sont réservés au compte qui lance OExplore, portent un nom tiré au hasard, \
              et sont effacés au plus tard à la fermeture d'OExplore. La garde du support examiné vérifie l'emplacement avant chaque \
-             création : rien n'est jamais écrit sur la preuve.", "During the examination, OExplore creates working folders: the content index (Processing > Index the content) and the copies of files opened with the default application. They are reserved for the account that launches OExplore, bear a random name, and are erased at the latest when OExplore closes. The examined medium's guard checks the location before each creation: nothing is ever written to the evidence."),
+             création : rien n'est jamais écrit sur la preuve. L'emplacement est aussi proposé et vérifié avant une indexation, seule ou parmi les traitements automatiques.", "During the examination, OExplore creates working folders: the content index (Processing > Index the content) and the copies of files opened with the default application. They are reserved for the account that launches OExplore, bear a random name, and are erased at the latest when OExplore closes. The examined medium's guard checks the location before each creation: nothing is ever written to the evidence. The location is also proposed and checked before an indexing, alone or among the automatic processing."),
         );
         ui.add_space(6.0);
-        let mut choisir = false;
-        ui.radio_value(&mut settings.temporaires, Emplacement::Executable, tr!("À côté d'OExplore (par défaut)", "Next to OExplore (default)"));
-        ui.indent("temporaires_defaut", |ui| {
-            chemin(ui, prive::defaut().map_or_else(|| tr!("(dossier d'OExplore inconnu)", "(OExplore folder unknown)").to_string(), |d| d.display().to_string()));
-            weak(
-                ui,
-                tr!("Une copie portable d'OExplore, lancée depuis un support d'outils, n'écrit ainsi rien dans le dossier temporaire du poste. \
-                 Le dossier est créé à la première utilisation, et retiré à la fermeture s'il est vide. S'il n'est pas utilisable \
-                 (support protégé en écriture, OExplore installé dans un dossier réservé, dossier d'un autre compte), le dossier \
-                 temporaire du système le remplace, et le journal le dit.", "A portable copy of OExplore, launched from a tools medium, thus writes nothing in the computer's temporary folder. The folder is created on first use, and removed on closing if it is empty. If it is not usable (write-protected medium, OExplore installed in a reserved folder, folder of another account), the system's temporary folder replaces it, and the log says so."),
-            );
-        });
-        ui.radio_value(&mut settings.temporaires, Emplacement::Systeme, tr!("Dossier temporaire du système", "System temporary folder"));
-        ui.indent("temporaires_systeme", |ui| {
-            chemin(ui, std::env::temp_dir().display().to_string());
-        });
-        let choisi = match &settings.temporaires {
-            Emplacement::Dossier(d) => Some(d.clone()),
-            _ => None,
-        };
-        ui.horizontal(|ui| {
-            choisir |= ui.radio(choisi.is_some(), tr!("Autre dossier", "Other folder")).clicked() && choisi.is_none();
-            choisir |= ui.button(if choisi.is_some() { tr!("Choisir un autre dossier…", "Choose another folder…") } else { tr!("Choisir…", "Choose…") }).clicked();
-        });
-        ui.indent("temporaires_choisi", |ui| {
-            if let Some(d) = &choisi {
-                chemin(ui, d.display().to_string());
-            }
-            weak(
-                ui,
-                tr!("Un support d'outils, un disque de travail. Ce dossier n'est jamais remplacé par un autre : s'il est introuvable \
-                 (support débranché) ou refusé par la garde, le traitement n'est pas lancé, et le journal dit pourquoi.", "A tools medium, a working disk. This folder is never replaced by another: if it cannot be found (medium unplugged) or is refused by the guard, the task is not started, and the log says why."),
-            );
-        });
-        if choisir {
-            let mut dialog = rfd::FileDialog::new().set_title(tr!("Dossier des fichiers temporaires", "Temporary files folder"));
-            if let Some(d) = &choisi {
-                dialog = dialog.set_directory(d);
-            }
-            if let Some(d) = dialog.pick_folder() {
-                let e = Emplacement::Dossier(d.clone());
-                // Le chemin est gardé dans les réglages, écrits en texte.
-                let essai = if d.to_str().is_none() { Err(tr!("ce chemin contient des caractères qui ne peuvent pas être enregistrés dans les réglages", "this path contains characters that cannot be saved in the settings").to_string()) } else { prive::verifier(&e) };
-                if essai.is_ok() {
-                    settings.temporaires = e.clone();
-                }
-                self.essai_temporaires = Some((e, essai));
-            }
-        }
+        self.temporaires.emplacements_ui(ui, &mut settings.temporaires, pal, true);
         ui.add_space(6.0);
         if ui.button(tr!("Essayer cet emplacement", "Try this location")).on_hover_text(tr!("Consulte la garde, crée le dossier s'il le faut (dossier par défaut), y crée puis efface un dossier de travail d'essai.", "Consults the guard, creates the folder if needed (default folder), creates then erases a test working folder there.")).clicked() {
-            self.essai_temporaires = Some((settings.temporaires.clone(), prive::verifier(&settings.temporaires)));
+            self.temporaires.essayer(&settings.temporaires);
         }
-        match &self.essai_temporaires {
-            Some((e, Ok(r))) if *e == settings.temporaires => match &r.remplace {
-                None => {
-                    ui.label(trf!("✔ Utilisable : {}", "✔ Usable: {}", r.chemin.display()));
-                }
-                Some(pourquoi) => {
-                    ui.colored_label(ui.visuals().warn_fg_color, trf!("⚠ Le dossier à côté d'OExplore n'est pas utilisable ({pourquoi}) : le dossier temporaire du système le remplacera, {}.", "⚠ The folder next to OExplore is not usable ({pourquoi}): the system's temporary folder will replace it, {}.", r.chemin.display()));
-                }
-            },
-            Some((e, Err(pourquoi))) if *e == settings.temporaires || matches!(e, Emplacement::Dossier(_)) => {
-                let quoi = match e {
-                    Emplacement::Dossier(d) if *e != settings.temporaires => trf!("✖ {} n'a pas été retenu : {pourquoi}.", "✖ {} was not kept: {pourquoi}.", d.display()),
-                    _ => trf!("✖ Inutilisable : {pourquoi}.", "✖ Unusable: {pourquoi}."),
-                };
-                ui.add(egui::Label::new(RichText::new(quoi).color(pal.deleted)).wrap());
-            }
-            _ => {}
-        }
+        self.temporaires.verdict_ui(ui, &settings.temporaires, pal);
         ui.add_space(6.0);
         match prive::en_service() {
             Some(r) => chemin(ui, trf!("En service dans cette session : {}", "In use in this session: {}", r.chemin.display())),

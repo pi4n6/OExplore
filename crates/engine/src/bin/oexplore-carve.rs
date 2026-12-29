@@ -70,11 +70,11 @@ fn main() -> anyhow::Result<()> {
         let out = match carve::run(&vol, &CarveOptions::default(), &AtomicBool::new(false), &|_, _| {}) {
             Ok(out) => out,
             Err(e) => {
-                println!("Partition {} : {e}.", v + 1);
+                println!("{} : {e}.", ev.volumes[v].place());
                 continue;
             }
         };
-        println!("Partition {} : {}", v + 1, out.report.summary());
+        println!("{} : {}", ev.volumes[v].place(), out.report.summary());
         stopped |= out.report.stopped.is_some();
         let first = vol.catalog.nodes.len() as u32;
         ev = carve::with_carved(&ev, v, out.nodes);

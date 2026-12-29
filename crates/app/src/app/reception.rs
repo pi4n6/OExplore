@@ -30,11 +30,9 @@ impl App {
                     let aff4_logical = ev.format == oexplore_engine::source::ImageFormat::Aff4Logical;
                     let files: usize = ev.volumes.iter().map(|v| v.catalog.nodes.len() - 1).sum();
                     self.log(trf!(
-                        "{} : {}, {}, {} ; {} volume(s), {files} élément(s).", "{}: {}, {}, {}; {} volume(s), {files} item(s).",
+                        "{} : {} ; {} volume(s), {files} élément(s).", "{}: {}; {} volume(s), {files} item(s).",
                         if ev.is_logical() { tr!("Dossier ouvert", "Folder opened") } else if ev.is_live() { tr!("Support ouvert", "Medium opened") } else { tr!("Image ouverte", "Image opened") },
-                        ev.format.label(),
-                        fmt_size(ev.source.len()),
-                        ev.scheme.label(),
+                        crate::support::resume(&ev, ", "),
                         ev.volumes.len()
                     ));
                     for w in &ev.warnings {
@@ -182,7 +180,7 @@ impl App {
                     if ev.is_live() {
                         verdicts.push(tr!("support lu en direct : empreinte non reproductible s'il est monté", "medium read directly: hash not reproducible if it is mounted").into());
                     }
-                    self.log(trf!("Empreintes de l'image : MD5 {} · SHA-1 {} · SHA-256 {} — {}.", "Image hashes: MD5 {} · SHA-1 {} · SHA-256 {} — {}.", h.md5, h.sha1, h.sha256, verdicts.join(tr!(" ; ", "; "))));
+                    self.log(trf!("{} : MD5 {} · SHA-1 {} · SHA-256 {} — {}.", "{}: MD5 {} · SHA-1 {} · SHA-256 {} — {}.", crate::support::quoi(Some(&ev)).empreintes(), h.md5, h.sha1, h.sha256, verdicts.join(tr!(" ; ", "; "))));
                     // Empreintes déjà connues (calculées plus tôt, ou rechargées avec l'affaire) : comparées.
                     if let Some(old) = self.image_hash.take() {
                         self.compare_image_hash(&old, &h);

@@ -26,29 +26,27 @@
 use std::sync::{Arc, Weak};
 
 use eframe::egui::{self, collapsing_header::CollapsingState, Color32, RichText};
-use oexplore_engine::catalog::{Catalog, Status, Volume, F_EMBEDDED, ROOT};
-use oexplore_engine::volume::Scheme;
+use oexplore_engine::catalog::{Catalog, Naming, Status, Volume, F_EMBEDDED, ROOT};
 use oexplore_engine::Evidence;
 
 use crate::app::{nav_keys, Action, KeyZone, Nav, Shared};
-
-/// Un dossier ouvert : en mode logique, ou en bas niveau quand le volume qui
-/// le porte est lu seul (sans table de partitions). Pas de partition à montrer.
-pub fn folder_opened(ev: &Evidence) -> bool {
-    ev.is_logical() || (ev.focus.is_some() && ev.scheme == Scheme::None)
-}
-
-/// Titre d'un volume dans l'arbre : « Partition 2 « Data » — NTFS » ; pour un
-/// dossier ouvert, « Dossier « Documents » — … » ou « Volume « OS » — NTFS ».
-fn volume_title(ev: Option<&Evidence>, vol: &Volume) -> String {
-    match ev {
-        Some(ev) if folder_opened(ev) => vol.volume_title(),
-        _ => vol.title(),
-    }
-}
 use crate::icons::{self, Icon};
 use crate::jobs::Key;
 use crate::tab::Target;
+
+/// Le nom du dossier ouvert (à la place d'une image ou d'un disque), si
+/// l'élément `(v, n)` est ce dossier : la racine en mode logique, le dossier
+/// demandé en bas niveau. Son chemin quand il n'a pas de nom (`D:\\`).
+pub fn opened_folder(ev: &Evidence, v: u16, n: u32) -> Option<String> {
+    if !ev.is_folder() {
+        return None;
+    }
+    match &ev.focus {
+        Some(f) if (f.volume, f.node) == (v as usize, n) => Some(f.path.file_name().map_or_else(|| f.path.display().to_string(), |x| x.to_string_lossy().into_owned())),
+        None if n == ROOT => ev.volumes.get(v as usize).map(|vol| vol.folder_name()),
+        _ => None,
+    }
+}
 
 /// Une ligne de l'arbre telle qu'affichée : de quoi s'y déplacer au clavier.
 struct Row {
@@ -376,8 +374,7 @@ fn dir(ui: &mut egui::Ui, sh: &mut Shared, state: &mut TreeState, v: u16, vol: &
     let reveal = state.wants_reveal(&target);
     let selected = focus.current.as_ref() == Some(&target) || inside;
     let unlock = (id == ROOT && vol.is_locked()).then_some(v as usize);
-    let folder = sh.ev.as_deref().is_some_and(folder_opened);
-    let title = if id == ROOT { volume_title(sh.ev.as_deref(), vol) } else { String::new() };
+    let title = if id == ROOT { vol.title() } else { String::new() };
     let (icon, label) = if id != ROOT && !vol.node(id).is_dir {
         (Icon::Container(icons::folder_color(&sh.pal, vol.node(id).status)), node_text(sh, vol, id))
     } else if id != ROOT {
@@ -400,7 +397,7 @@ fn dir(ui: &mut egui::Ui, sh: &mut Shared, state: &mut TreeState, v: u16, vol: &
     let hint = match (unlock, files) {
         (Some(_), _) => Some(tr!("Volume verrouillé : clic droit pour le déverrouiller", "Locked volume: right-click to unlock it").to_string()),
         (None, Some(n)) if id == ROOT && vol.fs == oexplore_engine::volume::FsKind::Logical => Some(trf!("{} fichier(s) dans ce dossier et ses sous-dossiers", "{} file(s) in this folder and its subfolders", group(n))),
-        (None, Some(n)) if id == ROOT && folder => Some(trf!("{} fichier(s) dans ce volume", "{} file(s) in this volume", group(n))),
+        (None, Some(n)) if id == ROOT && vol.naming != Naming::Partition => Some(trf!("{} fichier(s) dans ce volume", "{} file(s) in this volume", group(n))),
         (None, Some(n)) if id == ROOT => Some(trf!("{} fichier(s) dans cette partition", "{} file(s) in this partition", group(n))),
         (None, Some(n)) if !vol.node(id).is_dir => Some(trf!("{} objet(s) enfant(s) extrait(s) de ce conteneur", "{} child object(s) extracted from this container", group(n))),
         (None, Some(n)) => Some(trf!("{} fichier(s) dans ce dossier et ses sous-dossiers", "{} file(s) in this folder and its subfolders", group(n))),
@@ -498,7 +495,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, state: &mut TreeState, focus: Fo
         }
         // Format, table, et ce que la preuve dit du disque (secteur, géométrie) ;
         // pour un dossier ouvert, pas de table de partitions.
-        let mut hint = if folder_opened(&ev) { ev.format.label().to_string() } else { trf!("{} · table de partitions : {}", "{} · partition table: {}", ev.format.label(), ev.scheme.label()) };
+        let mut hint = if ev.is_folder() { ev.format.label().to_string() } else { trf!("{} · table de partitions : {}", "{} · partition table: {}", ev.format.label(), ev.scheme.label()) };
         if let Some((n, _)) = &ev.disk.sector {
             hint.push_str(&trf!(" · secteurs de {n} octets", " · sectors of {n} bytes"));
         }
@@ -656,7 +653,7 @@ mod tests {
     #[test]
     fn dossier_ouvert_sans_partition() {
         let (ev, dir) = evidence("dossier-seul", 1);
-        assert!(folder_opened(&ev));
+        assert!(ev.is_folder());
         let ctx = egui::Context::default();
         let mut sh = Shared::for_tests(ev.clone(), &ctx);
         let mut state = TreeState::new();

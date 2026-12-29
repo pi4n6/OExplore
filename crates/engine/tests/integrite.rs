@@ -93,6 +93,7 @@ fn scan_fat(bytes: Vec<u8>) -> Volume {
     let s = oexplore_engine::fs::fat::scan(&src, &|_, _| {}).expect("analyse FAT");
     Volume {
         index: 0,
+        naming: Default::default(),
         offset: 0,
         len: src.len(),
         part_type: String::new(),

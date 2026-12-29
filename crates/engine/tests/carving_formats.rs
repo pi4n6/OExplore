@@ -62,6 +62,7 @@ fn volume(morceaux: Vec<(u64, Arc<[u8]>)>, len: u64) -> Volume {
     catalog.finish();
     Volume {
         index: 0,
+        naming: Default::default(),
         offset: 0,
         len,
         part_type: String::new(),

@@ -11,7 +11,7 @@
 //! compter le contenu d'un gros volume ne doit pas se refaire à chaque image.
 
 use eframe::egui::{self, RichText};
-use oexplore_engine::catalog::{fmt_size, runs_len, Volume, ROOT};
+use oexplore_engine::catalog::{fmt_size, runs_len, Naming, Volume, ROOT};
 use oexplore_engine::geometry::group;
 use oexplore_engine::source::ImageFormat;
 use oexplore_engine::volume::FsKind;
@@ -94,7 +94,9 @@ pub fn volume_section(ev: &Evidence, v: usize) -> Section {
         s.rows.push((tr!("Nom", "Name").into(), vol.label.clone()));
     }
     if ev.format != ImageFormat::Logical {
-        s.rows.push((tr!("Type de partition", "Partition type").into(), vol.part_type.clone()));
+        // Volume lu seul : « support entier », ce n'est pas un type de partition.
+        let sorte = if vol.naming == Naming::Partition { tr!("Type de partition", "Partition type") } else { tr!("Étendue", "Extent") };
+        s.rows.push((sorte.into(), vol.part_type.clone()));
         if !vol.part_name.is_empty() && vol.part_name != vol.label {
             s.rows.push((tr!("Nom de partition", "Partition name").into(), vol.part_name.clone()));
         }

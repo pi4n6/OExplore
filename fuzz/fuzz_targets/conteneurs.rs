@@ -47,7 +47,7 @@ fuzz_target!(|data: &[u8]| {
     let id = catalog.add(node);
     catalog.finish();
     let vol = Arc::new(Volume {
-        index: 0,
+        index: 0, naming: Default::default(),
         offset: 0,
         len: 0,
         part_type: String::new(),

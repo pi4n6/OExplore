@@ -43,6 +43,25 @@ fn refus_de(guarded: Option<Guarded>, dest: &Path) -> Option<String> {
     }
 }
 
+/// Ce qu'il y a à noter d'une destination permise : sur le même volume que le
+/// dossier examiné, ou invérifiable.
+fn note(verdict: &Verdict, dest: &Path) -> Option<String> {
+    match verdict {
+        Verdict::Clear | Verdict::Refused(_) => None,
+        Verdict::SameVolume => Some(trf!(
+            "Écriture sur le volume du dossier examiné, hors de ce dossier : {}. Les fichiers examinés ne sont pas touchés, mais le volume l'est.", "Writing on the volume of the examined folder, outside that folder: {}. The examined files are not touched, but the volume is.",
+            dest.display()
+        )),
+        Verdict::Unchecked(why) => Some(trf!("Destination non vérifiée ({why}) : {}.", "Destination not verified ({why}): {}.", dest.display())),
+    }
+}
+
+/// La note qu'`allow` ferait de `dest`, avant d'y écrire.
+pub fn remarque(dest: &Path) -> Option<String> {
+    let current = CURRENT.read().map(|g| g.clone()).unwrap_or_else(|e| e.into_inner().clone())?;
+    note(&check(&current, dest), dest)
+}
+
 /// Vérifie `dest` (fichier à créer, ou dossier où écrire) contre la preuve
 /// ouverte. Refus : le dit à l'application (fenêtre et journal de la session)
 /// et rend faux. Destination permise mais à noter (même volume, invérifiable) :
@@ -50,23 +69,16 @@ fn refus_de(guarded: Option<Guarded>, dest: &Path) -> Option<String> {
 pub fn allow(bus: &Bus, dest: &Path) -> bool {
     let current = CURRENT.read().map(|g| g.clone()).unwrap_or_else(|e| e.into_inner().clone());
     let Some(guarded) = current else { return true };
-    match check(&guarded, dest) {
-        Verdict::Clear => true,
-        Verdict::SameVolume => {
-            bus.send(Msg::Notice(trf!(
-                "Écriture sur le volume du dossier examiné, hors de ce dossier : {}. Les fichiers examinés ne sont pas touchés, mais le volume l'est.", "Writing on the volume of the examined folder, outside that folder: {}. The examined files are not touched, but the volume is.",
-                dest.display()
-            )));
-            true
-        }
-        Verdict::Unchecked(why) => {
-            bus.send(Msg::Notice(trf!("Destination non vérifiée ({why}) : {}.", "Destination not verified ({why}): {}.", dest.display())));
-            true
-        }
+    let verdict = check(&guarded, dest);
+    if let Some(note) = note(&verdict, dest) {
+        bus.send(Msg::Notice(note));
+    }
+    match verdict {
         Verdict::Refused(reason) => {
             bus.send(Msg::Refused { reason });
             false
         }
+        _ => true,
     }
 }
 

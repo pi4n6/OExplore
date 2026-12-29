@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "oexplore-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "oexplore-images-cles"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "heic-decoder",
  "image",

@@ -810,7 +810,7 @@ fn lien_symbolique_sans_type() {
     }
     catalog.finish();
     let vol = crate::catalog::Volume {
-        index: 0, offset: 0, len: 0, part_type: String::new(), part_name: String::new(), fs: FsKind::Ext4, label: String::new(), cluster_size: 4096,
+        index: 0, naming: Default::default(), offset: 0, len: 0, part_type: String::new(), part_name: String::new(), fs: FsKind::Ext4, label: String::new(), cluster_size: 4096,
         source: Arc::new(Mem(Vec::new())), catalog, free_runs: Vec::new().into(), notes: Vec::new(), external: None, encryption: None, container: None, unlock: None, params: Vec::new(),
     };
     assert!(identify_in(&vol, 1).0.mismatch, "un vrai fichier .gz qui ne contient qu'un chemin l'est bien");

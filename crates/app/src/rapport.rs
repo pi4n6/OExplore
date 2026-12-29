@@ -433,7 +433,8 @@ fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Elemen
     for (i, (e, copie)) in elements.iter().zip(copies).enumerate() {
         let Some(vol) = ev.volumes.get(e.key.0 as usize).filter(|v| (e.key.1 as usize) < v.catalog.nodes.len()) else { continue };
         let n = vol.node(e.key.1);
-        let mut champs = vec![Champ::new("Partition", vol.place()), Champ::mono(tr!("Chemin dans la preuve", "Path in the evidence"), vol.catalog.path(e.key.1))];
+        let (ou, nom) = crate::support::situation(vol);
+        let mut champs = vec![Champ::new(ou, nom), Champ::mono(tr!("Chemin dans la preuve", "Path in the evidence"), vol.catalog.path(e.key.1))];
         if e.balises.len() > 1 {
             champs.push(Champ::new(tr!("Balises", "Tags"), e.balises.join(", ")));
         }
@@ -471,7 +472,7 @@ fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Elemen
             champs.push(Champ::mono(tr!("Référence (MFT, inode)", "Reference (MFT, inode)"), n.fs_ref.to_string()));
         }
         if let Some(o) = image_offset(vol, e.key.1) {
-            champs.push(Champ::mono(tr!("Position dans l'image", "Position in the image"), format!("{o} (0x{o:X})")));
+            champs.push(Champ::mono(crate::support::quoi(Some(ev)).position(), format!("{o} (0x{o:X})")));
         }
         if !n.is_dir {
             let c = vol.completeness(e.key.1);
@@ -575,7 +576,7 @@ fn composer(ev: &Evidence, demande: &Demande, ctx: &Contexte, elements: &[Elemen
         distincts,
         identification,
         preuve: crate::report::champs_preuve(ev, ctx.image_hash.as_ref(), ctx.integrity.as_deref(), &ctx.horloge),
-        traitements: crate::report::champs_traitements(&ctx.runs),
+        traitements: crate::report::champs_traitements(&ctx.runs, crate::support::quoi(Some(ev))),
         presentation,
         groupes,
         notes,
@@ -784,6 +785,26 @@ mod tests {
         let champs = crate::report::champs_preuve(&ev, None, None, &crate::dates::Horloge::default());
         assert_eq!(champs.iter().find(|c| c.libelle == "Segments").map(|c| c.valeur.as_str()), Some("3 (scelle.001 à scelle.003)"));
         assert!(!champs.iter().any(|c| c.libelle == "Chemin" || c.valeur.contains(&dir.display().to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un dossier examiné : le rapport ne parle ni de partition, ni d'image.
+    #[test]
+    fn rapport_d_un_dossier_sans_partition() {
+        let dir = std::env::temp_dir().join(format!("oexplore-rapport-dossier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Documents/Factures")).unwrap();
+        std::fs::write(dir.join("Documents/Factures/mars.txt"), b"mars").unwrap();
+        let ev = Arc::new(oexplore_engine::open_logical(&dir.join("Documents"), &|_, _, _| {}).unwrap());
+        let key = (0, ev.volumes[0].catalog.find_path("/Factures/mars.txt").unwrap());
+        let elements = [Element { key, balise: "Vu".into(), balises: vec!["Vu".into()], type_nom: "Texte".into(), jeu: None, apercu: None }];
+        let demande = Demande { procedure: String::new(), affaire: String::new(), dossier: dir.join("rapport"), nom: "rapport".into(), format: Format::Html };
+        let msgs = lancer(&ev, &demande, &elements);
+        assert!(msgs.iter().any(|m| m.starts_with("Rapport d'examen écrit")), "{msgs:?}");
+        let h = std::fs::read_to_string(demande.fichier()).unwrap();
+        assert!(h.contains("<th>Dossier examiné</th><td>Documents</td>") && h.contains("/Factures/mars.txt"), "{h}");
+        assert!(h.contains("<th>Taille des fichiers</th><td>4 o (4 octets)</td>") && !h.contains("Empreintes calculées"), "{h}");
+        assert!(!h.contains("Partition") && !h.contains("dans l&#39;image") && !h.contains("dans l'image"), "{h}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

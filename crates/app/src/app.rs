@@ -1,6 +1,7 @@
 //! Fenêtre principale : arbre, onglets, propriétés, aperçu, barre d'état. Les
 //! menus, la réception des résultats et le manuel ont leur propre fichier.
 
+mod lancement;
 mod manuel;
 mod menus;
 mod reception;
@@ -656,6 +657,8 @@ pub struct App {
     expand_previous: Option<Option<affaire::Run>>,
     /// Fenêtre « Indexer le contenu ».
     index_dialog: IndexDialog,
+    /// Traitements automatiques demandés, l'emplacement des fichiers temporaires restant à vérifier.
+    avant_auto: Option<lancement::AvantAuto>,
     /// Extraits du fichier affiché dans le panneau Propriétés, pour la recherche
     /// dans le contenu de l'onglet actif : (fichier, requête, génération de l'index, extraits).
     extraits: Option<(Key, crate::contenu::Demande, u64, Arc<crate::contenu::Extraits>)>,
@@ -673,6 +676,10 @@ struct IndexDialog {
     scope: Scope,
     /// Tout refaire : l'index de la session est remplacé.
     reindex: bool,
+    /// Dossier de travail déjà créé pour cette preuve, relevé à l'ouverture de
+    /// la fenêtre ; `None` : l'emplacement est proposé et vérifié (`choix`).
+    en_service: Option<PathBuf>,
+    choix: crate::temporaires::Choix,
 }
 
 /// Fenêtre « Baliser » : les balises d'un ou de plusieurs éléments.
@@ -876,7 +883,8 @@ impl App {
             crc_window: CrcWindow::default(),
             expand_tab: false,
             expand_previous: None,
-            index_dialog: IndexDialog { open: false, scope: Scope::Image, reindex: false },
+            index_dialog: IndexDialog { open: false, scope: Scope::Image, reindex: false, en_service: None, choix: Default::default() },
+            avant_auto: None,
             extraits: None,
             texte_fenetre: None,
             fenetre: None,
@@ -1478,6 +1486,7 @@ impl App {
         self.extraits = None;
         self.texte_fenetre = None;
         self.index_dialog.open = false;
+        self.avant_auto = None;
         self.reports.clear();
         self.image_hash = None;
         self.integrity = None;
@@ -1777,7 +1786,8 @@ impl App {
     }
 
     fn start_idents(&mut self) -> Started {
-        self.start_idents_on(None, tr!("toute l'image", "the whole image").into())
+        let portee = self.scope_label(Scope::Image);
+        self.start_idents_on(None, portee)
     }
 
     /// `only` : ces fichiers seulement, sinon toute l'image. `portee` : sur
@@ -1790,7 +1800,7 @@ impl App {
         }
         let details = match &only {
             None => {
-                self.log(tr!("Identification des types par signature lancée sur toute l'image : lecture des 4 premiers Kio de chaque fichier ; la preuve est lue, jamais modifiée.", "File type identification by signature started on the whole image: reading the first 4 KiB of each file; the evidence is read, never modified."));
+                self.log(trf!("Identification des types par signature lancée sur {portee} : lecture des 4 premiers Kio de chaque fichier ; la preuve est lue, jamais modifiée.", "File type identification by signature started on {portee}: reading the first 4 KiB of each file; the evidence is read, never modified."));
                 String::new()
             }
             Some(keys) => {
@@ -1901,7 +1911,7 @@ impl App {
         if !self.expand.open {
             return;
         }
-        let labels = [(Scope::Tab, self.scope_label(Scope::Tab)), (Scope::Selection, self.scope_label(Scope::Selection)), (Scope::Image, tr!("toute l'image", "the whole image").to_string())];
+        let labels = [(Scope::Tab, self.scope_label(Scope::Tab)), (Scope::Selection, self.scope_label(Scope::Selection)), (Scope::Image, self.scope_label(Scope::Image))];
         let (mut open, mut run) = (true, false);
         let d = &mut self.expand;
         egui::Window::new(tr!("Extraire les objets enfants", "Extract child objects")).open(&mut open).collapsible(false).resizable(false).default_width(480.0).show(ctx, |ui| {
@@ -2089,6 +2099,7 @@ impl App {
         if !self.may_start(tr!("Indexation du contenu", "Content indexing")) {
             return Started::Refused;
         }
+        crate::prive::regler(&self.settings.temporaires);
         // Le dossier de travail va dans le dossier des fichiers temporaires
         // réglé (à côté d'OExplore par défaut) : la garde est consultée avant
         // d'y créer quoi que ce soit, puis il est créé privé (voir `prive`).
@@ -2141,15 +2152,24 @@ impl App {
         Started::Job(id)
     }
 
+    /// Ouvre la fenêtre « Indexer le contenu ». L'emplacement des fichiers
+    /// temporaires y est à vérifier, sauf si le dossier de travail de cette
+    /// preuve existe déjà.
+    fn ouvrir_index(&mut self) {
+        self.index_dialog.en_service = self.sh.contenu.travail_en_service().map(PathBuf::from);
+        self.index_dialog.choix = Default::default();
+        self.index_dialog.open = true;
+    }
+
     /// Fenêtre « Indexer le contenu ».
     fn index_window(&mut self, ctx: &egui::Context) {
         if !self.index_dialog.open {
             return;
         }
-        let labels = [(Scope::Tab, self.scope_label(Scope::Tab)), (Scope::Selection, self.scope_label(Scope::Selection)), (Scope::Image, tr!("toute l'image", "the whole image").to_string())];
+        let labels = [(Scope::Tab, self.scope_label(Scope::Tab)), (Scope::Selection, self.scope_label(Scope::Selection)), (Scope::Image, self.scope_label(Scope::Image))];
         let (mut open, mut run) = (true, false);
         let has_index = self.sh.contenu.index.is_some() || !self.sh.contenu.couverture.is_empty();
-        let (d, st) = (&mut self.index_dialog, &mut self.settings);
+        let (d, st, pal) = (&mut self.index_dialog, &mut self.settings, self.sh.pal);
         egui::Window::new(tr!("Indexer le contenu", "Index the content")).open(&mut open).collapsible(false).resizable(false).default_width(520.0).show(ctx, |ui| {
             ui.add(
                 egui::Label::new(
@@ -2189,8 +2209,19 @@ impl App {
                     .on_hover_text(tr!("Sinon, l'index est complété : les fichiers déjà indexés ou lus sans texte ne sont pas relus ; ceux écartés ou en échec le sont, avec les réglages ci-dessus.", "Otherwise, the index is completed: files already indexed or read without text are not reread; those set aside or failed are, with the settings above."));
             });
             ui.weak(tr!("L'index est enregistré avec l'affaire, dans un dossier à côté de son fichier : « <affaire> (texte indexé) ». Il est rechargé avec elle.", "The index is saved with the case, in a folder next to its file: “<case> (texte indexé)”. It is reloaded with it."));
+            ui.separator();
+            match &d.en_service {
+                Some(dossier) => {
+                    ui.weak(trf!("Dossier de travail de la session : {}", "Session working folder: {}", dossier.display()));
+                }
+                // En bref : la fenêtre est déjà haute, « Indexer » doit rester à l'écran.
+                None => d.choix.en_bref_ui(ui, &mut st.temporaires, &pal),
+            }
             ui.add_space(4.0);
-            run = ui.button(tr!("Indexer", "Index")).clicked();
+            run = ui
+                .add_enabled(d.en_service.is_some() || d.choix.est_bon(&st.temporaires), egui::Button::new(tr!("Indexer", "Index")))
+                .on_disabled_hover_text(tr!("Choisissez d'abord un emplacement utilisable pour les fichiers temporaires", "First choose a usable location for the temporary files"))
+                .clicked();
         });
         if !open {
             self.index_dialog.open = false;
@@ -2214,7 +2245,9 @@ impl App {
     /// les étapes réglées (Réglages > Paramètres > Traitements automatiques),
     /// l'une après l'autre, sur la portée choisie (onglet actif, sélection ou
     /// toute l'image), figée maintenant et résolue de nouveau à chaque étape.
-    /// Lancé pendant un traitement, l'enchaînement attend qu'il finisse.
+    /// Lancé pendant un traitement, l'enchaînement attend qu'il finisse. Si
+    /// l'indexation est parmi elles, l'emplacement des fichiers temporaires est
+    /// d'abord proposé et vérifié (`lancement`).
     fn start_auto(&mut self, scope: Scope) {
         if self.sh.ev.is_none() || self.auto.is_some() {
             return;
@@ -2234,6 +2267,19 @@ impl App {
             self.log(why);
             return;
         }
+        if steps.contains(&Step::Index) && self.sh.contenu.travail_en_service().is_none() {
+            self.avant_auto = Some(lancement::AvantAuto { steps, emprise, portee, choix: Default::default() });
+            return;
+        }
+        self.lancer_auto(steps, emprise, portee);
+    }
+
+    /// Lance ces étapes l'une après l'autre sur la portée donnée.
+    fn lancer_auto(&mut self, steps: Vec<Step>, emprise: Emprise, portee: String) {
+        if self.sh.ev.is_none() || self.auto.is_some() || steps.is_empty() {
+            return;
+        }
+        self.show_log = true;
         self.log(trf!(
             "Traitements automatiques lancés sur {portee}, {} étape(s) dans l'ordre réglé (Réglages > Paramètres > Traitements automatiques) : {}. \
              Chacune porte sur cette portée, revue à chaque étape pour y compter ce que les précédentes ont ajouté, et démarre dès que la précédente est finie ; \
@@ -2322,10 +2368,14 @@ impl App {
     /// du moment ; rien à faire : pourquoi.
     fn launch_step(&mut self, step: Step, position: &str) -> Launch {
         let Some(ev) = self.sh.ev.clone() else { return Launch::Refused };
-        let (emprise, portee) = self.auto.as_ref().map_or_else(|| (Emprise::Image, tr!("toute l'image", "the whole image").to_string()), |c| (c.emprise.clone(), c.portee.clone()));
+        let (emprise, portee) = self.auto.as_ref().map_or_else(|| (Emprise::Image, self.scope_label(Scope::Image)), |c| (c.emprise.clone(), c.portee.clone()));
         let image = emprise == Emprise::Image;
+        let quoi = crate::support::quoi(Some(&ev));
+        let entier = quoi.volumes_entiers();
+        // « … dans l'image » : seulement si c'en est une.
+        let image_entiere = image && quoi == crate::support::Support::Image;
         let note = trf!("Traitements automatiques, {position}.", "Automatic processing, {position}.");
-        let sans_fichier = || if image { tr!("aucun fichier dans l'image", "no file in the image").to_string() } else { trf!("aucun fichier dans la portée ({portee})", "no file in the scope ({portee})") };
+        let sans_fichier = || if image_entiere { tr!("aucun fichier dans l'image", "no file in the image").to_string() } else { trf!("aucun fichier dans la portée ({portee})", "no file in the scope ({portee})") };
         let started = match step {
             Step::Os => {
                 // Systèmes reconnus, puis volumes sans système : tout volume qui porte un fichier est analysé.
@@ -2337,7 +2387,7 @@ impl App {
                 let installs = os_dans_la_portee(&ev, installs, &emprise.volumes_entiers(&ev));
                 if installs.is_empty() {
                     return Launch::Skipped(trf!(
-                        "l'analyse du système lit des volumes entiers (registre, comptes, journaux, corbeilles), et la portée ({portee}) n'en couvre aucun en entier : choisissez une partition, ou toute l'image", "system analysis reads whole volumes (registry, accounts, logs, recycle bins), and the scope ({portee}) covers none in full: choose a partition, or the whole image"
+                        "l'analyse du système lit des volumes entiers (registre, comptes, journaux, corbeilles), et la portée ({portee}) n'en couvre aucun en entier : choisissez {entier}", "system analysis reads whole volumes (registry, accounts, logs, recycle bins), and the scope ({portee}) covers none in full: choose {entier}"
                     ));
                 }
                 self.log(note);
@@ -2388,7 +2438,14 @@ impl App {
                     return Launch::Skipped(sans_fichier());
                 }
                 self.log(note);
-                self.start_index(items, portee, false)
+                // Dossier de travail perdu depuis le lancement (support débranché, refus de
+                // la garde) : l'étape est passée, les suivantes ne dépendent pas d'elle.
+                crate::prive::regler(&self.settings.temporaires);
+                match self.sh.contenu.travail(&self.sh.bus) {
+                    Ok(_) => self.start_index(items, portee, false),
+                    Err(Some(e)) => return Launch::Skipped(trf!("ATTENTION, dossier des fichiers temporaires inutilisable : {}", "WARNING, temporary files folder unusable: {}", e.trim_end_matches('.'))),
+                    Err(None) => return Launch::Skipped(tr!("ATTENTION, dossier des fichiers temporaires refusé par la garde du support examiné", "WARNING, temporary files folder refused by the examined medium's guard").into()),
+                }
             }
             Step::Hashes => {
                 let items = emprise.fichiers(&ev);
@@ -2404,7 +2461,7 @@ impl App {
             Step::Icons => {
                 let images: Vec<Key> = emprise.fichiers(&ev).into_iter().filter(|&k| self.sh.ident(k).category == Category::Image).collect();
                 if images.is_empty() {
-                    return Launch::Skipped(if image { tr!("aucune image dans l'image", "no image in the image").to_string() } else { trf!("aucune image dans la portée ({portee})", "no image in the scope ({portee})") });
+                    return Launch::Skipped(if image_entiere { tr!("aucune image dans l'image", "no image in the image").to_string() } else { trf!("aucune image dans la portée ({portee})", "no image in the scope ({portee})") });
                 }
                 let limit = self.sh.icons.rule().max_side();
                 if images.iter().all(|&k| self.sh.meta(k).icon.is_some_and(|s| !s.needs(limit))) {
@@ -2423,7 +2480,7 @@ impl App {
                 let volumes = emprise.volumes_entiers(&ev);
                 if volumes.is_empty() {
                     return Launch::Skipped(trf!(
-                        "le carving balaie l'espace libre de volumes entiers, et la portée ({portee}) n'en couvre aucun en entier : choisissez une partition, ou toute l'image", "carving scans the free space of whole volumes, and the scope ({portee}) covers none in full: choose a partition, or the whole image"
+                        "le carving balaie l'espace libre de volumes entiers, et la portée ({portee}) n'en couvre aucun en entier : choisissez {entier}", "carving scans the free space of whole volumes, and the scope ({portee}) covers none in full: choose {entier}"
                     ));
                 }
                 self.log(note);
@@ -2682,7 +2739,7 @@ impl App {
     /// sélectionné dans la liste : ce qui est choisi dans le panneau de gauche.
     fn emprise(&self, scope: Scope) -> (Emprise, String) {
         match (scope, self.active_tab_ref()) {
-            (Scope::Image, _) => (Emprise::Image, tr!("toute l'image", "the whole image").into()),
+            (Scope::Image, _) => (Emprise::Image, self.scope_label(Scope::Image)),
             (Scope::Tab, Some(tab)) => (tab.emprise(), tab.scope_label(&self.sh)),
             (Scope::Selection, Some(tab)) => tab.selection(&self.sh),
             _ => (Emprise::Elements(Vec::new()), tr!("aucun onglet actif", "no active tab").into()),
@@ -2701,7 +2758,7 @@ impl App {
         match (scope, self.active_tab_ref()) {
             (Scope::Tab, Some(tab)) => tab.scope_label(&self.sh),
             (Scope::Selection, Some(tab)) => tab.selection_label(&self.sh),
-            (Scope::Image, _) => tr!("toute l'image", "the whole image").into(),
+            (Scope::Image, _) => crate::support::quoi(self.sh.ev.as_deref()).toute().into(),
             _ => tr!("aucun onglet actif", "no active tab").into(),
         }
     }
@@ -3075,7 +3132,7 @@ impl App {
                     self.retire_balise(&keys, &label);
                 }
                 Action::ManageBalises => self.balise_manage.show(),
-                Action::IndexDialog => self.index_dialog.open = true,
+                Action::IndexDialog => self.ouvrir_index(),
                 Action::HashSetsDialog => self.hashsets_open = true,
                 Action::OpenExternal(key) => self.open_external(key, false),
             }
@@ -3084,13 +3141,14 @@ impl App {
 
     /// Lance le calcul des empreintes de l'image entière (s'il n'est pas déjà en cours).
     fn start_image_hash(&mut self) {
-        if self.sh.ev.is_none() || !self.may_start(tr!("Empreintes de l'image", "Image hashes")) {
+        let quoi = crate::support::quoi(self.sh.ev.as_deref());
+        if self.sh.ev.is_none() || !self.may_start(quoi.empreintes()) {
             return;
         }
         if let Some(ev) = self.sh.ev.clone() {
-            let job = self.new_job(JobKind::ImageHash, tr!("Empreintes de l'image", "Image hashes"));
+            let job = self.new_job(JobKind::ImageHash, quoi.empreintes());
             let what = if ev.verifier.is_some() { tr!("vérification propre au format, puis MD5, SHA-1 et SHA-256 du flux brut", "format's own verification, then MD5, SHA-1 and SHA-256 of the raw stream") } else { tr!("MD5, SHA-1 et SHA-256 du flux brut", "MD5, SHA-1 and SHA-256 of the raw stream") };
-            self.run_started(RunKind::ImageHash, job.id, tr!("image entière", "whole image").into(), what.into());
+            self.run_started(RunKind::ImageHash, job.id, quoi.entiere().into(), what.into());
             jobs::spawn_image_hash(self.sh.bus.clone(), job, ev);
         }
     }
@@ -3285,7 +3343,7 @@ impl App {
         }
         let (mut open, mut import, mut compare, mut remove) = (true, None, None, None);
         let pal = self.sh.pal;
-        let labels = [(Scope::Tab, self.scope_label(Scope::Tab)), (Scope::Selection, self.scope_label(Scope::Selection)), (Scope::Image, tr!("toute l'image", "the whole image").to_string())];
+        let labels = [(Scope::Tab, self.scope_label(Scope::Tab)), (Scope::Selection, self.scope_label(Scope::Selection)), (Scope::Image, self.scope_label(Scope::Image))];
         egui::Window::new(tr!("Jeux d'empreintes", "Hash sets")).open(&mut open).collapsible(false).resizable(false).default_width(480.0).show(ctx, |ui| {
             ui.label(tr!("Listes d'empreintes MD5, SHA-1 ou SHA-256 : texte, CSV de la NSRL (RDS), sortie de md5sum…", "MD5, SHA-1 or SHA-256 hash lists: text, NSRL CSV (RDS), md5sum output…"));
             if self.sh.hashsets.is_empty() {
@@ -4540,7 +4598,7 @@ impl App {
     fn left_panel(&mut self, ui: &mut egui::Ui, current: &Option<Target>) {
         let id = self.sh.active_tab;
         let active = self.dock.iter_all_tabs().map(|(_, t)| t).find(|t| Some(t.id) == id).map_or(0, |t| t.active_filters());
-        let arbre = if self.sh.ev.as_deref().is_some_and(tree::folder_opened) { tr!("Dossier ouvert et ses sous-dossiers", "Opened folder and its subfolders") } else { tr!("Image, partitions, volumes et dossiers", "Image, partitions, volumes and folders") };
+        let arbre = if self.sh.ev.as_deref().is_some_and(oexplore_engine::Evidence::is_folder) { tr!("Dossier ouvert et ses sous-dossiers", "Opened folder and its subfolders") } else { tr!("Image, partitions, volumes et dossiers", "Image, partitions, volumes and folders") };
         let pane = &mut self.left_pane;
         ui.columns(2, |cols| {
             let filters = if active > 0 { trf!("Filtres ({active})", "Filters ({active})") } else { tr!("Filtres", "Filters").to_string() };
@@ -4703,7 +4761,7 @@ impl App {
         ui.horizontal(|ui| {
             match &self.sh.ev {
                 Some(ev) => {
-                    ui.label(trf!("{} · {} · {} · lecture seule", "{} · {} · {} · read-only", ev.format.label(), fmt_size(ev.source.len()), ev.scheme.label()));
+                    ui.label(trf!("{} · lecture seule", "{} · read-only", crate::support::resume(ev, " · ")));
                     // Lecture directe d'un disque abîmé : ce qui n'a pas pu être lu est dit.
                     let unreadable = ev.source.read_errors();
                     if unreadable > 0 {
@@ -4934,6 +4992,7 @@ impl eframe::App for App {
     /// temporaires, s'il a été créé par cette session et qu'il est vide.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         ouvrir::cleanup();
+        self.sh.contenu.vider();
         crate::contenu::cleanup();
         crate::prive::nettoyer();
     }
@@ -5026,7 +5085,7 @@ impl eframe::App for App {
             if self.sh.ev.is_none() {
                 self.welcome(ui);
             } else if self.dock.iter_all_tabs().next().is_none() {
-                let quoi = if self.sh.ev.as_deref().is_some_and(tree::folder_opened) { tr!("un dossier", "a folder") } else { tr!("une partition ou un dossier", "a partition or a folder") };
+                let quoi = if self.sh.ev.as_deref().is_some_and(oexplore_engine::Evidence::is_folder) { tr!("un dossier", "a folder") } else { tr!("une partition ou un dossier", "a partition or a folder") };
                 ui.centered_and_justified(|ui| {
                     ui.weak(trf!("Aucun onglet ouvert. Choisissez {quoi} dans l'arbre à gauche.", "No tab open. Choose {quoi} in the tree on the left."));
                 });
@@ -5077,6 +5136,7 @@ impl eframe::App for App {
         self.affaire_window(ctx);
         self.expand_window(ctx);
         self.index_window(ctx);
+        self.avant_auto_window(ctx);
         self.texte_window(ctx);
         self.crc_window_ui(ctx);
         self.unlock_window(ctx);

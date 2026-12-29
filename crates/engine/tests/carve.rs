@@ -199,7 +199,7 @@ fn volume(img: Vec<u8>, free: Vec<Run>, known: Vec<Node>) -> Arc<Volume> {
     catalog.finish();
     let len = img.len() as u64;
     Arc::new(Volume {
-        index: 0,
+        index: 0, naming: Default::default(),
         offset: 0,
         len,
         part_type: String::new(),

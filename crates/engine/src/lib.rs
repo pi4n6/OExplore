@@ -68,7 +68,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 
-use catalog::{Catalog, ContainerInfo, DataLoc, FsScan, Node, Status, Volume, F_HIDDEN, F_RAW_AREA, ROOT};
+use catalog::{Catalog, ContainerInfo, DataLoc, FsScan, Naming, Node, Status, Volume, F_HIDDEN, F_RAW_AREA, ROOT};
 use source::{Cancellable, ImageFormat, Source, StoredHash, SubSource, Verify};
 use volume::{FsKind, Scheme};
 
@@ -146,6 +146,13 @@ impl Evidence {
         self.format == ImageFormat::Logical
     }
 
+    /// Vrai quand c'est un dossier du poste qui est ouvert : en mode logique, ou
+    /// en bas niveau quand le volume qui le porte est lu seul (sans table de
+    /// partitions). Il n'y a alors pas de partition à nommer.
+    pub fn is_folder(&self) -> bool {
+        self.is_logical() || (self.focus.is_some() && self.scheme == Scheme::None)
+    }
+
     /// Vrai s'il y a un support brut à hacher ou à parcourir pour le carving :
     /// ni dossier en mode logique, ni conteneur de fichiers logiques (AFF4-L).
     pub fn has_raw_image(&self) -> bool {
@@ -204,6 +211,7 @@ fn unlocked_volume(vol: &Volume, unlocked: catalog::Unlocked) -> Volume {
     let catalog::Unlocked { scan, source, fs } = unlocked;
     let mut fresh = Volume {
             index: vol.index,
+            naming: vol.naming,
             offset: vol.offset,
             len: vol.len,
             part_type: vol.part_type.clone(),
@@ -406,7 +414,10 @@ fn evidence_from_opened(path: &Path, mut opened: source::Opened, secrets: &[Stri
         volume::table_geometry(src.as_ref(), scheme, unit, &mut disk)
     });
 
-    let mut volumes = Vec::new();
+    // Support du poste lu en direct sans table de partitions (une clé USB `\\.\D:`, le
+    // volume qui porte un dossier) : c'est un volume, pas une partition.
+    let naming = if opened.format == ImageFormat::Device && scheme == Scheme::None { Naming::Volume } else { Naming::Partition };
+    let mut volumes: Vec<Arc<Volume>> = Vec::new();
     // Étendues des partitions sur le disque : ce que l'une ne couvre pas peut être montré par une autre.
     let extents: Vec<(u64, u64)> = parts.iter().map(|p| (p.offset, p.offset.saturating_add(p.len))).collect();
     // Espaces laissés par un système de fichiers plus petit que sa partition :
@@ -448,8 +459,8 @@ fn evidence_from_opened(path: &Path, mut opened: source::Opened, secrets: &[Stri
         if let Some(declared) = declared {
             if declared > vsrc.len() && end <= src.len() {
                 warnings.push(trf!(
-                    "Partition {} : le système de fichiers {} déclare {} octets, mais le volume n'en contient que {} ({} manquants). Volume tronqué ?", "Partition {}: the {} file system declares {} bytes, but the volume only contains {} ({} missing). Truncated volume?",
-                    index + 1,
+                    "{} : le système de fichiers {} déclare {} octets, mais le volume n'en contient que {} ({} manquants). Volume tronqué ?", "{}: the {} file system declares {} bytes, but the volume only contains {} ({} missing). Truncated volume?",
+                    naming.lead(index),
                     fs_kind.label(),
                     declared,
                     vsrc.len(),
@@ -475,6 +486,7 @@ fn evidence_from_opened(path: &Path, mut opened: source::Opened, secrets: &[Stri
         let params = shielded(params_unreadable(), &mut early, Vec::new(), || fsinfo::describe(fs_kind, vsrc.as_ref()));
         let make = || Volume {
             index,
+            naming,
             offset: p.offset,
             len: p.len,
             part_type: part_type.clone(),
@@ -495,7 +507,7 @@ fn evidence_from_opened(path: &Path, mut opened: source::Opened, secrets: &[Stri
 
         // ---- conteneur APFS : un volume par membre, plus le conteneur lui-même
         if fs_kind == FsKind::Apfs {
-            let step = |s: &str, d: u64, t: u64| progress(&trf!("Partition {} : {s}", "Partition {}: {s}", index + 1), d, t);
+            let step = |s: &str, d: u64, t: u64| progress(&trf!("{} : {s}", "{}: {s}", naming.lead(index)), d, t);
             match catch_unwind(AssertUnwindSafe(|| fs::apfs::scan_container(&vsrc, secrets, &step))) {
                 Ok(Ok(c)) => {
                     let count = c.members.len();
@@ -535,7 +547,7 @@ fn evidence_from_opened(path: &Path, mut opened: source::Opened, secrets: &[Stri
         let mut vol = make();
         vol.encryption = shielded(encryption_unreadable(), &mut vol.notes, None, || crypto::inspect_volume(vsrc.as_ref()));
         if fs_kind.is_parsed() {
-            let step = trf!("Partition {} : analyse {}", "Partition {}: {} analysis", index + 1, fs_kind.label());
+            let step = trf!("{} : analyse {}", "{}: {} analysis", naming.lead(index), fs_kind.label());
             let report = |done: u64, total: u64| progress(&step, done, total);
             report(0, 0);
             // Un analyseur qui panique sur une image corrompue ne doit pas
@@ -577,11 +589,20 @@ fn evidence_from_opened(path: &Path, mut opened: source::Opened, secrets: &[Stri
     }
     // Volumes formés par le format (fichiers logiques d'un conteneur AFF4).
     for mut v in std::mem::take(&mut opened.extra_volumes) {
-        v.index = volumes.len();
+        (v.index, v.naming) = (volumes.len(), Naming::Volume);
         if v.catalog.children.is_empty() {
             v.catalog.finish();
         }
         volumes.push(Arc::new(v));
+    }
+    // Plusieurs volumes sans table de partitions (espace laissé après le système de
+    // fichiers, plusieurs jeux de fichiers logiques) : un numéro les distingue.
+    if volumes.iter().any(|v| v.index > 0) {
+        for v in volumes.iter_mut().filter(|v| v.naming == Naming::Volume) {
+            if let Some(v) = Arc::get_mut(v) {
+                v.naming = Naming::Numbered;
+            }
+        }
     }
     // Disque système chiffré par TrueCrypt ou VeraCrypt : chargeur dans les premiers
     // secteurs (BIOS) ou dossier sur la partition EFI (UEFI).

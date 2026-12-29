@@ -887,9 +887,37 @@ pub struct Unlocked {
     pub fs: Option<FsKind>,
 }
 
+/// Comment nommer un volume, selon ce qui est analysé. Un dossier lu en mode
+/// logique se nomme par son nom, quel que soit ce champ (`FsKind::Logical`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Naming {
+    /// Partition d'un disque, ou image d'une partition : « Partition 2 ».
+    #[default]
+    Partition,
+    /// Volume lu seul, sans table de partitions : lu en direct (`\\.\D:`, clé
+    /// USB), porteur d'un dossier ouvert en bas niveau, fichiers logiques d'un
+    /// conteneur AFF4. « Volume ».
+    Volume,
+    /// L'un des volumes ainsi lus ensemble : « Volume 2 ».
+    Numbered,
+}
+
+impl Naming {
+    /// Nom de l'élément de rang `index` (à partir de 0) : « Partition 1 », « Volume ».
+    pub fn lead(self, index: usize) -> String {
+        match self {
+            Naming::Partition => format!("Partition {}", index + 1),
+            Naming::Volume => "Volume".into(),
+            Naming::Numbered => format!("Volume {}", index + 1),
+        }
+    }
+}
+
 pub struct Volume {
     /// Rang de la partition dans l'image. Les volumes d'un même conteneur le partagent.
     pub index: usize,
+    /// Ce qu'est le volume dans ce qui est analysé, donc comment le nommer.
+    pub naming: Naming,
     /// Position et taille dans l'image, en octets.
     pub offset: u64,
     pub len: u64,
@@ -922,6 +950,7 @@ impl Volume {
     pub fn derive(&self, catalog: Catalog, external: Option<Arc<dyn ExternalData>>) -> Volume {
         Volume {
             index: self.index,
+            naming: self.naming,
             offset: self.offset,
             len: self.len,
             part_type: self.part_type.clone(),
@@ -958,35 +987,30 @@ impl Volume {
         Arc::new(v)
     }
 
-    /// « Partition 2 « Data » — NTFS » ; pour un dossier lu en mode logique,
-    /// « Dossier « Documents » — mode logique (lu par le système) » : il n'y a
-    /// pas de partition.
+    /// « Partition 2 « Data » — NTFS » ; « Volume « Data » — NTFS » pour un
+    /// volume lu seul ; « Dossier « Documents » — mode logique (lu par le
+    /// système) » pour un dossier lu en mode logique.
     pub fn title(&self) -> String {
         match self.fs {
-            FsKind::Logical => self.folder_title(),
-            _ => self.title_from(format!("Partition {}", self.index + 1)),
+            FsKind::Logical if self.label.is_empty() => trf!("Dossier — {}", "Folder — {}", self.fs.label()),
+            FsKind::Logical => trf!("Dossier « {} » — {}", "Folder “{}” — {}", self.folder_name(), self.fs.label()),
+            _ => self.title_from(self.naming.lead(self.index)),
         }
     }
 
-    /// Titre sans numéro de partition, « Volume « Data » — NTFS » : pour le
-    /// volume du poste qui porte un dossier ouvert en bas niveau, qui n'est pas
-    /// une partition d'une image. Un volume de conteneur (APFS) garde son titre.
-    pub fn volume_title(&self) -> String {
-        match (self.fs, &self.container) {
-            (FsKind::Logical, _) => self.folder_title(),
-            (_, None) => self.title_from("Volume".into()),
-            (_, Some(_)) => self.title(),
+    /// Nom du dossier lu en mode logique (le chemin complet est celui de la
+    /// preuve) ; son chemin quand il n'a pas de nom (`D:\`), sans le préfixe
+    /// `\\?\` que Windows ajoute aux chemins qu'il a résolus.
+    pub fn folder_name(&self) -> String {
+        if let Some(n) = std::path::Path::new(&self.label).file_name() {
+            let n = n.to_string_lossy();
+            if !n.starts_with(r"\\?\") {
+                return n.into_owned();
+            }
         }
-    }
-
-    /// Dossier lu en mode logique : son nom (le chemin complet est celui de la preuve).
-    fn folder_title(&self) -> String {
-        let path = std::path::Path::new(&self.label);
-        let name = path.file_name().map_or_else(|| self.label.clone(), |n| n.to_string_lossy().into_owned());
-        if name.is_empty() {
-            trf!("Dossier — {}", "Folder — {}", self.fs.label())
-        } else {
-            trf!("Dossier « {name} » — {}", "Folder “{name}” — {}", self.fs.label())
+        match self.label.strip_prefix(r"\\?\UNC\") {
+            Some(partage) => format!(r"\\{partage}"),
+            None => self.label.strip_prefix(r"\\?\").unwrap_or(&self.label).to_string(),
         }
     }
 
@@ -1026,11 +1050,17 @@ impl Volume {
         s
     }
 
-    /// Où se trouve le volume, pour situer un chemin : « Partition 2 », ou
-    /// « Partition 2 · Macintosh HD - Data » pour un volume de conteneur APFS
-    /// (plusieurs volumes partagent alors la partition).
+    /// Où se trouve le volume, devant un chemin : « Partition 2 », « Volume »,
+    /// « Dossier « Documents » », ou « Partition 2 · Macintosh HD - Data » pour un
+    /// volume de conteneur APFS (plusieurs volumes partagent alors la partition).
     pub fn place(&self) -> String {
-        let mut s = format!("Partition {}", self.index + 1);
+        if self.fs == FsKind::Logical && self.label.is_empty() {
+            return tr!("Dossier", "Folder").into();
+        }
+        if self.fs == FsKind::Logical {
+            return trf!("Dossier « {} »", "Folder “{}”", self.folder_name());
+        }
+        let mut s = self.naming.lead(self.index);
         match &self.container {
             Some(c) if c.member.is_none() => s.push_str(&trf!(" · conteneur {}", " · {} container", c.kind)),
             Some(c) => match (self.label.is_empty(), c.member) {
@@ -1043,9 +1073,33 @@ impl Volume {
         s
     }
 
-    /// Forme courte de `place`, pour une colonne : « P2 », « P2·Data ».
+    /// Forme courte de `place`, devant un chemin dans une colonne, une liste ou
+    /// le journal : « P2 », « P2·Data », « Volume », « V2 », « Documents ».
     pub fn short_place(&self) -> String {
-        self.place().replacen("Partition ", "P", 1).replacen(" · ", "·", 1)
+        if self.fs == FsKind::Logical {
+            // « D:\ » donne « D: », et « / » rien : le chemin qui suit commence par « / ».
+            return self.folder_name().trim_end_matches(['/', '\\']).to_string();
+        }
+        let place = self.place().replacen(" · ", "·", 1);
+        match self.naming {
+            Naming::Partition => place.replacen("Partition ", "P", 1),
+            Naming::Volume => place,
+            Naming::Numbered => place.replacen("Volume ", "V", 1),
+        }
+    }
+
+    /// Nom du dossier où ranger les éléments du volume, à l'export : comme
+    /// `place`, « Dossier « D » » pour le lecteur `D:\`. Jamais le seul nom du
+    /// dossier examiné : exporté à côté de lui, « Documents » serait le dossier
+    /// examiné lui-même, et la copie irait dans la preuve.
+    pub fn export_name(&self) -> String {
+        if self.fs != FsKind::Logical {
+            return self.place();
+        }
+        match self.short_place().trim_end_matches(':') {
+            "" => tr!("Dossier", "Folder").into(),
+            nom => trf!("Dossier « {nom} »", "Folder “{nom}”"),
+        }
     }
 
     /// Vrai pour un volume chiffré qu'un mot de passe ou une clé peut ouvrir.
@@ -1355,7 +1409,7 @@ mod tests {
         let id = cat.add(n);
         cat.finish();
         let vol = Arc::new(Volume {
-            index: 0, offset: 0, len: src.len(), part_type: String::new(), part_name: String::new(), fs: FsKind::Ntfs, label: String::new(), cluster_size: 512, source: src.clone(), catalog: cat,
+            index: 0, naming: Default::default(), offset: 0, len: src.len(), part_type: String::new(), part_name: String::new(), fs: FsKind::Ntfs, label: String::new(), cluster_size: 512, source: src.clone(), catalog: cat,
             free_runs: Arc::from(vec![]), notes: Vec::new(), external: None, encryption: None, container: None, unlock: None, params: Vec::new(),
         });
         assert_eq!((vol.data_len(id), vol.alloc_len(id)), (total, total));

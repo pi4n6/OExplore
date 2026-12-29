@@ -252,6 +252,7 @@ pub fn volume(c: &Arc<Container>, items: &[String], kind: &str) -> (CatVolume, u
     let n = files.streams.len();
     let vol = CatVolume {
         index: 0,
+        naming: Default::default(),
         offset: 0,
         len: 0,
         part_type: kind.to_string(),

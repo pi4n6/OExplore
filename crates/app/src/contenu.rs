@@ -160,7 +160,8 @@ impl Contenu {
     /// est consultée à chaque demande. `Err(None)` : la garde a refusé, et
     /// l'a dit ; `Err(Some(phrase))` : pourquoi le dossier manque.
     pub fn travail(&mut self, bus: &Bus) -> Result<PathBuf, Option<String>> {
-        if let Some(d) = &self.travail {
+        // Dossier disparu (support débranché, effacé à la main) : un autre est créé.
+        if let Some(d) = self.travail.as_ref().filter(|d| d.is_dir()) {
             return if crate::garde::allow(bus, d) { Ok(d.clone()) } else { Err(None) };
         }
         let d = crate::prive::dossier(bus, &format!("oexplore-index-{}", TRAVAIL.fetch_add(1, Ordering::Relaxed)))?;
@@ -169,6 +170,12 @@ impl Contenu {
         }
         self.travail = Some(d.clone());
         Ok(d)
+    }
+
+    /// Dossier de travail déjà créé pour cette preuve, toujours là et permis par
+    /// la garde : rien à redemander avant une indexation.
+    pub fn travail_en_service(&self) -> Option<&Path> {
+        self.travail.as_deref().filter(|d| d.is_dir() && crate::garde::refus(d).is_none())
     }
 
     fn perime(&mut self) {
@@ -216,13 +223,16 @@ impl Contenu {
         self.perime();
     }
 
-    /// Tout oublier (preuve fermée) ; le dossier de travail est effacé.
+    /// Tout oublier (preuve fermée, OExplore quitté) ; le dossier de travail est
+    /// effacé. L'index est lâché d'abord : sous Windows, un segment encore
+    /// ouvert retient son dossier.
     pub fn vider(&mut self) {
         self.arreter_tout();
-        if let Some(d) = self.travail.take() {
+        let travail = self.travail.take();
+        *self = Contenu { generation: self.generation + 1, ..Default::default() };
+        if let Some(d) = travail {
             let _ = std::fs::remove_dir_all(oexplore_engine::hash::long_path(&d));
         }
-        *self = Contenu { generation: self.generation + 1, ..Default::default() };
     }
 
     /// Réponse déjà connue à la recherche `d`. Demander la réponse dit aussi

@@ -1074,18 +1074,19 @@ pub fn spawn_export(bus: Bus, job: Job, ev: Arc<Evidence>, plan: Vec<crate::expo
         }
         let mut info = trf!(
             "Export OExplore\r\n\r\nVersion d'OExplore : {}\r\nDébut : {started}\r\nFin : {}\r\n\r\n\
-             Preuve : {}\r\nFormat : {}\r\nTaille : {} octets\r\n", "OExplore export\r\n\r\nOExplore version: {}\r\nStart: {started}\r\nEnd: {}\r\n\r\nEvidence: {}\r\nFormat: {}\r\nSize: {} bytes\r\n",
+             Preuve : {}\r\nFormat : {}\r\n{} : {} octets\r\n", "OExplore export\r\n\r\nOExplore version: {}\r\nStart: {started}\r\nEnd: {}\r\n\r\nEvidence: {}\r\nFormat: {}\r\n{}: {} bytes\r\n",
             crate::journal::version(),
             crate::journal::now_iso(),
             ev.path.display(),
             ev.format.label(),
-            ev.source.len()
+            crate::support::taille(&ev).0,
+            crate::support::taille(&ev).1
         );
         for h in &ev.stored_hashes {
             info.push_str(&trf!("Empreinte stockée {} : {}\r\n", "Stored hash {}: {}\r\n", h.algorithm, h.hex));
         }
         if let Some(h) = &ctx.image_hash {
-            info.push_str(&trf!("Empreintes calculées de l'image : MD5 {} · SHA-1 {} · SHA-256 {}{}\r\n", "Computed image hashes: MD5 {} · SHA-1 {} · SHA-256 {}{}\r\n", h.md5, h.sha1, h.sha256, if h.complete() { "" } else { tr!(" (INCOMPLÈTES)", " (INCOMPLETE)") }));
+            info.push_str(&trf!("{} : MD5 {} · SHA-1 {} · SHA-256 {}{}\r\n", "{}: MD5 {} · SHA-1 {} · SHA-256 {}{}\r\n", crate::support::quoi(Some(&ev)).empreintes_calculees(), h.md5, h.sha1, h.sha256, if h.complete() { "" } else { tr!(" (INCOMPLÈTES)", " (INCOMPLETE)") }));
         }
         if let Some(checks) = &ctx.integrity {
             info.push_str(&trf!("Vérification d'intégrité du format : {}\r\n", "Format integrity verification: {}\r\n", crate::report::integrity_summary(checks)));
@@ -2302,7 +2303,7 @@ mod tests {
         // ils vont dans « nom (objets enfants) », à toute profondeur.
         let elements = crate::exporter::elements(&ev, &[(0, 1)], true);
         let plan = crate::exporter::plan(&ev, &elements, std::path::Path::new("/dest"), true);
-        let p = format!("/dest/{}", safe_name(&ev.volumes[0].place()));
+        let p = format!("/dest/{}", safe_name(&ev.volumes[0].export_name()));
         // Comparés avec « / », quel que soit le séparateur du système.
         let texte = |d: &std::path::Path| d.display().to_string().replace('\\', "/");
         let paths: Vec<String> = plan.iter().filter(|e| !e.dossier).map(|e| texte(&e.dest)).collect();

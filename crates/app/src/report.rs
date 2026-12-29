@@ -26,6 +26,7 @@ use oexplore_engine::hash::Hashes;
 use oexplore_engine::Evidence;
 
 use crate::pdf::{Couleur, Fonte, Pdf};
+use crate::support::Support;
 
 /// Titre de tout rapport.
 pub fn titre() -> &'static str {
@@ -33,7 +34,7 @@ pub fn titre() -> &'static str {
 }
 
 /// Première lettre en majuscule.
-fn capitale(s: &str) -> String {
+pub fn capitale(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
@@ -245,9 +246,11 @@ fn titre_traitements() -> &'static str {
 /// Ce que le rapport dit des traitements : pour chaque sorte, le dernier, avec sa
 /// portée, ses dates et la façon dont il a fini (un traitement arrêté ou
 /// interrompu n'a que des résultats partiels : dit en alerte) ; puis les sortes
-/// de traitements qui n'ont pas été faites, pour que leur absence se voie.
-pub fn champs_traitements(runs: &crate::affaire::Runs) -> Vec<Champ> {
+/// de traitements qui n'ont pas été faites, pour que leur absence se voie, à
+/// part celles que la preuve ne permet pas (`quoi` : ce qui est analysé).
+pub fn champs_traitements(runs: &crate::affaire::Runs, quoi: Support) -> Vec<Champ> {
     use crate::affaire::Kind;
+    let nom = |k: Kind| if k == Kind::ImageHash { quoi.empreintes().to_lowercase() } else { k.label().to_string() };
     let mut v = Vec::new();
     for k in Kind::ALL {
         let Some(r) = runs.get(k) else { continue };
@@ -261,11 +264,17 @@ pub fn champs_traitements(runs: &crate::affaire::Runs) -> Vec<Champ> {
         if !r.details.is_empty() {
             texte.push_str(&format!("\n{}", r.details));
         }
-        v.push(Champ::new(capitale(k.label()), texte).ton(if entier { Ton::Normal } else { Ton::Alerte }));
+        v.push(Champ::new(capitale(&nom(k)), texte).ton(if entier { Ton::Normal } else { Ton::Alerte }));
     }
-    let absents: Vec<&str> = Kind::ALL.into_iter().filter(|&k| k != Kind::Tags && runs.get(k).is_none()).map(Kind::label).collect();
-    if !absents.is_empty() {
-        v.push(Champ::new(tr!("Non effectués", "Not carried out"), absents.join(", ")));
+    // Mode logique : ni support brut à hacher, ni espace libre à balayer.
+    let sans_objet = |k: Kind| quoi == Support::Dossier && matches!(k, Kind::ImageHash | Kind::Carving);
+    let absents = |objet: bool| Kind::ALL.into_iter().filter(|&k| k != Kind::Tags && runs.get(k).is_none() && sans_objet(k) != objet).map(nom).collect::<Vec<_>>().join(", ");
+    let (non_faits, impossibles) = (absents(true), absents(false));
+    if !non_faits.is_empty() {
+        v.push(Champ::new(tr!("Non effectués", "Not carried out"), non_faits));
+    }
+    if !impossibles.is_empty() {
+        v.push(Champ::new(tr!("Sans objet", "Not applicable"), trf!("{impossibles} : le dossier est lu par le système (mode logique), sans support brut", "{impossibles}: the folder is read by the system (logical mode), without a raw medium")));
     }
     v
 }
@@ -276,12 +285,16 @@ pub fn champs_traitements(runs: &crate::affaire::Runs) -> Vec<Champ> {
 /// n'apporte rien au lecteur : il n'est dit nulle part, pas même dans les
 /// métadonnées qui citent ses fichiers (segments, extents d'un disque virtuel).
 pub fn champs_preuve(ev: &Evidence, image_hash: Option<&Hashes>, integrity: Option<&[oexplore_engine::source::Check]>, horloge: &crate::dates::Horloge) -> Vec<Champ> {
+    let (libelle, taille) = crate::support::taille(ev);
     let mut v = vec![
         Champ::new("Format", ev.format.label()),
-        Champ::new(tr!("Taille", "Size"), trf!("{} ({} octets)", "{} ({} bytes)", fmt_size(ev.source.len()), ev.source.len())),
-        Champ::new(tr!("Partitionnement", "Partitioning"), ev.scheme.label()),
-        Champ::new(tr!("Fuseau horaire", "Time zone"), trf!("{} (base IANA {})", "{} (IANA database {})", capitale(&horloge.resume()), crate::dates::version_base())),
+        Champ::new(libelle, trf!("{} ({taille} octets)", "{} ({taille} bytes)", fmt_size(taille))),
     ];
+    // Un dossier n'a pas de partitions.
+    if !ev.is_folder() {
+        v.push(Champ::new(tr!("Partitionnement", "Partitioning"), ev.scheme.label()));
+    }
+    v.push(Champ::new(tr!("Fuseau horaire", "Time zone"), trf!("{} (base IANA {})", "{} (IANA database {})", capitale(&horloge.resume()), crate::dates::version_base())));
     // Secteur, géométrie CHS, type de support : ce que la preuve dit du disque.
     for (k, val) in ev.disk.rows(ev.source.len()) {
         v.push(Champ::new(k, val));
@@ -308,6 +321,8 @@ pub fn champs_preuve(ev: &Evidence, image_hash: Option<&Hashes>, integrity: Opti
                 v.push(Champ::new(trf!("Vérification {algo}", "{algo} verification"), texte).ton(if ok { Ton::Ok } else { Ton::Alerte }));
             }
         }
+        // Mode logique : rien à hacher d'un bloc, le rapport le dit aux traitements « Sans objet ».
+        None if ev.is_logical() => {}
         None => v.push(Champ::new(tr!("Empreintes calculées", "Computed hashes"), tr!("non calculées pendant la session", "not computed during the session"))),
     }
     match (integrity, &ev.verifier) {
@@ -569,11 +584,17 @@ mod tests {
         let run = |etat: &str, details: &str| Run { debut: "2026-12-27T10:00:00Z".into(), fin: Some("2026-12-27T10:05:00Z".into()), portee: "toute l'image".into(), details: details.into(), etat: etat.into(), job: 0 };
         *runs.slot(Kind::Hashes) = Some(run("terminé", ""));
         *runs.slot(Kind::Carving) = Some(run(crate::affaire::cancelled(), "alignement de 512 octets"));
-        let v = champs_traitements(&runs);
+        let v = champs_traitements(&runs, Support::Image);
         assert_eq!(v.iter().map(|c| (c.libelle.as_str(), c.ton)).collect::<Vec<_>>(), [("Empreintes des fichiers", Ton::Normal), ("Carving", Ton::Alerte), ("Non effectués", Ton::Normal)]);
         assert!(v[0].valeur.starts_with("Terminé ; portée : toute l'image ; du "), "{}", v[0].valeur);
         assert!(v[1].valeur.starts_with("Arrêté à la demande (résultats partiels)") && v[1].valeur.ends_with("\nalignement de 512 octets"), "{}", v[1].valeur);
         assert!(v[2].valeur.contains("entropie") && !v[2].valeur.contains("carving") && !v[2].valeur.contains("balises"), "{}", v[2].valeur);
+        // Un dossier en mode logique : ce qui n'a pas pu être fait n'est pas « non effectué ».
+        runs.slot(Kind::Carving).take();
+        let d = champs_traitements(&runs, Support::Dossier);
+        assert_eq!(d.iter().map(|c| c.libelle.as_str()).collect::<Vec<_>>(), ["Empreintes des fichiers", "Non effectués", "Sans objet"]);
+        assert!(!d[1].valeur.contains("carving") && !d[1].valeur.contains("image") && d[2].valeur.starts_with("empreintes de l'image, carving : "), "{d:?}");
+        assert!(champs_traitements(&runs, Support::Disque)[1].valeur.contains("empreintes du disque"));
         let r = Rapport { traitements: v, ..Rapport::default() };
         let h = html(&r);
         assert!(h.contains("<h2>Traitements effectués</h2>") && h.contains("<td class=\"alerte\">Arrêté à la demande"), "{h}");

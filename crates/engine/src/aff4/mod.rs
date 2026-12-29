@@ -711,6 +711,7 @@ fn empty_volume(kind: &str) -> CatVolume {
     catalog.finish();
     CatVolume {
         index: 0,
+        naming: Default::default(),
         offset: 0,
         len: 0,
         part_type: kind.to_string(),

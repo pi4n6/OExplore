@@ -611,6 +611,7 @@ fn browse(folder: &Path, progress: Progress, online: &dyn Fn(&Path, &Metadata) -
     }
     let volume = Volume {
         index: 0,
+        naming: Default::default(),
         offset: 0,
         len: 0,
         part_type: tr!("dossier (mode logique)", "folder (logical mode)").into(),
